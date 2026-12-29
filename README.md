@@ -16,12 +16,15 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
 - Wire guard (nftables and sysctls, in the tenant's namespace, before the interface goes up):
   one peer MAC and one peer IPv4 source, ARP only for that pair, IPv6 off, DHCP dropped, and
   nothing addressed to the gateway but DNS and ping. It cannot be turned off.
-- DNS from the tenant's `allow_domains`; answers pointing at private, loopback or link-local
-  addresses are dropped. IPv4 only.
+- DNS from the tenant's `allow_domains` and `allow_tcp` hosts; answers pointing at private,
+  loopback, link-local or other special addresses, the host's own addresses or the `deny`
+  ranges are dropped. IPv4 only.
 - Egress: TCP is redirected to the gateway, judged by the TLS SNI (443) or the HTTP `Host` (80)
   without terminating TLS, and connected to the name as the gateway resolves it, never to the
-  address the peer chose. TCP 22 only to hosts in `allow_ssh`, at addresses the gateway's DNS
-  gave that tenant.
+  address the peer chose. Plain HTTP passes one request per connection (`Connection: close`).
+  TCP 22 only to hosts in `allow_tcp` (`["git.example:22"]`), at addresses the gateway's DNS
+  gave that tenant for that name. Open connections are closed when a reload no longer allows
+  them, when their tenant is removed, and after 10 minutes without traffic.
 - API on a unix socket (`/run/sekimore-gw/api.sock`): status, version, tenants. The CLI uses it:
 
   ```
@@ -29,6 +32,16 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   sekimore-gw tenants
   sekimore-gw config check /etc/sekimore-gw/gateway.yml
   ```
+
+## Limits
+
+- Without terminating TLS the gateway sees only the SNI. A client can send an allowed SNI and a
+  different `Host` inside TLS (domain fronting) to a service that routes on it; with ECH the
+  SNI seen is the outer one. Allow only names whose service you trust not to front for others.
+- A wire interface is unguarded until the gateway moves it. Keep the host's network manager
+  off it, for example with the files in `/usr/share/doc/sekimore-gw/examples` (networkd,
+  NetworkManager, udev). A removed tenant's interface is parked down in the namespace
+  `gw-parked`, not returned to the host.
 
 ## Relation to sekimore-vm
 

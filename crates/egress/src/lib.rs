@@ -9,8 +9,9 @@ pub mod sni;
 /// What a parser made of the first bytes of a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Peek {
-    /// Read more (the caller stops at its cap or timeout)
-    NeedMore,
+    /// Read more: nothing changes until the buffer holds at least this many bytes, so the
+    /// caller parses again only then (the caller stops at its cap or timeout)
+    NeedMore(usize),
     Found(String),
     /// Complete, well formed, and names no host
     Missing,

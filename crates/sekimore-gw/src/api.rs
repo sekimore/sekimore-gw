@@ -150,12 +150,12 @@ async fn tenants(state: &State) -> Value {
                     .map(|(k, v)| (k, json!(v)))
                     .collect::<serde_json::Map<_, _>>()
             });
-        let (allow, ssh) = match &t {
+        let (allow, tcp) = match &t {
             TenantState::Up(rt) => {
                 let r = rt.rules();
-                (r.allow.len(), r.allow_ssh.len())
+                (r.allow.len(), r.allow_tcp.len())
             }
-            TenantState::Failed(c, _) => (c.allow_domains.len(), c.allow_ssh.len()),
+            TenantState::Failed(c, _) => (c.allow_domains.len(), c.allow_tcp.len()),
         };
         rows.push(json!({
             "name": cfg.name,
@@ -167,7 +167,7 @@ async fn tenants(state: &State) -> Value {
             "address": format!("{}/{}", cfg.address, cfg.prefix),
             "peer": {"mac": cfg.peer_mac.to_string(), "address": cfg.peer_address.to_string()},
             "allow_domains": allow,
-            "allow_ssh": ssh,
+            "allow_tcp": tcp,
             "guard": guard,
         }));
     }

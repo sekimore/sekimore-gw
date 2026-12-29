@@ -13,6 +13,9 @@ pub const DEFAULT_DENY: &[(Ipv4Addr, u8)] = &[
     (Ipv4Addr::new(169, 254, 0, 0), 16),
     (Ipv4Addr::new(172, 16, 0, 0), 12),
     (Ipv4Addr::new(192, 168, 0, 0), 16),
+    // IETF protocol assignments and benchmarking
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
     // multicast, reserved and broadcast
     (Ipv4Addr::new(224, 0, 0, 0), 4),
     (Ipv4Addr::new(240, 0, 0, 0), 4),
@@ -47,10 +50,29 @@ impl AddressFilter {
         }
     }
 
+    /// The default ranges plus `extra` (the operator's `deny`, the host's own addresses).
+    pub fn with_extra(extra: &[(Ipv4Addr, u8)]) -> AddressFilter {
+        let all: Vec<(Ipv4Addr, u8)> = DEFAULT_DENY.iter().chain(extra).copied().collect();
+        AddressFilter::new(&all)
+    }
+
     pub fn is_denied(&self, ip: Ipv4Addr) -> bool {
         let v = u32::from(ip);
         self.deny.iter().any(|(net, m)| v & m == *net)
     }
+}
+
+/// `a.b.c.d/n` (or a bare address, as /32). The address must be the network's first one, so a
+/// typo does not quietly cover more or less than meant.
+pub fn parse_cidr(s: &str) -> Option<(Ipv4Addr, u8)> {
+    let (a, p) = match s.split_once('/') {
+        Some((a, p)) => (
+            a.parse::<Ipv4Addr>().ok()?,
+            p.parse::<u8>().ok().filter(|p| *p <= 32)?,
+        ),
+        None => (s.parse::<Ipv4Addr>().ok()?, 32),
+    };
+    (u32::from(a) & !mask(p) == 0).then_some((a, p))
 }
 
 #[cfg(test)]

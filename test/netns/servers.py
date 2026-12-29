@@ -6,7 +6,8 @@
 - DNS on 198.51.100.53:53 (UDP): the A records in ZONE; NXDOMAIN for other names; AAAA empty
 - TLS on 198.51.100.10:443 ("good") and 198.51.100.20:443 ("elsewhere"): after the handshake the
   server sends "server <name> sni=<sni>", then echoes each line as "echo <line>"
-- HTTP on the same two addresses, port 80: the body is "server <name> host=<Host>"
+- HTTP on the same two addresses, port 80: the body is "server <name> host=<Host>"; the
+  connection stays open for more requests unless the request says "Connection: close"
 - a banner on 198.51.100.30:22 ("SSH-2.0-git") and 198.51.100.20:22 ("SSH-2.0-elsewhere")
 
 These shapes are what this test needs, not copies of real services.
@@ -27,6 +28,8 @@ ZONE = {
     "git.example": "198.51.100.30",
     "private.example": "10.0.0.5",
     "linklocal.example": "169.254.169.254",
+    "self.example": "198.51.100.1",
+    "range.example": "203.0.113.10",
 }
 NAMES = {"198.51.100.10": "good", "198.51.100.20": "elsewhere", "198.51.100.30": "git"}
 
@@ -88,15 +91,27 @@ def http_server(addr):
 
     class H(socketserver.StreamRequestHandler):
         def handle(self):
-            host = "-"
             while True:
-                line = self.rfile.readline(4096)
-                if not line or line in (b"\r\n", b"\n"):
-                    break
-                if line.lower().startswith(b"host:"):
-                    host = line.split(b":", 1)[1].strip().decode(errors="replace")
-            body = ("server %s host=%s\n" % (name, host)).encode()
-            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+                host, close, seen = "-", False, False
+                while True:
+                    line = self.rfile.readline(4096)
+                    if not line:
+                        return
+                    if line in (b"\r\n", b"\n"):
+                        break
+                    seen = True
+                    k, _, v = line.partition(b":")
+                    if k.strip().lower() == b"host":
+                        host = v.strip().decode(errors="replace")
+                    if k.strip().lower() == b"connection" and v.strip().lower() == b"close":
+                        close = True
+                if not seen:
+                    continue
+                body = ("server %s host=%s\n" % (name, host)).encode()
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                self.wfile.flush()
+                if close:
+                    return
 
     Threaded((addr, 80), H).serve_forever()
 

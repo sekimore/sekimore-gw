@@ -4,5 +4,5 @@
 pub mod addr;
 pub mod domain;
 
-pub use addr::AddressFilter;
+pub use addr::{AddressFilter, parse_cidr};
 pub use domain::{AllowList, Pattern, PatternError, normalize_host};

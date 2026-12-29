@@ -36,7 +36,7 @@ CONF=/etc/sekimore-gw/gateway.yml
 cleanup() {
   pkill -f 'sekimore-gw serve' 2>/dev/null
   pkill -f "$here/servers.py" 2>/dev/null
-  for n in zone-a zone-b wan gwt-a gwt-b; do ip netns delete "$n" 2>/dev/null; done
+  for n in zone-a zone-b wan gwt-a gwt-b gw-parked; do ip netns delete "$n" 2>/dev/null; done
   ip link delete wan0 2>/dev/null
   for l in $(ip -o link show | awk -F': ' '{ print $2 }' | grep -E '^(wa|wb|gx)' | cut -d@ -f1); do ip link delete "$l" 2>/dev/null; done
 }
@@ -44,10 +44,10 @@ cleanup
 
 # --- gw.deb.install
 if out=$(dpkg -i "$DEB" 2>&1) && v=$(/usr/bin/sekimore-gw --version 2>&1); then
-  files=$(for f in /usr/lib/systemd/system/sekimore-gw.service /usr/share/doc/sekimore-gw/copyright /usr/share/doc/sekimore-gw/THIRD-PARTY.md $CONF; do [ -f "$f" ] || echo "missing $f"; done)
+  files=$(for f in /usr/lib/systemd/system/sekimore-gw.service /usr/share/doc/sekimore-gw/copyright /usr/share/doc/sekimore-gw/THIRD-PARTY.md /usr/share/doc/sekimore-gw/examples/10-sekimore-gw-wire.network $CONF; do [ -f "$f" ] || echo "missing $f"; done)
   chk=$(/usr/bin/sekimore-gw config check 2>&1)
   if [ -z "$files" ] && [ "$chk" = "ok tenants=0" ]; then
-    row gw.deb.install PASS "dpkg -i $(basename "$DEB"): $v; unit, copyright, THIRD-PARTY.md and the default config installed (config check: $chk). No systemd in this container: the service is started by hand below"
+    row gw.deb.install PASS "dpkg -i $(basename "$DEB"): $v; unit, copyright, THIRD-PARTY.md, the network manager examples and the default config installed (config check: $chk). No systemd in this container: the service is started by hand below"
   else
     row gw.deb.install FAIL "$files; config check: $chk"
   fi
@@ -80,27 +80,32 @@ for x in a:1 b:2; do
 done
 for _ in $(seq 50); do grep -q 'servers up' "$OUT/servers.log" && break; sleep 0.1; done
 
-config() {  # config <extra line for tenant a> <allow_domains of b>
+config() {  # config <extra line for tenant a> <allow_domains of b, or "-" for no tenant b>
   cat <<YML
 mode: standalone
 dns:
   upstream: [$UPDNS]
+deny: [203.0.113.0/24]
 tenants:
   - name: a
     mac: "$GA_MAC"
     address: $GA/24
     peer: { mac: "$SB_MAC", address: $SB }
-    allow_domains: [allowed.example, private.example, linklocal.example]
+    allow_domains: [allowed.example, private.example, linklocal.example, self.example, range.example]
 $1
+YML
+  [ "$2" = - ] && return
+  cat <<YML
   - name: b
     mac: "$GB_MAC"
     address: $GB/24
     peer: { mac: "$TR_MAC", address: $TR }
     allow_domains: [$2]
-    allow_ssh: [git.example]
+    allow_tcp: ["git.example:22"]
 YML
 }
-config "" "allowed.example, b-only.example, git.example" > $CONF
+B_RULES="allowed.example, b-only.example"
+config "" "$B_RULES" > $CONF
 
 answers() { "$@" | sed -n 's/^ok rcode=0 answers=\(.\)/\1/p'; }
 # wait_dns <deadline secs>: until both zones get an answer from their gateway; prints the time
@@ -308,11 +313,29 @@ p=$(za $PROBE dns $GA private.example); l=$(za $PROBE dns $GA linklocal.example)
 case "$p:$l" in "ok rcode=3 answers=:ok rcode=3 answers=") row gw.dns.private PASS "allowed names pointing at 10.0.0.5 and 169.254.169.254: $p / $l (allowed.example is answered, above)" ;;
   *) row gw.dns.private FAIL "private.example: $p; linklocal.example: $l" ;; esac
 
-# --- gw.ssh.named: TCP 22 only to an address answered for a name in allow_ssh
+# --- gw.ssh.named: TCP 22 only to an address answered for a name in allow_tcp; that name is
+# not in allow_domains, so TLS to it is refused
 g=$(zb $PROBE dns $GB git.example); s1=$(zb $PROBE tcp $GIT 22); s2=$(zb $PROBE tcp $ELSE 22)
 sa=$(za $PROBE dns $GA git.example); s3=$(za $PROBE tcp $GIT 22)
-case "$g:$s1:$s2:$sa:$s3" in "ok rcode=0 answers=$GIT:ok SSH-2.0-git:fail"*":ok rcode=3 answers=:fail"*) row gw.ssh.named PASS "trusted: git.example $g, $GIT:22 '$s1', $ELSE:22 '$s2'; sandbox: git.example $sa, $GIT:22 '$s3'" ;;
-  *) row gw.ssh.named FAIL "trusted: git.example $g, $GIT:22 '$s1', $ELSE:22 '$s2'; sandbox: git.example $sa, $GIT:22 '$s3'" ;; esac
+zb $PROBE tls $GIT 443 --sni git.example >/dev/null; sleep 0.2
+tl=$(grep -c "tenant=b orig=$GIT:443 deny reason=\"git.example is not in allow_domains\"" "$LOG")
+case "$g:$s1:$s2:$sa:$s3:$tl" in "ok rcode=0 answers=$GIT:ok SSH-2.0-git:fail"*":ok rcode=3 answers=:fail"*":1") row gw.ssh.named PASS "trusted (allow_tcp git.example:22): git.example $g, $GIT:22 '$s1', $ELSE:22 '$s2', TLS with SNI git.example refused (not in allow_domains); sandbox: git.example $sa, $GIT:22 '$s3'" ;;
+  *) row gw.ssh.named FAIL "trusted: git.example $g, $GIT:22 '$s1', $ELSE:22 '$s2', TLS deny lines $tl; sandbox: git.example $sa, $GIT:22 '$s3'" ;; esac
+
+# --- gw.host.one-request: plain HTTP passes one request per connection, so a pipelined second
+# request (for a denied host on the same address) is not forwarded; odd heads are refused
+ctl=$($PROBE pipeline $GOOD 80 --host allowed.example --host2 denied.example)
+t=$(za $PROBE pipeline $GOOD 80 --host allowed.example --host2 denied.example)
+lf=$(za $PROBE raw $GOOD 80 --data 'GET / HTTP/1.1\r\nHost: allowed.example\nHost: denied.example\r\n\r\n')
+te=$(za $PROBE raw $GOOD 80 --data 'POST / HTTP/1.1\r\nHost: allowed.example\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n')
+case "$t:$ctl:$lf:$te" in "ok server good host=allowed.example; closed:ok server good host=allowed.example | server good host=denied.example; open:fail"*":fail"*)
+  row gw.host.one-request PASS "sandbox, two pipelined requests (allowed.example, then denied.example) to $GOOD:80: '$t'; the same from the service's namespace: '$ctl'; Host after a bare LF: '$lf'; chunked request: '$te'" ;;
+  *) row gw.host.one-request FAIL "sandbox: '$t'; control: '$ctl'; bare LF: '$lf'; chunked: '$te'" ;; esac
+
+# --- gw.dns.deny: allowed names pointing at the host's own address and at a configured deny range
+sf=$(za $PROBE dns $GA self.example); rg=$(za $PROBE dns $GA range.example); st=$(za $PROBE tls $GOOD 443 --sni self.example)
+case "$sf:$rg:$st" in "ok rcode=3 answers=:ok rcode=3 answers=:fail"*) row gw.dns.deny PASS "self.example (198.51.100.1, the host's own address): $sf, TLS '$st'; range.example (203.0.113.10, in deny: [203.0.113.0/24]): $rg" ;;
+  *) row gw.dns.deny FAIL "self.example: $sf, TLS '$st'; range.example: $rg" ;; esac
 
 # --- gw.reload.keeps: tenant b's rules change while a's connection stays open
 rm -f "$OUT/go"
@@ -320,7 +343,7 @@ za $PROBE hold $GOOD 443 --sni allowed.example --wait "$OUT/go" > "$OUT/hold" 2>
 hold=$!
 for _ in $(seq 50); do grep -q '^open' "$OUT/hold" && break; sleep 0.1; done
 before=$(zb $PROBE dns $GB later.example)
-config "" "allowed.example, b-only.example, git.example, later.example" > $CONF
+config "" "$B_RULES, later.example" > $CONF
 kill -HUP "$GW_PID"; sleep 0.5
 after=$(zb $PROBE dns $GB later.example)
 touch "$OUT/go"; wait $hold
@@ -328,8 +351,49 @@ h=$(tail -n 1 "$OUT/hold")
 case "$before:$after:$h" in "ok rcode=3 answers=:ok rcode=0 answers=$GOOD:ok echo ping") row gw.reload.keeps PASS "sandbox's TLS connection across a reload that changed trusted's rules: $h; later.example in trusted before $before, after $after" ;;
   *) row gw.reload.keeps FAIL "held connection: $(tr '\n' ' ' < "$OUT/hold"); later.example before '$before' after '$after'" ;; esac
 
+# hold <zone fn> <sni> <file>: a TLS connection kept open until $OUT/go appears
+hold_open() {
+  rm -f "$OUT/go"
+  $1 $PROBE hold $GOOD 443 --sni "$2" --wait "$OUT/go" > "$3" 2>&1 &
+  HOLD=$!
+  for _ in $(seq 50); do grep -q '^open' "$3" && break; sleep 0.1; done
+}
+hold_end() { touch "$OUT/go"; wait $HOLD; }  # not in $(...): wait needs the parent shell
+
+# --- gw.reload.closes: a reload that no longer allows a name closes the open connections to it
+hold_open zb b-only.example "$OUT/hold-b"; HOLD_B=$HOLD
+hold_open za allowed.example "$OUT/hold-a"; HOLD_A=$HOLD
+config "" "allowed.example, later.example" > $CONF
+kill -HUP "$GW_PID"; sleep 0.5
+touch "$OUT/go"; wait $HOLD_A $HOLD_B
+ha=$(tail -n 1 "$OUT/hold-a"); hb=$(tail -n 1 "$OUT/hold-b")
+cl=$(grep -c 'tenant=b .*done name=b-only.example .*end=no longer allowed' "$LOG")
+case "$hb:$ha:$cl" in fail*":ok echo ping:1") row gw.reload.closes PASS "trusted's TLS connection to b-only.example after a reload that dropped it: '$hb' (log: end=no longer allowed); sandbox's to allowed.example: '$ha'" ;;
+  *) row gw.reload.closes FAIL "trusted: '$hb'; sandbox: '$ha'; log lines $cl" ;; esac
+config "" "$B_RULES, later.example" > $CONF
+kill -HUP "$GW_PID"; sleep 0.5
+
+# --- gw.tenant.remove: removing a tenant closes its connections and parks its interface down in
+# gw-parked (not in the host's namespace); adding it again takes it from there
+hold_open zb allowed.example "$OUT/hold-b"
+config "" - > $CONF
+kill -HUP "$GW_PID"; sleep 0.5
+hold_end; hb=$(tail -n 1 "$OUT/hold-b")
+gx=gx$(echo $GB_MAC | tr -d :)
+pk=$(ip -n gw-parked -o link show 2>/dev/null | awk -F': ' '{ print $2 }' | grep "^$gx" | cut -d@ -f1)
+pkst=$(ip -n gw-parked -o link show "$gx" 2>/dev/null | grep -o 'state [A-Z]*')
+pk6=$(ip netns exec gw-parked cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)
+inroot=$(ip -o link show | grep -ci "$GB_MAC")
+nsb=$(ip netns list | grep -c '^gwt-b')
+config "" "$B_RULES, later.example" > $CONF
+kill -HUP "$GW_PID"; sleep 1
+back=$(zb $PROBE dns $GB allowed.example)
+case "$hb:$pk:$pkst:$pk6:$inroot:$nsb:$back" in fail*":$gx:state DOWN:1:0:0:ok rcode=0 answers=$GOOD")
+  row gw.tenant.remove PASS "tenant b removed by reload: its open TLS connection '$hb'; gwt-b gone; the interface is $pk in gw-parked ($pkst, IPv6 off there), not in the host's namespace; added again: DNS $back" ;;
+  *) row gw.tenant.remove FAIL "held '$hb'; parked '$pk' '$pkst' ipv6-off=$pk6; in root ns $inroot; gwt-b $nsb; re-added DNS '$back'" ;; esac
+
 # --- gw.config.strict
-config "    allow_shh: [x]" "allowed.example, b-only.example, git.example, later.example, denied.example" > "$OUT/bad.yml"
+config "    allow_shh: [x]" "$B_RULES, later.example, denied.example" > "$OUT/bad.yml"
 chk=$(sekimore-gw config check "$OUT/bad.yml" 2>&1); chk_rc=$?
 cp "$OUT/bad.yml" $CONF
 kill -HUP "$GW_PID"; sleep 0.5
@@ -343,7 +407,7 @@ if [ $chk_rc = 1 ] && [ -n "$why" ] && [ "$nl" = 1 ] && [ "$dd" = "ok rcode=3 an
 else
   row gw.config.strict FAIL "check rc=$chk_rc '$chk'; log '$why'; denied.example $dd; later.example $dl; start rc=$bad_rc '$bad_start'"
 fi
-config "" "allowed.example, b-only.example, git.example, later.example" > $CONF
+config "" "$B_RULES, later.example" > $CONF
 
 # --- gw.tenant.restart: kill -9; namespaces and guard stay; nothing passes; a new start adopts
 kill -9 "$GW_PID"; wait "$GW_PID" 2>/dev/null

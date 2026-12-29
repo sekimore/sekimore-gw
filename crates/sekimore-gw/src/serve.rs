@@ -87,7 +87,7 @@ pub fn run(config_path: PathBuf) -> i32 {
             running: Mutex::new(BTreeMap::new()),
             shared: Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
-                filter: AddressFilter::default(),
+                filter: RwLock::new(Arc::new(address_filter(&config))),
             }),
             config: Mutex::new(config.clone()),
         });
@@ -151,8 +151,20 @@ impl State {
     }
 }
 
-/// Brings tenants up in parallel (each runs `ip` and `nft`).
-async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) {
+/// The built-in refused ranges, the configured `deny`, and the host's own IPv4 addresses (an
+/// allowed name pointing at the gateway host must not reach its services).
+fn address_filter(c: &Config) -> AddressFilter {
+    let mut extra = c.deny.clone();
+    match netns::host_addresses() {
+        Ok(a) => extra.extend(a.into_iter().map(|ip| (ip, 32))),
+        Err(e) => warning!("the host's own addresses are not known, so not refused: {e}"),
+    }
+    AddressFilter::with_extra(&extra)
+}
+
+/// Brings tenants up in parallel (each runs `ip` and `nft`). Returns the failures.
+async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
+    let mut failed = Vec::new();
     let jobs: Vec<_> = ts
         .into_iter()
         .map(|t| {
@@ -188,12 +200,14 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) {
             }
             Err(e) => {
                 error!("tenant {name} failed: {e}");
+                failed.push(format!("tenant {name}: {e}"));
                 state
                     .lock_tenants()
                     .insert(name, TenantState::Failed(t, e.to_string()));
             }
         }
     }
+    failed
 }
 
 async fn remove(state: &Arc<State>, t: Tenant) {
@@ -202,7 +216,10 @@ async fn remove(state: &Arc<State>, t: Tenant) {
             task.abort();
         }
     }
-    state.lock_tenants().remove(&t.name);
+    if let Some(TenantState::Up(rt)) = state.lock_tenants().remove(&t.name) {
+        // closes its open connections
+        rt.stop();
+    }
     let name = t.name.clone();
     match tokio::task::spawn_blocking(move || netns::tear_down(&t)).await {
         Ok(Ok(())) => info!("tenant {name} removed"),
@@ -213,7 +230,7 @@ async fn remove(state: &Arc<State>, t: Tenant) {
 
 /// Reads the file again. If it does not read, nothing changes. Otherwise per tenant: removed
 /// ones go, changed wires are rebuilt, changed rules are swapped in place (open connections
-/// stay), new ones come up.
+/// that the new rules still allow stay), new ones come up.
 async fn reload(state: &Arc<State>) {
     let new = match sekimore_gw_config::load(&state.config_path) {
         Ok(c) => c,
@@ -243,6 +260,12 @@ async fn reload(state: &Arc<State>) {
             *g = Arc::new(Resolver::new(servers));
         }
     }
+    let filter = Arc::new(address_filter(&new));
+    *state
+        .shared
+        .filter
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = filter;
     let current: BTreeMap<String, TenantState> = state.lock_tenants().clone();
     let mut add = Vec::new();
     for (name, st) in &current {
@@ -272,10 +295,19 @@ async fn reload(state: &Arc<State>) {
             add.push(t.clone());
         }
     }
-    add_all(state, add).await;
+    let failed = add_all(state, add).await;
     *state.config.lock().unwrap_or_else(|p| p.into_inner()) = new;
-    *state.last_reload.lock().unwrap_or_else(|p| p.into_inner()) = Some((now_unix(), Ok(())));
-    info!("reloaded tenants={}", state.lock_tenants().len());
+    let result = if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    };
+    *state.last_reload.lock().unwrap_or_else(|p| p.into_inner()) = Some((now_unix(), result));
+    info!(
+        "reloaded tenants={} failed={}",
+        state.lock_tenants().len(),
+        failed.len()
+    );
 }
 
 /// Every tenant holds sockets; the soft limit on open files goes up to the hard one, so one busy

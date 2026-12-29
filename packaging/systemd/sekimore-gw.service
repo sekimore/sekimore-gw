@@ -12,7 +12,8 @@ Restart=always
 RestartSec=200ms
 RuntimeDirectory=sekimore-gw
 RuntimeDirectoryPreserve=yes
-LimitNOFILE=65536
+# 64 tenants x (512 connections x 2 sockets + 128 DNS queries + listeners), with room to spare
+LimitNOFILE=131072
 
 # The tenants' network namespaces, interfaces and guards live in the kernel, not in the process:
 # they stay while the service is stopped or restarting (nothing passes, as no listener is
@@ -34,6 +35,10 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=net mnt
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
+# @mount: `ip netns add` and `ip netns exec` mount in a namespace of their own;
+# @privileged: setns and the network sysctls
+SystemCallFilter=@system-service @mount @privileged
+SystemCallErrorNumber=EPERM
 UMask=0077
 
 [Install]

@@ -10,6 +10,7 @@
 //!   upstream: [192.0.2.53]        # optional; default: the IPv4 nameservers of /etc/resolv.conf
 //! api:
 //!   socket: /run/sekimore-gw/api.sock   # optional
+//! deny: [203.0.113.7]             # optional; added to the built-in refused ranges
 //! tenants:
 //!   - name: sandbox
 //!     mac: "02:00:5e:10:01:01"     # the wire interface, found by its MAC
@@ -18,7 +19,8 @@
 //!       mac: "02:00:5e:10:01:02"   # the one host on the other end
 //!       address: 10.100.1.2
 //!     allow_domains: [pypi.org, .pythonhosted.org]
-//!     allow_ssh: []                # names (also in allow_domains) reachable on TCP 22
+//!     allow_tcp: ["git.example:22"]  # TCP to these names at the addresses this tenant's DNS
+//!                                  # gave for them; only port 22 in this version
 //! ```
 
 use std::collections::HashSet;
@@ -26,7 +28,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use sekimore_gw_core::{AllowList, normalize_host};
+use sekimore_gw_core::{AllowList, normalize_host, parse_cidr};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/sekimore-gw/gateway.yml";
@@ -53,6 +55,8 @@ impl std::error::Error for ConfigError {}
 pub struct Config {
     pub dns_upstream: Vec<Ipv4Addr>,
     pub api_socket: PathBuf,
+    /// Ranges no name may resolve to or be connected to, on top of the built-in ones
+    pub deny: Vec<(Ipv4Addr, u8)>,
     pub tenants: Vec<Tenant>,
 }
 
@@ -97,7 +101,10 @@ pub struct Tenant {
     pub peer_mac: Mac,
     pub peer_address: Ipv4Addr,
     pub allow_domains: Vec<String>,
-    pub allow_ssh: Vec<String>,
+    /// `(name, port)`: TCP to `name` on `port`, judged by "this tenant's DNS answered that
+    /// address for that name". Separate from `allow_domains`: the name is answered, but TLS and
+    /// HTTP to it are not allowed unless it is in `allow_domains` as well.
+    pub allow_tcp: Vec<(String, u16)>,
 }
 
 impl Tenant {
@@ -133,6 +140,8 @@ struct RawConfig {
     #[serde(default)]
     api: Option<RawApi>,
     #[serde(default)]
+    deny: Vec<String>,
+    #[serde(default)]
     tenants: Vec<RawTenant>,
 }
 
@@ -158,7 +167,7 @@ struct RawTenant {
     #[serde(default)]
     allow_domains: Vec<String>,
     #[serde(default)]
-    allow_ssh: Vec<String>,
+    allow_tcp: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -214,6 +223,17 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
             PathBuf::from(a.socket)
         }
     };
+    let deny = raw
+        .deny
+        .iter()
+        .map(|c| {
+            parse_cidr(c).ok_or_else(|| {
+                ConfigError(format!(
+                    "deny: {c:?} is not an IPv4 address or network (a.b.c.d/n)"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
     if raw.tenants.len() > MAX_TENANTS {
         return Err(ConfigError(format!("tenants: more than {MAX_TENANTS}")));
     }
@@ -226,6 +246,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     Ok(Config {
         dns_upstream,
         api_socket,
+        deny,
         tenants,
     })
 }
@@ -295,16 +316,27 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
     if a == p {
         return Err(e("address and peer.address are the same".into()));
     }
-    let allow = AllowList::parse(&r.allow_domains).map_err(|x| e(format!("allow_domains: {x}")))?;
-    let mut allow_ssh = Vec::new();
-    for h in &r.allow_ssh {
+    AllowList::parse(&r.allow_domains).map_err(|x| e(format!("allow_domains: {x}")))?;
+    let mut allow_tcp = Vec::new();
+    for entry in &r.allow_tcp {
+        let (h, port) = entry
+            .rsplit_once(':')
+            .ok_or_else(|| e(format!("allow_tcp: {entry:?} is not host:port")))?;
         let n = normalize_host(h)
             .filter(|n| n == h)
-            .ok_or_else(|| e(format!("allow_ssh: {h:?} is not a lower-case host name")))?;
-        if !allow.allows_normalized(&n) {
-            return Err(e(format!("allow_ssh: {h:?} is not in allow_domains")));
+            .ok_or_else(|| e(format!("allow_tcp: {h:?} is not a lower-case host name")))?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| e(format!("allow_tcp: {entry:?} is not host:port")))?;
+        if port != 22 {
+            return Err(e(format!(
+                "allow_tcp: {entry:?}: only port 22 is supported in this version"
+            )));
         }
-        allow_ssh.push(n);
+        if allow_tcp.contains(&(n.clone(), port)) {
+            return Err(e(format!("allow_tcp: {entry:?} is listed twice")));
+        }
+        allow_tcp.push((n, port));
     }
     Ok(Tenant {
         name: r.name,
@@ -314,7 +346,7 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
         peer_mac,
         peer_address,
         allow_domains: r.allow_domains,
-        allow_ssh,
+        allow_tcp,
     })
 }
 
@@ -369,7 +401,7 @@ tenants:
     address: 10.100.2.1/24
     peer: { mac: "02:00:5e:10:02:02", address: 10.100.2.2 }
     allow_domains: [.github.com]
-    allow_ssh: [github.com]
+    allow_tcp: ["github.com:22"]
 "#;
 
     fn err(text: &str) -> String {
@@ -387,7 +419,11 @@ tenants:
         assert_eq!(t.netns(), "gwt-trusted");
         assert_eq!(t.mac.to_string(), "02:00:5e:10:02:01");
         assert_eq!((t.address.to_string(), t.prefix), ("10.100.2.1".into(), 24));
-        assert_eq!(t.allow_ssh, ["github.com"]);
+        assert_eq!(t.allow_tcp, [("github.com".to_string(), 22)]);
+        assert!(c.deny.is_empty());
+        let d = parse(&GOOD.replace("tenants:", "deny: [203.0.113.0/24, 192.0.2.7]\ntenants:"))
+            .unwrap();
+        assert_eq!(d.deny.len(), 2);
         assert!(t.allow_list().allows("api.github.com"));
         // no tenants at all is a valid file (the packaged default)
         assert!(parse("mode: standalone\n").unwrap().tenants.is_empty());
@@ -399,14 +435,14 @@ tenants:
         assert!(
             err(&GOOD.replace("  upstream:", "  upsteam:")).contains("unknown field `upsteam`")
         );
-        assert!(err(&GOOD.replace("    allow_ssh:", "    allow_shh:")).contains("allow_shh"));
+        assert!(err(&GOOD.replace("    allow_tcp:", "    allow_ssh:")).contains("allow_ssh"));
         assert!(
             err(&GOOD.replace("address: 10.100.1.2 }", "address: 10.100.1.2, port: 1 }"))
                 .contains("unknown field `port`")
         );
         // a key from another tool's format is not quietly skipped
         assert!(
-            err(&GOOD.replace("    allow_ssh:", "    ports: [8080]\n    allow_ssh:"))
+            err(&GOOD.replace("    allow_tcp:", "    ports: [8080]\n    allow_tcp:"))
                 .contains("ports")
         );
     }
@@ -415,8 +451,8 @@ tenants:
     fn refuses_duplicate_keys_and_wrong_types() {
         assert!(err("mode: standalone\nmode: standalone\n").contains("duplicate"));
         assert!(
-            err(&GOOD.replace("allow_ssh: [github.com]", "allow_ssh: github.com"))
-                .contains("allow_ssh")
+            err(&GOOD.replace("allow_tcp: [\"github.com:22\"]", "allow_tcp: github.com"))
+                .contains("allow_tcp")
         );
         assert!(err("mode: standalone\ntenants: {}\n").contains("tenants"));
         assert!(err("mode: [standalone]\n").contains("mode"));
@@ -455,16 +491,21 @@ tenants:
             ),
             ("[pypi.org,", "[192.0.2.1,", "allow_domains"),
             ("[pypi.org,", "[\"*.org\",", "top-level"),
+            ("\"github.com:22\"", "\"github.com:443\"", "only port 22"),
+            ("\"github.com:22\"", "\"github.com:2222\"", "only port 22"),
+            ("\"github.com:22\"", "\"github.com\"", "host:port"),
+            ("\"github.com:22\"", "\"github.com:x\"", "host:port"),
+            ("\"github.com:22\"", "\"github.com:\"", "host:port"),
+            ("\"github.com:22\"", "\"GitHub.com:22\"", "lower-case"),
+            ("\"github.com:22\"", "\"*.github.com:22\"", "lower-case"),
+            ("\"github.com:22\"", "\"192.0.2.1:22\"", "lower-case"),
             (
-                "allow_ssh: [github.com]",
-                "allow_ssh: [gitlab.com]",
-                "not in allow_domains",
+                "\"github.com:22\"",
+                "\"github.com:22\", \"github.com:22\"",
+                "twice",
             ),
-            (
-                "allow_ssh: [github.com]",
-                "allow_ssh: [GitHub.com]",
-                "lower-case",
-            ),
+            ("tenants:", "deny: [203.0.113.1/24]\ntenants:", "deny:"),
+            ("tenants:", "deny: [example.com]\ntenants:", "deny:"),
             ("upstream: [192.0.2.53]", "upstream: [dns.example]", "IPv4"),
             ("upstream: [192.0.2.53]", "upstream: []", "empty"),
         ];

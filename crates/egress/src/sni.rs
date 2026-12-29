@@ -9,11 +9,15 @@ const CONTENT_HANDSHAKE: u8 = 22;
 const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 const EXT_SERVER_NAME: u16 = 0;
 const MAX_RECORD: usize = 16 * 1024 + 256;
+/// Clients send a ClientHello in one record, a few with large key shares; more than this is an
+/// attempt to make the parse expensive.
+pub const MAX_RECORDS: usize = 16;
 
 /// Reads the bytes received so far. Records are joined until the ClientHello is complete.
 pub fn parse(buf: &[u8]) -> Peek {
     let mut hs: Vec<u8> = Vec::new();
     let mut at = 0;
+    let mut records = 0;
     loop {
         // is the handshake message complete?
         if let [t, a, b, c, ..] = hs[..] {
@@ -28,11 +32,8 @@ pub fn parse(buf: &[u8]) -> Peek {
                 return client_hello(body);
             }
         }
-        let Some(header) = buf.get(at..at + 5) else {
-            return Peek::NeedMore;
-        };
-        let [ctype, major, _minor, hi, lo] = header else {
-            return Peek::NeedMore;
+        let Some([ctype, major, _minor, hi, lo]) = buf.get(at..at + 5) else {
+            return Peek::NeedMore(at + 5);
         };
         if *ctype != CONTENT_HANDSHAKE {
             return Peek::Invalid("not a TLS handshake record");
@@ -44,8 +45,12 @@ pub fn parse(buf: &[u8]) -> Peek {
         if rlen == 0 || rlen > MAX_RECORD {
             return Peek::Invalid("bad TLS record length");
         }
+        records += 1;
+        if records > MAX_RECORDS {
+            return Peek::Invalid("ClientHello in too many records");
+        }
         let Some(frag) = buf.get(at + 5..at + 5 + rlen) else {
-            return Peek::NeedMore;
+            return Peek::NeedMore(at + 5 + rlen);
         };
         hs.extend_from_slice(frag);
         if hs.len() > MAX_CLIENT_HELLO + 4 {
@@ -241,7 +246,11 @@ pub(crate) mod tests {
     fn needs_more_until_complete_in_every_split() {
         let full = client_hello_with_sni("files.pythonhosted.org");
         for cut in 0..full.len() {
-            assert_eq!(parse(&full[..cut]), Peek::NeedMore, "cut at {cut}");
+            let Peek::NeedMore(n) = parse(&full[..cut]) else {
+                panic!("cut at {cut}")
+            };
+            // the hint never asks for more than the whole message, nor for what is there
+            assert!(n > cut && n <= full.len(), "cut at {cut}: {n}");
         }
         // bytes after the ClientHello (early data) do not matter
         let mut more = full.clone();
@@ -254,15 +263,26 @@ pub(crate) mod tests {
         let mut exts = other_ext(21, 3000);
         exts.extend(sni_ext(b"pypi.org"));
         let hs = handshake(&hello_body(Some(&exts)));
-        for chunk in [1, 7, 100, 1000] {
+        for chunk in [250, 1000, 2000] {
             let r = records(&hs, chunk);
             assert_eq!(
                 parse(&r),
                 Peek::Found("pypi.org".into()),
                 "records of {chunk}"
             );
-            assert_eq!(parse(&r[..r.len() - 1]), Peek::NeedMore);
+            assert_eq!(parse(&r[..r.len() - 1]), Peek::NeedMore(r.len()));
         }
+    }
+
+    #[test]
+    fn a_drip_of_tiny_records_is_refused() {
+        let hs = handshake(&hello_body(Some(&sni_ext(b"pypi.org"))));
+        assert_eq!(
+            parse(&records(&hs, 1)),
+            Peek::Invalid("ClientHello in too many records")
+        );
+        let within = hs.len().div_ceil(MAX_RECORDS);
+        assert_eq!(parse(&records(&hs, within)), Peek::Found("pypi.org".into()));
     }
 
     #[test]
@@ -291,7 +311,7 @@ pub(crate) mod tests {
         let mut big = vec![22, 3, 1, 0, 4, 1, 0x01, 0x00, 0x00];
         assert_eq!(parse(&big), Peek::Invalid("ClientHello too large"));
         big.truncate(5);
-        assert_eq!(parse(&big), Peek::NeedMore);
+        assert_eq!(parse(&big), Peek::NeedMore(5 + 4));
         // a real one just over the cap, in many records
         let exts = other_ext(21, MAX_CLIENT_HELLO);
         let hs = handshake(&hello_body(Some(&exts)));

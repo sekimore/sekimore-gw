@@ -1,0 +1,8 @@
+# systemd-networkd: leave the wire interfaces of sekimore-gw alone (no DHCP, no address, not
+# brought up). Copy to /etc/systemd/network/ and list the MAC of every wire interface.
+# On netplan hosts, do not list the wire interfaces in netplan either.
+[Match]
+MACAddress=02:00:5e:10:01:01 02:00:5e:10:02:01
+
+[Link]
+Unmanaged=yes

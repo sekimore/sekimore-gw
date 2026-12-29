@@ -12,6 +12,12 @@ use crate::guard;
 
 /// The interface's name inside the tenant's namespace.
 pub const LAN: &str = "lan0";
+/// Where a wire interface goes when its tenant is removed: down, no address, no IPv6, and not
+/// in the host's namespace where a network manager could pick it up.
+pub const PARKED: &str = "gw-parked";
+/// Called by absolute path, not looked up in PATH.
+pub const IP: &str = "/usr/sbin/ip";
+pub const NFT: &str = "/usr/sbin/nft";
 
 fn err(msg: String) -> io::Error {
     io::Error::other(msg)
@@ -46,7 +52,7 @@ fn run(prog: &str, args: &[&str], stdin: Option<&str>) -> io::Result<String> {
 }
 
 fn ip(args: &[&str]) -> io::Result<String> {
-    run("ip", args, None)
+    run(IP, args, None)
 }
 
 pub fn netns_path(ns: &str) -> String {
@@ -146,11 +152,16 @@ pub fn bring_up(t: &Tenant) -> io::Result<Outcome> {
         }
     }
     if outcome == Outcome::Created {
-        let root = links(None)?;
-        let link = root
-            .iter()
-            .find(|l| l.mac == Some(t.mac))
-            .ok_or_else(|| err(format!("no interface with MAC {}", t.mac)))?;
+        // in the host's namespace, or parked from an earlier tenant
+        let mut from = None;
+        let mut found = links(None)?.into_iter().find(|l| l.mac == Some(t.mac));
+        if found.is_none() && netns_exists(PARKED) {
+            found = links(Some(PARKED))?
+                .into_iter()
+                .find(|l| l.mac == Some(t.mac));
+            from = Some(PARKED);
+        }
+        let link = found.ok_or_else(|| err(format!("no interface with MAC {}", t.mac)))?;
         if link.up {
             return Err(err(format!(
                 "interface {} ({}) is up; a wire interface must be handed over down",
@@ -159,7 +170,10 @@ pub fn bring_up(t: &Tenant) -> io::Result<Outcome> {
         }
         ip(&["netns", "add", &ns])?;
         let r = (|| {
-            ip(&["link", "set", "dev", &link.name, "netns", &ns])?;
+            match from {
+                Some(p) => ip(&["-n", p, "link", "set", "dev", &link.name, "netns", &ns])?,
+                None => ip(&["link", "set", "dev", &link.name, "netns", &ns])?,
+            };
             ip(&["-n", &ns, "link", "set", "dev", &link.name, "name", LAN])?;
             Ok::<_, io::Error>(())
         })();
@@ -170,8 +184,8 @@ pub fn bring_up(t: &Tenant) -> io::Result<Outcome> {
     }
     in_netns(&ns, write_sysctls)?;
     run(
-        "ip",
-        &["netns", "exec", &ns, "nft", "-f", "-"],
+        IP,
+        &["netns", "exec", &ns, NFT, "-f", "-"],
         Some(&guard::ruleset(t)),
     )?;
     let peer = t.peer_address.to_string();
@@ -197,8 +211,8 @@ pub fn bring_up(t: &Tenant) -> io::Result<Outcome> {
     Ok(outcome)
 }
 
-/// Gives the interface back to the service's namespace, down and renamed `gx<mac>`, and deletes
-/// the tenant's namespace.
+/// Parks the interface (down, renamed `gx<mac>`, in `gw-parked`) and deletes the tenant's
+/// namespace. The interface does not go back to the host's namespace, where nothing guards it.
 pub fn tear_down(t: &Tenant) -> io::Result<()> {
     tear_down_ns(&t.netns())
 }
@@ -207,7 +221,7 @@ fn tear_down_ns(ns: &str) -> io::Result<()> {
     if !netns_exists(ns) {
         return Ok(());
     }
-    let me = std::process::id().to_string();
+    ensure_parked()?;
     let mut first_err = None;
     for l in links(Some(ns))? {
         // lo and the per-namespace fallback tunnels (no MAC, or an all-zero one) stay and go
@@ -223,7 +237,7 @@ fn tear_down_ns(ns: &str) -> io::Result<()> {
             ip(&["-n", ns, "link", "set", "dev", &l.name, "down"])?;
             ip(&["-n", ns, "-4", "addr", "flush", "dev", &l.name])?;
             ip(&["-n", ns, "link", "set", "dev", &l.name, "name", &back])?;
-            ip(&["-n", ns, "link", "set", "dev", &back, "netns", &me])?;
+            ip(&["-n", ns, "link", "set", "dev", &back, "netns", PARKED])?;
             Ok::<_, io::Error>(())
         })();
         if let Err(e) = r {
@@ -234,11 +248,42 @@ fn tear_down_ns(ns: &str) -> io::Result<()> {
     first_err.map_or(Ok(()), Err)
 }
 
+fn ensure_parked() -> io::Result<()> {
+    if netns_exists(PARKED) {
+        return Ok(());
+    }
+    ip(&["netns", "add", PARKED])?;
+    in_netns(PARKED, || {
+        for k in ["all", "default"] {
+            let p = format!("/proc/sys/net/ipv6/conf/{k}/disable_ipv6");
+            std::fs::write(&p, "1").map_err(|e| err(format!("{p}: {e}")))?;
+        }
+        Ok(())
+    })
+}
+
+/// The IPv4 addresses of the host's own namespace (where the service runs).
+pub fn host_addresses() -> io::Result<Vec<std::net::Ipv4Addr>> {
+    Ok(parse_addresses(&ip(&["-j", "-4", "addr", "show"])?))
+}
+
+pub fn parse_addresses(json: &str) -> Vec<std::net::Ipv4Addr> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|l| l.get("addr_info")?.as_array())
+        .flatten()
+        .filter_map(|a| a.get("local")?.as_str()?.parse().ok())
+        .collect()
+}
+
 /// The guard's counters in the tenant's namespace.
 pub fn counters(ns: &str) -> io::Result<Vec<(String, u64)>> {
     let out = run(
-        "ip",
-        &["netns", "exec", ns, "nft", "-j", "list", "counters"],
+        IP,
+        &["netns", "exec", ns, NFT, "-j", "list", "counters"],
         None,
     )?;
     Ok(guard::parse_counters(&out))
@@ -260,5 +305,14 @@ mod tests {
         assert!(l[2].up);
         assert_eq!(l[2].mac, Mac::parse("02:00:5e:10:02:01"));
         assert!(parse_links("garbage").is_empty());
+    }
+
+    #[test]
+    fn addresses_from_ip_json() {
+        let j = r#"[{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
+            {"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24},
+             {"family":"inet","local":"192.0.2.11","prefixlen":32}]},{"ifname":"x"}]"#;
+        let a: Vec<String> = parse_addresses(j).iter().map(|i| i.to_string()).collect();
+        assert_eq!(a, ["127.0.0.1", "192.0.2.10", "192.0.2.11"]);
     }
 }

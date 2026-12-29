@@ -5,6 +5,9 @@ prints one line: "ok <detail>" or "fail <detail>", and exits 0 either way (the c
   probe.py dns SERVER NAME [--type A|AAAA] [--tcp]   rcode=<n> answers=<ip,...>
   probe.py tls HOST PORT [--sni NAME]                the first line the server sends after the handshake
   probe.py http HOST PORT --host NAME                the body
+  probe.py pipeline HOST PORT --host A --host2 B     two keep-alive requests in one write; the
+                                                     bodies that came back, and whether it closed
+  probe.py raw HOST PORT --data TEXT                 sends TEXT (\\r \\n unescaped); the reply
   probe.py tcp HOST PORT                             the first line the server sends (a banner)
   probe.py talk HOST PORT                            sends an HTTP request; how many bytes came back
   probe.py ports HOST PORT...                        "PORT open|closed|filtered" per port
@@ -133,6 +136,46 @@ def cmd_http(a):
     return out(True, b.split(b"\r\n\r\n", 1)[1].decode(errors="replace").strip())
 
 
+def read_all(s):
+    b = b""
+    try:
+        while True:
+            c = s.recv(4096)
+            if not c:
+                return b, "closed"
+            b += c
+    except socket.timeout:
+        return b, "open"
+
+
+def cmd_pipeline(a):
+    req = "GET / HTTP/1.1\r\nHost: %s\r\n\r\n"
+    try:
+        s = socket.create_connection((a.host, a.port), TIMEOUT)
+        s.settimeout(TIMEOUT)
+        s.sendall((req % a.host_header + req % a.host2).encode())
+        b, state = read_all(s)
+    except OSError as e:
+        return out(False, type(e).__name__ + ": " + str(e))
+    bodies = [x.decode(errors="replace") for x in b.split(b"\r\n\r\n")[1:]]
+    bodies = [x.split("\n")[0] for x in bodies if x]
+    return out(bool(bodies), "%s; %s" % (" | ".join(bodies) or "no response", state))
+
+
+def cmd_raw(a):
+    data = a.data.replace("\\r", "\r").replace("\\n", "\n").encode()
+    try:
+        s = socket.create_connection((a.host, a.port), TIMEOUT)
+        s.settimeout(TIMEOUT)
+        s.sendall(data)
+        b, state = read_all(s)
+    except OSError as e:
+        return out(False, type(e).__name__ + ": " + str(e))
+    if not b:
+        return out(False, "no response; %s" % state)
+    return out(True, b.split(b"\r\n\r\n", 1)[-1].decode(errors="replace").strip())
+
+
 def cmd_tcp(a):
     try:
         s = socket.create_connection((a.host, a.port), TIMEOUT)
@@ -207,12 +250,14 @@ def main():
     d.add_argument("--type", default="A")
     d.add_argument("--tcp", action="store_true")
     d.add_argument("--timeout", type=float, default=TIMEOUT)
-    for n in ("tls", "http", "tcp", "talk", "hold"):
+    for n in ("tls", "http", "tcp", "talk", "hold", "pipeline", "raw"):
         p = sub.add_parser(n)
         p.add_argument("host")
         p.add_argument("port", type=int)
         p.add_argument("--sni")
         p.add_argument("--host", dest="host_header")
+        p.add_argument("--host2")
+        p.add_argument("--data")
         p.add_argument("--wait")
     p = sub.add_parser("ports")
     p.add_argument("host")

@@ -35,6 +35,9 @@ install -D -m 0644 packaging/gateway.yml "$d/etc/sekimore-gw/gateway.yml"
 install -D -m 0644 packaging/deb/copyright "$d/usr/share/doc/sekimore-gw/copyright"
 install -D -m 0644 THIRD-PARTY.md "$d/usr/share/doc/sekimore-gw/THIRD-PARTY.md"
 install -D -m 0644 LICENSE "$d/usr/share/doc/sekimore-gw/LICENSE"
+for f in packaging/examples/*; do
+  install -D -m 0644 "$f" "$d/usr/share/doc/sekimore-gw/examples/$(basename "$f")"
+done
 mkdir -p "$d/DEBIAN"
 size=$(du -sk "$d" | cut -f1)
 cat > "$d/DEBIAN/control" <<CTRL

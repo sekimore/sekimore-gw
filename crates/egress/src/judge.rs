@@ -11,15 +11,16 @@ use crate::Peek;
 pub enum Kind {
     Tls,
     Http,
-    /// TCP 22 to a host named in `allow_ssh`: judged by the address the tenant's DNS answered
-    Ssh,
+    /// TCP to a host named in `allow_tcp` (port 22 only for now): judged by the address the
+    /// tenant's DNS answered for that name
+    NamedTcp,
 }
 
 pub fn kind(port: u16) -> Option<Kind> {
     match port {
         443 => Some(Kind::Tls),
         80 => Some(Kind::Http),
-        22 => Some(Kind::Ssh),
+        22 => Some(Kind::NamedTcp),
         _ => None,
     }
 }
@@ -40,7 +41,7 @@ pub enum Verdict {
 pub struct Rules<'a> {
     pub own: Ipv4Addr,
     pub allow: &'a AllowList,
-    pub allow_ssh: &'a [String],
+    pub allow_tcp: &'a [(String, u16)],
     pub filter: &'a AddressFilter,
 }
 
@@ -58,7 +59,7 @@ pub fn precheck(orig: SocketAddrV4, r: &Rules<'_>) -> Result<Kind, String> {
 /// For TLS and HTTP, once the parser has a result other than `NeedMore`.
 pub fn by_name(peek: Peek, orig: SocketAddrV4, r: &Rules<'_>) -> Verdict {
     match peek {
-        Peek::NeedMore => Verdict::Deny("incomplete".into()),
+        Peek::NeedMore(_) => Verdict::Deny("incomplete".into()),
         Peek::Missing => Verdict::Deny("no server name (direct IP)".into()),
         Peek::Invalid(why) => Verdict::Deny(why.into()),
         Peek::Found(raw) => match normalize_host(&raw) {
@@ -78,20 +79,22 @@ pub fn by_name(peek: Peek, orig: SocketAddrV4, r: &Rules<'_>) -> Verdict {
     }
 }
 
-/// For SSH: `given` are the names the tenant's DNS answered the original address for.
-pub fn ssh(orig: SocketAddrV4, given: &[String], r: &Rules<'_>) -> Verdict {
+/// For `allow_tcp`: `given` are the names the tenant's DNS answered the original address for.
+/// A name only in `allow_domains` does not count: TLS and HTTP are judged by name, this by
+/// address.
+pub fn named_tcp(orig: SocketAddrV4, given: &[String], r: &Rules<'_>) -> Verdict {
+    let port = orig.port();
     match given
         .iter()
-        .find(|n| r.allow_ssh.contains(n) && r.allow.allows_normalized(n))
+        .find(|n| r.allow_tcp.iter().any(|(h, p)| h == *n && *p == port))
     {
         Some(n) => Verdict::Connect {
             name: n.clone(),
-            port: 22,
+            port,
             prefer: Some(*orig.ip()),
         },
         None => Verdict::Deny(format!(
-            "{} was not answered for a name in allow_ssh",
-            orig.ip()
+            "{orig} was not answered for a name in allow_tcp with that port"
         )),
     }
 }
@@ -125,12 +128,13 @@ mod tests {
     #[test]
     fn verdicts() {
         let allow = AllowList::parse(&["pypi.org", "github.com"]).unwrap();
-        let ssh_hosts = vec!["github.com".to_string()];
+        let tcp = vec![("git.example".to_string(), 22)];
         let filter = AddressFilter::default();
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
         let r = Rules {
             own: "10.100.1.1".parse().unwrap(),
             allow: &allow,
-            allow_ssh: &ssh_hosts,
+            allow_tcp: &tcp,
             filter: &filter,
         };
         assert_eq!(precheck(sa("198.51.100.20:443"), &r), Ok(Kind::Tls));
@@ -166,20 +170,30 @@ mod tests {
             by_name(Peek::Missing, sa("198.51.100.20:443"), &r),
             Verdict::Deny(_)
         ));
-        // SSH: only an address answered for a name in allow_ssh
+        // allow_tcp: only an address answered for a name listed with that port; a name in
+        // allow_domains alone does not open TCP 22
+        assert_eq!(
+            named_tcp(sa("198.51.100.30:22"), &["git.example".into()], &r),
+            Verdict::Connect {
+                name: "git.example".into(),
+                port: 22,
+                prefer: Some(ip("198.51.100.30"))
+            }
+        );
+        for given in [
+            &["pypi.org".to_string()][..],
+            &[],
+            &["xgit.example".to_string()],
+        ] {
+            assert!(matches!(
+                named_tcp(sa("198.51.100.30:22"), given, &r),
+                Verdict::Deny(_)
+            ));
+        }
         assert!(matches!(
-            ssh(sa("198.51.100.30:22"), &["github.com".into()], &r),
-            Verdict::Connect { .. }
-        ));
-        assert!(matches!(
-            ssh(sa("198.51.100.30:22"), &["pypi.org".into()], &r),
+            named_tcp(sa("198.51.100.30:2222"), &["git.example".into()], &r),
             Verdict::Deny(_)
         ));
-        assert!(matches!(
-            ssh(sa("198.51.100.30:22"), &[], &r),
-            Verdict::Deny(_)
-        ));
-        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
         assert_eq!(
             pick(&[ip("10.0.0.1"), ip("198.51.100.1")], None, &filter),
             Some(ip("198.51.100.1"))

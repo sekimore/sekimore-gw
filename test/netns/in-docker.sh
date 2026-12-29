@@ -10,7 +10,7 @@ deb=${1:-}
 if [ -z "$deb" ]; then deb=$("$root/packaging/deb/build.sh" | tail -n 1); fi
 deb=$(cd "$(dirname "$deb")" && pwd)/$(basename "$deb")
 img=sekimore-gw-netns-test
-docker build -q --build-arg "BASE=${BASE:-debian:trixie}" -t "$img" "$here" >/dev/null
+docker build -q ${BASE:+--build-arg "BASE=$BASE"} -t "$img" "$here" >/dev/null
 mkdir -p "$here/out"
 rc=0
 docker run --rm --privileged --entrypoint bash \
