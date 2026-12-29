@@ -392,6 +392,26 @@ case "$hb:$pk:$pkst:$pk6:$inroot:$nsb:$back" in fail*":$gx:state DOWN:1:0:0:ok r
   row gw.tenant.remove PASS "tenant b removed by reload: its open TLS connection '$hb'; gwt-b gone; the interface is $pk in gw-parked ($pkst, IPv6 off there), not in the host's namespace; added again: DNS $back" ;;
   *) row gw.tenant.remove FAIL "held '$hb'; parked '$pk' '$pkst' ipv6-off=$pk6; in root ns $inroot; gwt-b $nsb; re-added DNS '$back'" ;; esac
 
+# --- gw.reload.partial: a reload whose new tenant fails (no interface with its MAC) reports it in
+# last_reload, and the other tenants keep working
+{ config "" "$B_RULES, later.example"; cat <<YML
+  - name: c
+    mac: "02:00:5e:10:09:01"
+    address: 10.100.9.1/24
+    peer: { mac: "02:00:5e:10:09:02", address: 10.100.9.2 }
+    allow_domains: [allowed.example]
+YML
+} > $CONF
+kill -HUP "$GW_PID"; sleep 0.5
+lr=$(sekimore-gw status --json | python3 -c 'import json,sys; s=json.load(sys.stdin); r=s["last_reload"]; print(s["state"], r["ok"], r["error"])')
+da=$(za $PROBE dns $GA allowed.example); db=$(zb $PROBE dns $GB allowed.example)
+config "" "$B_RULES, later.example" > $CONF
+kill -HUP "$GW_PID"; sleep 0.5
+lr2=$(sekimore-gw status --json | python3 -c 'import json,sys; s=json.load(sys.stdin); r=s["last_reload"]; print(s["state"], r["ok"])')
+case "$lr:$da:$db:$lr2" in "degraded False tenant c: no interface with MAC 02:00:5e:10:09:01:ok rcode=0 answers=$GOOD:ok rcode=0 answers=$GOOD:running True")
+  row gw.reload.partial PASS "reload adding tenant c without its interface: API '$lr'; a and b still answer ($da / $db); after removing c: '$lr2'" ;;
+  *) row gw.reload.partial FAIL "API '$lr'; a '$da'; b '$db'; after: '$lr2'" ;; esac
+
 # --- gw.config.strict
 config "    allow_shh: [x]" "$B_RULES, later.example, denied.example" > "$OUT/bad.yml"
 chk=$(sekimore-gw config check "$OUT/bad.yml" 2>&1); chk_rc=$?

@@ -31,6 +31,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A passed-through connection with no byte either way for this long is closed.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const TCP_DNS_IDLE: Duration = Duration::from_secs(10);
+/// After a plain HTTP response: how long the client's further bytes are read and dropped.
+const DRAIN: Duration = Duration::from_secs(1);
 /// DNS log lines per tenant: a burst, then this many per second; the rest are counted and the
 /// count is reported on the next line, so one zone cannot push the others out of the journal.
 const DNS_LOG_BURST: f64 = 100.0;
@@ -449,9 +451,9 @@ impl Runtime {
 }
 
 /// Copies both ways until both sides are done, no byte moved for `idle`, or the rules no
-/// longer allow the connection. `client_limit`: forward at most this many more client bytes,
-/// then stop reading the client (plain HTTP after its one request). Returns the bytes up, down
-/// and why it ended.
+/// longer allow the connection. `client_limit` (plain HTTP): forward at most this many more
+/// client bytes; what the client sends after that is read and dropped, and once the response
+/// is complete the connection ends. Returns the bytes up, down and why it ended.
 async fn pump(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
@@ -465,26 +467,29 @@ async fn pump(
     let (mut b1, mut b2) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
     let (mut up, mut down) = (0u64, 0u64);
     let mut left = client_limit;
-    let mut c_done = left == Some(0);
-    let mut u_done = false;
+    let (mut c_done, mut u_done) = (false, false);
     let mut deadline = tokio::time::Instant::now() + idle;
     while !(c_done && u_done) {
         tokio::select! {
             r = cr.read(&mut b1), if !c_done => match r {
                 Ok(0) | Err(_) => {
                     c_done = true;
-                    let _ = uw.shutdown().await;
+                    // a complete HTTP request is not followed by a half-close upstream
+                    if left.is_none_or(|l| l > 0) {
+                        let _ = uw.shutdown().await;
+                    }
                 }
                 Ok(n) => {
                     let n = left.map_or(n, |l| n.min(usize::try_from(l).unwrap_or(usize::MAX)));
-                    if uw.write_all(b1.get(..n).unwrap_or_default()).await.is_err() {
-                        return (up, down, "upstream write failed");
-                    }
-                    up += n as u64;
-                    if let Some(l) = left.as_mut() {
-                        *l -= n as u64;
-                        // what follows the request is not forwarded
-                        c_done = *l == 0;
+                    if n > 0 {
+                        let w = timeout(idle, uw.write_all(b1.get(..n).unwrap_or_default())).await;
+                        if !matches!(w, Ok(Ok(()))) {
+                            return (up, down, "upstream write failed");
+                        }
+                        up += n as u64;
+                        if let Some(l) = left.as_mut() {
+                            *l -= n as u64;
+                        }
                     }
                     deadline = tokio::time::Instant::now() + idle;
                 }
@@ -493,13 +498,19 @@ async fn pump(
                 Ok(0) | Err(_) => {
                     u_done = true;
                     let _ = cw.shutdown().await;
-                    // a plain HTTP response is complete: nothing more to forward either way
                     if left.is_some() {
-                        c_done = true;
+                        // HTTP: the response is complete. Read what the client still sends
+                        // for a moment, so closing does not reset the response it is reading.
+                        let _ = timeout(DRAIN, async {
+                            while matches!(cr.read(&mut b1).await, Ok(n) if n > 0) {}
+                        })
+                        .await;
+                        return (up, down, "closed");
                     }
                 }
                 Ok(n) => {
-                    if cw.write_all(b2.get(..n).unwrap_or_default()).await.is_err() {
+                    let w = timeout(idle, cw.write_all(b2.get(..n).unwrap_or_default())).await;
+                    if !matches!(w, Ok(Ok(()))) {
                         return (up, down, "client write failed");
                     }
                     down += n as u64;
@@ -538,7 +549,11 @@ async fn peek(s: &mut TcpStream, buf: &mut Vec<u8>, kind: Kind) -> Peek {
             let p = match kind {
                 Kind::Tls => sni::parse(buf),
                 _ => {
-                    if host::head_end(buf, searched).is_some() || buf.len() >= host::MAX_HEAD {
+                    let not_http = buf.first().is_some_and(|b| !b.is_ascii_uppercase());
+                    if not_http
+                        || host::head_end(buf, searched).is_some()
+                        || buf.len() >= host::MAX_HEAD
+                    {
                         host::parse(buf)
                     } else {
                         searched = buf.len();
@@ -651,6 +666,49 @@ mod tests {
         let mut back = Vec::new();
         zone.read_to_end(&mut back).await.unwrap();
         assert_eq!(back, b"response");
+    }
+
+    #[tokio::test]
+    async fn a_large_http_response_survives_a_pipelining_client() {
+        const BIG: usize = 4 * 1024 * 1024;
+        let (zone, mut gw_c) = pair().await;
+        let (mut gw_u, mut server) = pair().await;
+        let tx = rules_tx();
+        let mut rx = tx.subscribe();
+        let srv = tokio::spawn(async move {
+            server.write_all(&vec![b'x'; BIG]).await.unwrap();
+        });
+        let (mut zr, mut zw) = zone.into_split();
+        // the client sends further requests while the response is in flight, reading slowly
+        let reader = tokio::spawn(async move {
+            for _ in 0..20 {
+                let _ = zw
+                    .write_all(b"GET / HTTP/1.1\r\nHost: other.example\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut got = Vec::new();
+            zr.read_to_end(&mut got).await.unwrap();
+            (got.len(), zw)
+        });
+        let r = pump(
+            &mut gw_c,
+            &mut gw_u,
+            Some(0),
+            Duration::from_secs(5),
+            &mut rx,
+            allows_pypi,
+        )
+        .await;
+        srv.await.unwrap();
+        // the client's further requests were read and dropped, so closing does not reset
+        let mut rest = [0u8; 64];
+        let pending = timeout(Duration::from_millis(50), gw_c.read(&mut rest)).await;
+        assert!(!matches!(pending, Ok(Ok(n)) if n > 0), "{pending:?}");
+        drop(gw_c);
+        let (got, _zw) = reader.await.unwrap();
+        assert_eq!((r.0, r.1, r.2), (0, BIG as u64, "closed"));
+        assert_eq!(got, BIG);
     }
 
     #[tokio::test]

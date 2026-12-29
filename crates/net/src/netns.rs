@@ -252,7 +252,12 @@ fn ensure_parked() -> io::Result<()> {
     if netns_exists(PARKED) {
         return Ok(());
     }
-    ip(&["netns", "add", PARKED])?;
+    // tenants are torn down in parallel: another may have just made it
+    if let Err(e) = ip(&["netns", "add", PARKED])
+        && !netns_exists(PARKED)
+    {
+        return Err(e);
+    }
     in_netns(PARKED, || {
         for k in ["all", "default"] {
             let p = format!("/proc/sys/net/ipv6/conf/{k}/disable_ipv6");

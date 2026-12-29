@@ -17,8 +17,8 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   one peer MAC and one peer IPv4 source, ARP only for that pair, IPv6 off, DHCP dropped, and
   nothing addressed to the gateway but DNS and ping. It cannot be turned off.
 - DNS from the tenant's `allow_domains` and `allow_tcp` hosts; answers pointing at private,
-  loopback, link-local or other special addresses, the host's own addresses or the `deny`
-  ranges are dropped. IPv4 only.
+  loopback, link-local or other special addresses, the host's own addresses (read at start
+  and on reload: list one that comes later in `deny`) or the `deny` ranges are dropped. IPv4 only.
 - Egress: TCP is redirected to the gateway, judged by the TLS SNI (443) or the HTTP `Host` (80)
   without terminating TLS, and connected to the name as the gateway resolves it, never to the
   address the peer chose. Plain HTTP passes one request per connection (`Connection: close`).

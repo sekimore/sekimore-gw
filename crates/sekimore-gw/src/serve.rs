@@ -210,7 +210,8 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
     failed
 }
 
-async fn remove(state: &Arc<State>, t: Tenant) {
+/// Returns the error, if tearing down failed (the tenant is gone from the service either way).
+async fn remove(state: &Arc<State>, t: Tenant) -> Option<String> {
     if let Some(r) = state.lock_running().remove(&t.name) {
         for task in r.tasks {
             task.abort();
@@ -221,11 +222,16 @@ async fn remove(state: &Arc<State>, t: Tenant) {
         rt.stop();
     }
     let name = t.name.clone();
-    match tokio::task::spawn_blocking(move || netns::tear_down(&t)).await {
-        Ok(Ok(())) => info!("tenant {name} removed"),
-        Ok(Err(e)) => warning!("tenant {name} removed with an error: {e}"),
-        Err(e) => warning!("tenant {name} removed with an error: {e}"),
-    }
+    let e = match tokio::task::spawn_blocking(move || netns::tear_down(&t)).await {
+        Ok(Ok(())) => {
+            info!("tenant {name} removed");
+            return None;
+        }
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => e.to_string(),
+    };
+    warning!("tenant {name} removed with an error: {e}");
+    Some(format!("tenant {name} removal: {e}"))
 }
 
 /// Reads the file again. If it does not read, nothing changes. Otherwise per tenant: removed
@@ -268,19 +274,20 @@ async fn reload(state: &Arc<State>) {
         .unwrap_or_else(|p| p.into_inner()) = filter;
     let current: BTreeMap<String, TenantState> = state.lock_tenants().clone();
     let mut add = Vec::new();
+    let mut failed = Vec::new();
     for (name, st) in &current {
         let old_cfg = match st {
             TenantState::Up(rt) => rt.cfg.clone(),
             TenantState::Failed(t, _) => t.clone(),
         };
         match new.tenants.iter().find(|t| &t.name == name) {
-            None => remove(state, old_cfg).await,
+            None => failed.extend(remove(state, old_cfg).await),
             Some(t) => match st {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
                     rt.set_rules(TenantRules::of(t));
                 }
                 TenantState::Up(_) => {
-                    remove(state, old_cfg).await;
+                    failed.extend(remove(state, old_cfg).await);
                     add.push(t.clone());
                 }
                 TenantState::Failed(..) => {
@@ -295,7 +302,7 @@ async fn reload(state: &Arc<State>) {
             add.push(t.clone());
         }
     }
-    let failed = add_all(state, add).await;
+    failed.extend(add_all(state, add).await);
     *state.config.lock().unwrap_or_else(|p| p.into_inner()) = new;
     let result = if failed.is_empty() {
         Ok(())
