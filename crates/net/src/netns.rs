@@ -234,21 +234,6 @@ fn tear_down_ns(ns: &str) -> io::Result<()> {
     first_err.map_or(Ok(()), Err)
 }
 
-/// Tenant namespaces (`gwt-*`) left from an earlier run whose tenant is no longer configured:
-/// their interfaces are given back and the namespaces deleted. Returns the names removed.
-pub fn remove_stale(keep: &[String]) -> Vec<(String, io::Result<()>)> {
-    let Ok(dir) = std::fs::read_dir("/run/netns") else {
-        return Vec::new();
-    };
-    dir.filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.starts_with("gwt-") && !keep.contains(n))
-        .map(|n| {
-            let r = tear_down_ns(&n);
-            (n, r)
-        })
-        .collect()
-}
-
 /// The guard's counters in the tenant's namespace.
 pub fn counters(ns: &str) -> io::Result<Vec<(String, u64)>> {
     let out = run(

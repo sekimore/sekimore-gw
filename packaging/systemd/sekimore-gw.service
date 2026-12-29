@@ -23,6 +23,8 @@ LimitNOFILE=65536
 # namespace the /run/netns bind mounts that `ip netns add` makes would not be visible outside the
 # service, and would not survive a restart.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_BIND_SERVICE
+# lets the API socket belong to the admin group without CAP_CHOWN (the package creates it)
+SupplementaryGroups=sekimore-gw-admin
 AmbientCapabilities=
 NoNewPrivileges=yes
 LockPersonality=yes

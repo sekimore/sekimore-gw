@@ -58,10 +58,11 @@ cat > "$d/DEBIAN/postinst" <<'SH'
 set -e
 if [ "$1" = configure ]; then
   getent group sekimore-gw-admin >/dev/null || groupadd --system sekimore-gw-admin
+  # enabled also when installed into an image without a running systemd
+  [ -d /run/systemd/system ] && systemctl daemon-reload
+  if command -v systemctl >/dev/null; then systemctl enable sekimore-gw.service >/dev/null 2>&1 || true; fi
   if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload
-    systemctl enable sekimore-gw.service >/dev/null
-    systemctl restart sekimore-gw.service
+    systemctl restart sekimore-gw.service || echo "sekimore-gw: the service did not start: journalctl -u sekimore-gw" >&2
   fi
 fi
 SH

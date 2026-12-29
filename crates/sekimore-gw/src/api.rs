@@ -50,6 +50,7 @@ fn group_id(name: &str) -> Option<u32> {
 pub async fn serve(l: UnixListener, state: Arc<State>) {
     loop {
         let Ok((s, _)) = l.accept().await else {
+            crate::tenant::pause().await;
             continue;
         };
         let st = state.clone();

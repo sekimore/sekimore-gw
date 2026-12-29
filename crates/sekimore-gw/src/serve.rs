@@ -111,16 +111,6 @@ pub fn run(config_path: PathBuf) -> i32 {
             return 1;
         };
         raise_nofile();
-        let keep: Vec<String> = config.tenants.iter().map(Tenant::netns).collect();
-        for (ns, r) in tokio::task::spawn_blocking(move || netns::remove_stale(&keep))
-            .await
-            .unwrap_or_default()
-        {
-            match r {
-                Ok(()) => info!("removed {ns}: its tenant is no longer configured"),
-                Err(e) => warning!("could not remove {ns}: {e}"),
-            }
-        }
         add_all(&state, config.tenants.clone()).await;
         let up = state
             .lock_tenants()

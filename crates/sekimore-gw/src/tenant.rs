@@ -189,6 +189,7 @@ impl Runtime {
         let mut buf = vec![0u8; 1500];
         loop {
             let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                pause().await;
                 continue;
             };
             let Ok(permit) = self.dns_slots.clone().try_acquire_owned() else {
@@ -209,6 +210,7 @@ impl Runtime {
     async fn dns_tcp_loop(self: Arc<Self>, l: TcpListener) {
         loop {
             let Ok((mut s, from)) = l.accept().await else {
+                pause().await;
                 continue;
             };
             let Ok(permit) = self.dns_slots.clone().try_acquire_owned() else {
@@ -238,6 +240,7 @@ impl Runtime {
     async fn egress_loop(self: Arc<Self>, l: TcpListener) {
         loop {
             let Ok((s, from)) = l.accept().await else {
+                pause().await;
                 continue;
             };
             let Ok(slot) = self.conn_slots.clone().try_acquire_owned() else {
@@ -338,6 +341,11 @@ impl Runtime {
     }
 }
 
+/// After a failed accept or receive (out of descriptors, say): a short pause instead of a spin.
+pub async fn pause() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
 /// Reads until the parser for `kind` decides, within its cap.
 async fn peek(s: &mut TcpStream, buf: &mut Vec<u8>, kind: Kind) -> Peek {
     let cap = match kind {
@@ -371,7 +379,8 @@ fn truncate_udp(r: Vec<u8>, q: &[u8]) -> Vec<u8> {
         return r;
     }
     let Ok(req) = wire::parse(q) else { return r };
-    let mut t = wire::reply(&req, 0, &[]);
+    let rcode = r.get(3).map_or(0, |b| u16::from(b & 0x0F));
+    let mut t = wire::reply(&req, rcode, &[]);
     if let Some(b) = t.get_mut(2) {
         *b |= 0x02;
     }
