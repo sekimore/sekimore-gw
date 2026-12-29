@@ -1,0 +1,4 @@
+# udev: mark the wire interfaces of sekimore-gw unmanaged for NetworkManager as soon as they
+# appear (before any configuration file is read). Copy to /etc/udev/rules.d/, one line per MAC.
+SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="02:00:5e:10:01:01", ENV{NM_UNMANAGED}="1"
+SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="02:00:5e:10:02:01", ENV{NM_UNMANAGED}="1"

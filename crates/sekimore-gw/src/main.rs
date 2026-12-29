@@ -1,0 +1,17 @@
+//! `sekimore-gw`: the service (`serve`) and the CLI that talks to it over its unix socket.
+
+mod api;
+mod cli;
+mod log;
+mod serve;
+mod tenant;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The range of API versions this build answers (`/v1/...`).
+pub const API_MIN: u32 = 1;
+pub const API_MAX: u32 = 1;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(cli::main(&args));
+}

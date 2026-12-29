@@ -1,0 +1,16 @@
+[package]
+name = "sekimore-gw-config"
+description = "The strict reader of sekimore-gw's configuration file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sekimore-gw-core.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+
+[lints]
+workspace = true

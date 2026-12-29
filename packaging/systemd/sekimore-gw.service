@@ -1,0 +1,45 @@
+[Unit]
+Description=sekimore-gw gateway (one tenant per wire interface)
+Documentation=https://github.com/sekimore/sekimore-gw
+After=network.target
+Wants=network.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/sekimore-gw serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=200ms
+RuntimeDirectory=sekimore-gw
+RuntimeDirectoryPreserve=yes
+# 64 tenants x (512 connections x 2 sockets + 128 DNS queries + listeners), with room to spare
+LimitNOFILE=131072
+
+# The tenants' network namespaces, interfaces and guards live in the kernel, not in the process:
+# they stay while the service is stopped or restarting (nothing passes, as no listener is
+# there), and the next start adopts them.
+#
+# Hardening that does not create a private mount namespace. ProtectSystem=, ProtectHome=,
+# PrivateTmp=, ReadWritePaths= and similar options are left out on purpose: in a private mount
+# namespace the /run/netns bind mounts that `ip netns add` makes would not be visible outside the
+# service, and would not survive a restart.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_BIND_SERVICE
+# lets the API socket belong to the admin group without CAP_CHOWN (the package creates it)
+SupplementaryGroups=sekimore-gw-admin
+AmbientCapabilities=
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=net mnt
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+# @mount: `ip netns add` and `ip netns exec` mount in a namespace of their own;
+# @privileged: setns and the network sysctls
+SystemCallFilter=@system-service @mount @privileged
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
