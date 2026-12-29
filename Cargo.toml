@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.5.0-dev"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/sekimore/sekimore-gw"
+publish = false
+
+[workspace.dependencies]
+sekimore-gw-core = { path = "crates/core" }
+sekimore-gw-config = { path = "crates/config" }
+sekimore-gw-net = { path = "crates/net" }
+sekimore-gw-dns = { path = "crates/dns" }
+sekimore-gw-egress = { path = "crates/egress" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

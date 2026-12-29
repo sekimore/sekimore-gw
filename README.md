@@ -1,1 +1,52 @@
 # sekimore-gw
+
+A gateway for sandboxed workloads, run as a plain systemd service on Debian (no Docker).
+Each wire interface is one tenant: it is found by its MAC, moved into its own network
+namespace and put behind a built-in wire guard. The tenant's peer gets DNS answers only for
+the names it is allowed, and its outbound TCP is judged by name and connected by the gateway.
+
+**Status: 0.5 in development.** This repository holds the 0.5 line, written from scratch.
+The 0.2 / 0.3 gateway (a container image) is a separate project with its own history.
+
+## What works so far
+
+- One configuration file, `/etc/sekimore-gw/gateway.yml`, read strictly: an unknown key, a
+  wrong type or a duplicate refuses the whole file. `systemctl reload` re-reads it; a file that
+  does not read leaves the running configuration as it is.
+- Wire guard (nftables and sysctls, in the tenant's namespace, before the interface goes up):
+  one peer MAC and one peer IPv4 source, ARP only for that pair, IPv6 off, DHCP dropped, and
+  nothing addressed to the gateway but DNS and ping. It cannot be turned off.
+- DNS from the tenant's `allow_domains`; answers pointing at private, loopback or link-local
+  addresses are dropped. IPv4 only.
+- Egress: TCP is redirected to the gateway, judged by the TLS SNI (443) or the HTTP `Host` (80)
+  without terminating TLS, and connected to the name as the gateway resolves it, never to the
+  address the peer chose. TCP 22 only to hosts in `allow_ssh`, at addresses the gateway's DNS
+  gave that tenant.
+- API on a unix socket (`/run/sekimore-gw/api.sock`): status, version, tenants. The CLI uses it:
+
+  ```
+  sekimore-gw status
+  sekimore-gw tenants
+  sekimore-gw config check /etc/sekimore-gw/gateway.yml
+  ```
+
+## Relation to sekimore-vm
+
+[sekimore-vm](https://github.com/sekimore/sekimore-vm) runs each zone in its own microVM and
+puts a gateway VM between the zones and the network. sekimore-gw 0.5 is the gateway that runs
+inside that gateway VM: one tenant per wire. It also runs on its own on a Debian host or router.
+
+## Build and test
+
+```
+cargo test
+packaging/deb/build.sh           # dist/sekimore-gw_<version>_<arch>.deb
+test/netns/in-docker.sh          # the netns acceptance rows, in a privileged container
+```
+
+`test/netns/out/summary.md` lists each row as PASS, FAIL or INFO.
+
+## Licence
+
+Apache-2.0, see [LICENSE](LICENSE). The crates linked into the binary and their licences are
+listed in [THIRD-PARTY.md](THIRD-PARTY.md), which the package installs.

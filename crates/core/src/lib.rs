@@ -1,0 +1,8 @@
+//! Tenant rules and the decisions made from them. No IO here: the DNS server and the egress
+//! listener call these with what they read from the wire.
+
+pub mod addr;
+pub mod domain;
+
+pub use addr::AddressFilter;
+pub use domain::{AllowList, Pattern, PatternError, normalize_host};

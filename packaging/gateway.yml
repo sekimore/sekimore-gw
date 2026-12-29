@@ -1,0 +1,21 @@
+# sekimore-gw configuration. Every key is checked: an unknown key, a wrong type or a duplicate
+# refuses the whole file (at start the service does not start; on `systemctl reload` it keeps
+# the configuration it has). Check a file with: sekimore-gw config check /etc/sekimore-gw/gateway.yml
+mode: standalone
+
+# Upstream resolvers, asked from the service's own namespace. Default: the IPv4 nameservers of
+# /etc/resolv.conf.
+# dns:
+#   upstream: [192.0.2.53]
+
+# One tenant per wire interface. The interface is found by its MAC, must be down, and is moved
+# into the namespace gwt-<name> as lan0, behind the built-in guard.
+tenants: []
+#  - name: sandbox
+#    mac: "02:00:5e:10:01:01"
+#    address: 10.100.1.1/24
+#    peer:
+#      mac: "02:00:5e:10:01:02"
+#      address: 10.100.1.2
+#    allow_domains: [pypi.org, .pythonhosted.org]
+#    allow_ssh: []
