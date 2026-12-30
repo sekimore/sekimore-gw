@@ -105,14 +105,18 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
            {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
-           {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
+           {"path": "sekimore", "mode": "0555", "content_base64": "..."},
+           {"path": "sekimore.licenses.txt", "mode": "0444", "content_base64": "..."}],
+ "program": {"path": "sekimore", "arch": "arm64", "version": "0.5.0"},
  "env": []}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
 would be followed.
 
-`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB.
+`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB,
+and `program` says for which processor (`amd64` or `arm64`) and of which version. In a container with
+another processor it does not run; the other files are of use there too.
 
 No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
 approved rules name; they cannot name any yet.
