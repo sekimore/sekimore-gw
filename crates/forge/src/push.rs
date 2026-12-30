@@ -31,7 +31,7 @@ use crate::advert::{Advertisement, passes};
 use crate::oid::Oid;
 use crate::pack::{Check, Contents, Kind, Limits, Object, PackReader, TRAILER};
 use crate::pktline::{self, FLUSH, Pkt};
-use crate::rules::{Denied, GitAuthorized, Repo, Service, Signing};
+use crate::rules::{Denied, GitAuthorized, Repo, Service, Signing, plain};
 use crate::sshsig::Fault;
 
 /// Longest ref name taken. Forges stop far earlier.
@@ -706,7 +706,7 @@ fn section_end(buf: &[u8], at: &mut usize) -> Result<Option<usize>, pktline::Pkt
 }
 
 /// The rules of `git check-ref-format`, for a full name.
-fn check_ref(name: &str) -> Result<(), &'static str> {
+pub(crate) fn check_ref(name: &str) -> Result<(), &'static str> {
     const BAD: &str = "not a name git takes for a ref";
     let bytes_ok = name
         .bytes()
@@ -729,23 +729,4 @@ fn list(patterns: &[String]) -> String {
     } else {
         patterns.join(", ")
     }
-}
-
-/// Text from the zone or the forge for a message: no control character, no character that
-/// changes how the rest reads, and not much of it.
-fn plain(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if out.len() > 600 {
-            out.push('…');
-            break;
-        }
-        match c {
-            ' '..='~' => out.push(c),
-            c if c.is_alphanumeric() => out.push(c),
-            '…' => out.push(c),
-            c => out.extend(c.escape_unicode()),
-        }
-    }
-    out
 }

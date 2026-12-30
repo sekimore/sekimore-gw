@@ -45,6 +45,9 @@ impl std::error::Error for Denied {}
 ///     push: ["feature/*"]
 ///     signing: required
 ///   - name: org/docs            # read-only when it does not say
+/// boards:
+///   - name: orgs/org/projects/3 # as in its URL; users/<name>/projects/<n> too
+///     permissions: { allow: [project:read, project:update_item] }
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +56,18 @@ pub struct ForgeDoc {
     pub permissions: PermissionsDoc,
     #[serde(default)]
     pub repos: Vec<RepoDoc>,
+    #[serde(default)]
+    pub boards: Vec<BoardDoc>,
+}
+
+/// A project board, which belongs to an organization or a person and not to a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardDoc {
+    pub name: String,
+    /// Added to the host's; `project:…` only
+    #[serde(default)]
+    pub permissions: PermissionsDoc,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -105,6 +120,9 @@ pub struct RepoDoc {
     pub delete: bool,
     #[serde(default)]
     pub force_push: bool,
+    /// Merge a pull request whose head is not a branch a push may write, or is in a fork
+    #[serde(default)]
+    pub merge_any_head: bool,
     /// A tag goes up as a signed tag object
     #[serde(default = "yes")]
     pub signed_tags: bool,
@@ -134,6 +152,7 @@ pub struct Repo {
     pub bases: Vec<String>,
     pub delete: bool,
     pub force_push: bool,
+    pub merge_any_head: bool,
     pub signed_tags: bool,
     pub signing: Signing,
     pub signers: Signers,
@@ -153,6 +172,40 @@ impl Repo {
     }
     pub fn allows_base(&self, branch: &str) -> bool {
         self.bases.is_empty() || self.bases.iter().any(|g| glob(g, branch))
+    }
+}
+
+/// One board's rules, checked.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Board {
+    pub name: String,
+    /// Whether an organization's or a person's
+    pub org: bool,
+    pub owner: String,
+    pub number: u64,
+    allowed: BTreeSet<Permission>,
+}
+
+impl Board {
+    pub fn allowed(&self) -> impl Iterator<Item = Permission> + '_ {
+        self.allowed.iter().copied()
+    }
+
+    fn read(name: &str) -> Option<(bool, String, u64)> {
+        let p: Vec<&str> = name.split('/').collect();
+        let [kind @ ("orgs" | "users"), owner, "projects", n] = p[..] else {
+            return None;
+        };
+        let ok = !owner.is_empty()
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        // GraphQL takes 31 bits
+        let n = n
+            .parse::<u64>()
+            .ok()
+            .filter(|v| v.to_string() == n && (1..1 << 31).contains(v))?;
+        ok.then(|| (kind == "orgs", owner.to_string(), n))
     }
 }
 
@@ -208,6 +261,7 @@ impl GitAuthorized {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Forge {
     repos: Vec<Arc<Repo>>,
+    boards: Vec<Arc<Board>>,
 }
 
 impl Forge {
@@ -255,13 +309,75 @@ impl Forge {
                 bases: r.bases.clone(),
                 delete: r.delete,
                 force_push: r.force_push,
+                merge_any_head: r.merge_any_head,
                 signed_tags: r.signed_tags,
                 signing: r.signing,
                 signers: Signers::parse(&r.signers).map_err(at)?,
                 allowed,
             }));
         }
-        Ok(Forge { repos })
+        let mut boards: Vec<Arc<Board>> = Vec::new();
+        for b in &doc.boards {
+            let at = |e: String| format!("{:?}: {e}", b.name);
+            let (org, owner, number) = Board::read(&b.name).ok_or_else(|| {
+                at("not orgs/<org>/projects/<n> or users/<name>/projects/<n>".into())
+            })?;
+            if boards.iter().any(|o| o.name.eq_ignore_ascii_case(&b.name)) {
+                return Err(at("listed twice".into()));
+            }
+            let (more, denied) = (
+                perms(&b.permissions.allow).map_err(at)?,
+                perms(&b.permissions.deny).map_err(at)?,
+            );
+            let project = |p: &Permission| p.as_str().starts_with("project:");
+            if let Some(p) = more.iter().chain(&denied).find(|p| !project(p)) {
+                return Err(at(format!("{p} is nothing a board has")));
+            }
+            let allowed = allow
+                .union(&more)
+                .copied()
+                .filter(|p| project(p) && !deny.contains(p) && !denied.contains(p));
+            boards.push(Arc::new(Board {
+                name: b.name.clone(),
+                org,
+                owner,
+                number,
+                allowed: allowed.collect(),
+            }));
+        }
+        Ok(Forge { repos, boards })
+    }
+
+    pub fn boards(&self) -> &[Arc<Board>] {
+        &self.boards
+    }
+
+    /// A board may do what is permitted on it; no repository has a say.
+    pub(crate) fn authorize_board(
+        &self,
+        name: &str,
+        permission: Permission,
+    ) -> Result<Arc<Board>, Denied> {
+        let board = self
+            .boards
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                Denied::new(
+                    "board_not_in_rules",
+                    format!("{} is not a board in the approved rules", plain(name)),
+                )
+            })?;
+        if !board.allowed.contains(&permission) {
+            return Err(Denied::new(
+                "not_permitted",
+                format!(
+                    "{permission} is not permitted on {} by the approved rules",
+                    board.name
+                ),
+            ));
+        }
+        Ok(board.clone())
     }
 
     pub fn repos(&self) -> &[Arc<Repo>] {
@@ -310,6 +426,25 @@ impl Forge {
             permission,
         })
     }
+}
+
+/// Text from the zone or the forge for a message: no control character, no character that
+/// changes how the rest reads, and not much of it.
+pub(crate) fn plain(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if out.len() > 600 {
+            out.push('…');
+            break;
+        }
+        match c {
+            ' '..='~' => out.push(c),
+            c if c.is_alphanumeric() => out.push(c),
+            '…' => out.push(c),
+            c => out.extend(c.escape_unicode()),
+        }
+    }
+    out
 }
 
 /// `org/repo` in the characters forges allow. Neither part can be a path step (`.`, `..`), and
@@ -450,6 +585,10 @@ repos:
             "repos: [{name: org/a, signers: ['ssh-ed25519 nonsense']}]",
             "repos: [{name: org/a, permissions: {deny: [pr:mrege]}}]",
             "permissions: {allow: [everything]}",
+            "boards: [{name: org/3}]",
+            "boards: [{name: orgs/org/projects/03}]",
+            "boards: [{name: orgs/o g/projects/3}]",
+            "boards: [{name: orgs/org/projects/3, permissions: {allow: [pr:read]}}]",
             "extra: 1",
         ] {
             assert!(forge(bad).is_err(), "{bad}");
