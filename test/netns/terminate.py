@@ -494,7 +494,7 @@ def lines():
 rules_file()
 reload()
 time.sleep(5.5)  # the budget is full again
-n = len(lines())
+n, seen = len(lines()), len(open(LOG).readlines())
 many = 3000
 c("all answered", raw_tls("a", "POST /x HTTP/1.1\r\nHost: read.example\r\n\r\n" * many).count("403"), many)
 grown = len(lines()) - n
@@ -502,7 +502,7 @@ c("lines in the log", grown, lambda x: 90 <= x <= 250)
 curl("a", "https://read.example/after")
 c("a permitted one has its line meanwhile", "allow operation=read" in lines()[-1], True)
 time.sleep(3)
-c("how many had none is said when it is over", "refused lines suppressed: %d\n" % (many - grown) in open(LOG).readlines()[-3:], True)
+c("how many had none is said when it is over", "refused lines suppressed: %d\n" % (many - grown) in open(LOG).readlines()[seen:], True)
 c.done("%d refused requests on one connection: %d lines in the log, and when it is over one that says how many had none; a permitted request in between has its line" % (many, grown))
 
 gw.kill()

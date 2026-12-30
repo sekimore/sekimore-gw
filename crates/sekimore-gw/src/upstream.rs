@@ -759,12 +759,14 @@ mod tests {
             ("sub.git.example", GIT),
         ] {
             let e = own.send(out(host, auth, "/", empty())).await.unwrap_err();
-            assert!(matches!(e, SendError::NoCredential(_)), "{host}: {e}");
+            let no =
+                SendError::NoCredential(format!("{host} is no host of the forge in the rules"));
+            assert_eq!(e, no);
         }
         let e = own
             .send(out("other.example", Auth::None, "/", empty()))
             .await;
-        assert!(matches!(e, Err(SendError::Failed(_))));
+        assert!(e.unwrap_err().to_string().contains("no host of the forge"));
         // without a forge in the rules a handler has nowhere to go
         s.rt.set_rules(rules("allow_domains: [git.example]"));
         let e = s.own().send(out("git.example", GIT, "/", empty())).await;
@@ -872,7 +874,9 @@ mod tests {
         wait(1, "third").await;
         s.rt.set_rules(rules("allow_domains: [git.example]"));
         let _ = tx.send_data("fourth".into()).await;
-        assert!(done.await.unwrap().is_err());
+        drop(tx);
+        let done = tokio::time::timeout(Duration::from_secs(5), done).await;
+        assert!(done.unwrap().unwrap().is_err());
         assert!(!s.saw.lock().unwrap()[1].contains("fourth"));
         let r = s.recorded();
         assert_eq!(
