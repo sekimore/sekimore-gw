@@ -95,6 +95,7 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
 | 403 | `host_not_allowed` | The log is at a host that is not in `log_hosts` |
 | 503 | `busy` | The gateway has too much to do for all zones together. Nothing was sent: try again later |
+| 413 | `too_large` | It needs more memory than the gateway has for one zone. Ask for less at once |
 | 405, 415 | `bad_request` | Not a POST; an encoded body |
 | 502, 504 | `forge_reply`, `redirect`, `failed` | The forge, or the way to it, failed. After 120 seconds the gateway gives up |
 | 502, 504 | `maybe_done` | A change went out and its answer was lost. It may have been carried out: look before sending it again |
@@ -108,8 +109,15 @@ person, a change that two owners have to permit), its refusal ends with a hint t
 
 A request larger than 1 MiB is refused, and so is an answer of the forge larger than 8 MiB (ask for
 less with `per_page` or `first`) or a log larger than 16 MiB. Eight calls of a zone run at once and
-two of its pushes; the others wait. What all zones together may hold in memory has a limit too, of
-which one zone gets no more than half: a call waits 30 seconds for room, then it is `busy`.
+two of its pushes; the others wait.
+
+What all zones together take of the gateway's memory has a limit, 35 % of the machine's and between
+256 MiB and 1 GiB. One zone gets no more than half of it, and a part is kept for each. JSON is counted
+by what it comes to once it is read, which for many small objects is a hundred times its length. What
+finds no room is `busy`, a new call after 30 seconds; what never can is `too_large`.
+
+Read an answer at once: after five minutes without reading, or an hour, it ends in the middle. A clone or
+push takes as long as it needs if each hour brings 64 MiB, and ends after five minutes of silence.
 
 ## Operations
 

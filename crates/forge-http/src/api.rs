@@ -7,15 +7,15 @@ use bytes::Bytes;
 use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, LINK, LOCATION};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use sekimore_gw_forge::Denied;
-use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step};
+use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step, size};
 use sekimore_gw_forge::permission::Permission;
 use sekimore_gw_forge::relay::Relay;
 use sekimore_gw_forge::rules::{Mode, Signing};
 use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
 use serde_json::{Map, Value, json};
 
-use crate::stream::timed;
-use crate::{Ask, collect, request, response, sign_in, status, status_of};
+use crate::stream::kept;
+use crate::{Ask, Unread, collect, request, response, sign_in, status, status_of};
 
 /// What the zone sends in one call.
 const MAX_BODY: usize = 1 << 20;
@@ -23,12 +23,13 @@ const MAX_BODY: usize = 1 << 20;
 const MAX_REPLY: usize = 8 << 20;
 /// A log. It is searched for credentials as a whole.
 const MAX_LOG: usize = 16 << 20;
-/// Times its length: a tree of JSON in memory, at worst (a list of short things).
-const TREE: usize = 20;
-/// Times its length: a log and what is made of it while it is searched.
-const COPIES: usize = 4;
-/// A request over this takes more room than each call has.
-const SMALL_BODY: usize = 64 << 10;
+/// Times its length: a log and what is made of it while it is searched. See `tests/memory.rs` of
+/// the crate `forge`.
+const COPIES: usize = 8;
+/// What each call begins with: for small texts and the work on them.
+const START: usize = 2 << 20;
+/// What a request may come to in memory. One of texts, however long, does not.
+const MAX_REQUEST: usize = 24 << 20;
 /// For all steps of one call.
 const MAX_TIME: Duration = Duration::from_secs(120);
 const OWN: &str = "/sekimore/v1/operations";
@@ -93,14 +94,20 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
         )
     };
     let room = &ask.turns.room;
-    let base = MAX_BODY + MAX_LOG;
-    let mut held = room.take(base).await.map_err(denied)?;
-    let body = collect(body, MAX_BODY).await.map_err(bad)?;
-    if body.len() > SMALL_BODY {
-        // the call keeps what it reads of the request to its end
-        let more = base + TREE * body.len();
-        room.grow(&mut held, more).map_err(denied)?;
+    let mut held = room.take(START).await.map_err(denied)?;
+    let body = collect(body, MAX_BODY, &mut held, START)
+        .await
+        .map_err(|e| match e {
+            Unread::Bad(why) => bad(why),
+            Unread::Room(d) => denied(d),
+        })?;
+    // it is kept to the end of the call
+    let cost = size::request(&body);
+    if cost > MAX_REQUEST {
+        return Err(bad("it has too many parts".into()));
     }
+    let base = START + body.len() + cost;
+    held.grow(base).map_err(denied)?;
     let (method, path) = (head.method.as_str(), head.uri.path());
     let rules = &ask.relay.forge;
     let started = if path == OWN && head.method == Method::GET {
@@ -134,7 +141,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
     let operation = exchange.operation();
     let subject = exchange.subject().to_string();
     loop {
-        let (mut most, mut times) = (MAX_REPLY, TREE);
+        let mut is_log = false;
         let reply = match step {
             Step::Send(q) => {
                 writing.store(exchange.is_writing(), Ordering::Relaxed);
@@ -154,15 +161,18 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                     &[(ACCEPT, "*/*")],
                     full(Bytes::new()),
                 )?;
-                (most, times) = (MAX_LOG, COPIES);
+                is_log = true;
                 ask.send(operation, &f.host, Auth::None, (&subject, None), q)
                     .await
             }
             Step::Answer(mut a) => {
                 let status = StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_GATEWAY);
                 a.body.shrink_to_fit();
-                held.shrink(a.body.len());
-                let body = timed(full(a.body.into()), Some(held));
+                // with what is masked it can be longer than what was read
+                let len = a.body.len();
+                held.grow(len).map_err(|d| lost(writing, denied(d)))?;
+                held.shrink(len);
+                let body = kept(a.body.into(), held);
                 let mut v = Verdict::Answer(Answer {
                     operation: operation.into(),
                     response: response(status, a.content_type, body),
@@ -187,13 +197,21 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                 e => lost(writing, failed(ask, &e)),
             })?
             .into_parts();
-        let body = collect(body, most).await.map_err(|why| {
+        let most = if is_log { MAX_LOG } else { MAX_REPLY };
+        let body = collect(body, most, &mut held, base).await.map_err(|e| {
+            let why = match e {
+                Unread::Bad(why) => why,
+                Unread::Room(d) => return lost(writing, denied(d)),
+            };
             let why = format!(
                 "the forge's reply cannot be read: {why}. A list can be had in parts (per_page, first)"
             );
             lost(writing, no(StatusCode::BAD_GATEWAY, "forge_reply", &why))
         })?;
-        let len = body.len();
+        let cost = match is_log {
+            true => COPIES * body.len(),
+            false => size::reply(&body),
+        };
         let read = move || {
             let text = |h: HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok());
             let reply = Reply {
@@ -206,7 +224,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
             let step = exchange.reply(reply, &Redactor::default());
             (exchange, step)
         };
-        let next = room.work(times * len, read).await;
+        let next = room.work(cost, read).await;
         let (back, next) = next.map_err(|d| lost(writing, denied(d)))?;
         exchange = back;
         step = next.map_err(denied)?;
