@@ -407,6 +407,10 @@ fn an_rsa_key_whose_signatures_cannot_be_verified_is_refused() {
         assert_eq!(r.is_ok(), ok, "{bytes}");
         assert!(ok || r == Err(Refused::KeyType));
     }
+    let n = [&[0x7f][..], &[0xc1; 255]].concat();
+    let short = [s(b"ssh-rsa"), mpint(&[1, 0, 1]), mpint(&n)].concat();
+    let r = filter(&short).request(&ask(&short, &good(), 4));
+    assert_eq!(r, Err(Refused::KeyType), "2047 bits");
     let cut = [s(b"ssh-rsa"), mpint(&[1, 0, 1])].concat();
     assert!(filter(&cut).request(&ask(&cut, &good(), 4)).is_err());
 }

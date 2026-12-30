@@ -246,7 +246,11 @@ pub fn changes(
         added: with(added, of_added),
     };
     let before = approved.map_or(Ok(Vec::new()), Project::relays)?;
-    let (gone, come) = crate::forges::changes(&before, &requested.relays()?);
+    let new = [false, true].map(|trusted| effective(requested, s, project, trusted));
+    let [a, b] = new;
+    let (a, b) = (a?, b?);
+    let open = |h: &str| a.allows_name(h) || b.allows_name(h);
+    let (gone, come) = crate::forges::changes(&before, &requested.relays()?, open);
     out.opens |= gone.iter().chain(&come).any(|c| c.effect == Effect::Opens);
     out.removed.extend(gone);
     out.added.extend(come);
@@ -362,17 +366,25 @@ impl Line {
 pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> {
     let deny = s.deny()?;
     let mut out = Vec::new();
+    let relays = p.relays()?;
     for (line, pattern) in p.lines()? {
         if line.key == "trusted.remove" {
             continue;
         }
         let whole = deny.patterns().iter().find(|d| d.covers(&pattern));
+        // the other host of a forge: both are closed when one is
+        let half: Vec<&Pattern> = relays
+            .iter()
+            .flat_map(|f| [(&f.host, &f.api), (&f.api, &f.host)])
+            .filter(|(this, _)| whole.is_none() && line.port().is_none() && pattern.matches(this))
+            .filter_map(|(_, other)| deny.patterns().iter().find(|d| d.matches(other)))
+            .collect();
         let by: Vec<&Pattern> = match whole {
             Some(d) => vec![d],
             None => deny
                 .patterns()
                 .iter()
-                .filter(|d| d.meets(&pattern))
+                .filter(|d| d.meets(&pattern) || half.contains(d))
                 .collect(),
         };
         if !by.is_empty() {
@@ -1064,6 +1076,38 @@ mod tests {
         // before the first approval every line is new
         let c = changes(None, &new, &none, "shop").unwrap();
         let of_forges = c.added.iter().filter(|c| c.line.key == "forges").count();
-        assert_eq!(of_forges, 3, "{:?}", c.added);
+        assert_eq!(of_forges, 4, "{:?}", c.added);
+
+        // the forge goes and its hosts stay: then nobody judges them
+        let hosts = "allow_domains: [github.com, api.github.com]\n";
+        let read = |y: &str| Project::read(y.as_bytes(), &[]).unwrap();
+        let c = changes(Some(&new), &read(hosts), &none, "shop").unwrap();
+        assert!(c.opens, "{:?}", c.removed);
+        let c = changes(Some(&new), &read("{}"), &none, "shop").unwrap();
+        assert!(!c.opens, "{:?}", c.removed);
+
+        // half of a forge is closed whole, and the way back opens
+        let less = read(&format!(
+            "{hosts}forges: [{{host: github.com}}]\ntrusted: {{remove: [api.github.com]}}\n"
+        ));
+        let whole = read(&format!("{hosts}forges: [{{host: github.com}}]\n"));
+        assert!(!changes(Some(&whole), &less, &none, "shop").unwrap().opens);
+        assert!(changes(Some(&less), &whole, &none, "shop").unwrap().opens);
+        // and without the forge the other half would pass
+        let bare = read(&format!("{hosts}trusted: {{remove: [api.github.com]}}\n"));
+        assert!(changes(Some(&less), &bare, &none, "shop").unwrap().opens);
+        let cut = Settings::read(b"ceiling: {deny_domains: [api.github.com]}").unwrap();
+        let cut = over_ceiling(&whole, &cut).unwrap();
+        let cut: Vec<_> = cut
+            .iter()
+            .map(|c| (&c.line.entry[..], &c.by[0][..]))
+            .collect();
+        assert_eq!(
+            cut,
+            [
+                ("github.com", "api.github.com"),
+                ("api.github.com", "api.github.com")
+            ]
+        );
     }
 }

@@ -107,7 +107,9 @@ impl Advertisement {
     /// git leaves out of a pack what it believes the other side has, so being told of fewer refs
     /// makes it send what the judge needs to see.
     pub fn for_zone(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // 40 for the object, 4 for the length, a space and the end of the line
+        let lines = self.refs.keys().map(|n| n.len() + 46);
+        let mut out = Vec::with_capacity(lines.sum::<usize>() + 4096);
         pktline::put(&mut out, b"# service=git-receive-pack\n");
         out.extend_from_slice(FLUSH);
         let mut caps = format!("\0{}", self.caps.join(" "));
