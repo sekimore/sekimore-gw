@@ -102,7 +102,11 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
         });
     }
     let mut repo = String::new();
-    if is_github && (own.is_some() || found.is_some_and(|c| c.has("repo"))) {
+    let of_board = words.starts_with("project ") && words != "project add-item";
+    if is_github && of_board {
+        // 0.3 took it here as well; a board has none
+        args.text("repo")?;
+    } else if is_github && (own.is_some() || found.is_some_and(|c| c.has("repo"))) {
         repo = the_repo(&d.rules, args.text("repo")?)?;
     }
     let mut go = Go {
