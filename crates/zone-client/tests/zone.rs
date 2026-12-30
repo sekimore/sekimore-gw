@@ -1324,6 +1324,26 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
         ("issue close --number 0", 2),
         // a variable that was not set
         ("pr merge --number 5 --sha=", 2),
+        ("pr create --head h --base b --title=", 2),
+        ("issue create --title=", 2),
+        ("pr comment --number 5 --body=", 2),
+        ("issue comment --number 5 --body=", 2),
+        ("pr comment-edit --number 5 --comment-id 4 --body=", 2),
+        ("pr request-review --number 5 --reviewers a --teams=", 2),
+        ("issue label --number 5 --labels=,", 2),
+        // nor does a filter drop out
+        ("issue list --labels=", 2),
+        ("issue list --labels=,", 2),
+        ("issue list --assignee=", 2),
+        ("issue list --milestone=", 2),
+        ("pr list --author=", 2),
+        ("pr list --base=", 2),
+        ("pr list --state=", 2),
+        ("ci runs --ref=", 2),
+        ("project list --status=", 2),
+        ("project list --labels=", 2),
+        ("project list --field Status=", 1),
+        ("project update-item --item-id i --field-id f --value=", 2),
         ("pr merge --number 5 --method=", 2),
         ("pr merge --number 5 --title=", 2),
         ("pr merge --number 5 --message=", 2),
@@ -1546,9 +1566,13 @@ async fn a_board_is_read_page_by_page_and_as_a_whole_when_it_is_narrowed() {
             .contains("\"id\": \"F\"")
     );
     assert_eq!(
-        z.good(&format!("github project add-item --board 3 --number 5 {R}"))
+        z.sh(&format!("github project add-item --board 3 --number 5 {R}"))
             .await,
-        "item: PVTI_x\n"
+        (
+            0,
+            "item: PVTI_x\n".into(),
+            "sekimore: on orgs/org/projects/3\n".into()
+        )
     );
     let line = r#"github project update-item --board 3 --item-id I --field-id F --value {"singleSelectOptionId":"o"}"#;
     assert_eq!(z.good(line).await, "ok\n");
@@ -1562,6 +1586,7 @@ async fn a_board_is_read_page_by_page_and_as_a_whole_when_it_is_narrowed() {
         ("5", json!({"number": 5})),
         ("v", json!({"text": "v"})),
         ("{bad", json!({"text": "{bad"})),
+        (r#"{"text":""}"#, json!({"text": ""})),
     ] {
         z.good(&format!(
             "github project update-item --item-id I --field-id F --value {given}"

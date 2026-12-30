@@ -3,8 +3,9 @@
 #   packaging/deb/build.sh            cargo build --release, then the package
 #   BIN=path packaging/deb/build.sh   package an existing binary instead
 #   ZONE_BIN=path                     the same for the program the zones' containers get
-# Needs dpkg-deb and readelf. The binary goes to /usr/lib/sekimore-gw/<version>/, /usr/bin/sekimore-gw
-# points at it. The zones' program is next to it in zone/, where the service reads it.
+# Needs dpkg-deb, readelf, and the licence files of the Rust and the C library the programs were
+# built with: those of `rustc` and libc6-dev here.
+# The binary goes to /usr/lib/sekimore-gw/<version>/, /usr/bin/sekimore-gw points at it. The zones' program is next to it in zone/, where the service reads it.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -53,10 +54,18 @@ stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
 d=$stage/pkg
 install -D -m 0755 "$BIN" "$d/usr/lib/sekimore-gw/$version/sekimore-gw"
 install -D -m 0755 "$ZONE_BIN" "$d/usr/lib/sekimore-gw/$version/zone/sekimore"
-# it goes to other machines without this package, so its licences go with it
-lgpl=/usr/share/common-licenses/LGPL-2.1
-[ -s "$lgpl" ] || { echo "build.sh: no $lgpl" >&2; exit 1; }
-cat packaging/deb/copyright LICENSE "$lgpl" THIRD-PARTY.md > "$stage/licenses"
+# it goes to other machines without this package, so the licences go with it: this project's and
+# those of what is linked in, which are the crates, Rust's library and the C library
+std=$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html
+glibc_notices=/usr/share/doc/libc6-dev/copyright
+notices=(packaging/deb/copyright LICENSE /usr/share/common-licenses/LGPL-2.1 "$glibc_notices" THIRD-PARTY.md "$std")
+for f in "${notices[@]}"; do
+  [ -s "$f" ] || { echo "build.sh: the licence file $f is missing" >&2; exit 1; }
+done
+for f in "${notices[@]}"; do
+  printf '\n===== %s =====\n\n' "$(basename "$(dirname "$f")")/$(basename "$f")"
+  cat "$f"
+done > "$stage/licenses"
 install -D -m 0644 "$stage/licenses" "$d/usr/lib/sekimore-gw/$version/zone/sekimore.licenses.txt"
 mkdir -p "$d/usr/bin"
 ln -s "../lib/sekimore-gw/$version/sekimore-gw" "$d/usr/bin/sekimore-gw"
@@ -64,6 +73,7 @@ install -D -m 0644 packaging/systemd/sekimore-gw.service "$d/usr/lib/systemd/sys
 install -D -m 0644 packaging/gateway.yml "$d/etc/sekimore-gw/gateway.yml"
 install -D -m 0644 packaging/deb/copyright "$d/usr/share/doc/sekimore-gw/copyright"
 install -D -m 0644 THIRD-PARTY.md "$d/usr/share/doc/sekimore-gw/THIRD-PARTY.md"
+install -D -m 0644 "$std" "$d/usr/share/doc/sekimore-gw/rust-library.html"
 install -D -m 0644 LICENSE "$d/usr/share/doc/sekimore-gw/LICENSE"
 for f in packaging/examples/*; do
   install -D -m 0644 "$f" "$d/usr/share/doc/sekimore-gw/examples/$(basename "$f")"

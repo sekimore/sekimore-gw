@@ -68,7 +68,20 @@ impl Args {
             .collect()
     }
 
+    /// An empty one is a variable that was not set. It is refused: to take the default, to drop a
+    /// filter or to write nothing would be what nobody asked for.
     pub fn text(&mut self, name: &str) -> Result<Option<String>, Fail> {
+        match self.loose(name)? {
+            Some(t) if t.trim().is_empty() => fail(
+                USAGE,
+                format!("--{name} is empty: give it a value or leave it out"),
+            ),
+            t => Ok(t),
+        }
+    }
+
+    /// Where an empty one and none at all are the same.
+    pub fn loose(&mut self, name: &str) -> Result<Option<String>, Fail> {
         let mut all = self.all(name)?;
         if all.len() > 1 {
             return fail(USAGE, format!("--{name} is given twice"));
@@ -76,15 +89,11 @@ impl Args {
         Ok(all.pop())
     }
 
-    /// Where no value means a default: an empty one is a variable that was not set, and taking the
-    /// default for it would do something nobody asked for.
-    pub fn filled(&mut self, name: &str) -> Result<Option<String>, Fail> {
-        match self.text(name)? {
-            Some(t) if t.trim().is_empty() => fail(
-                USAGE,
-                format!("--{name} is empty: give it a value or leave it out"),
-            ),
-            t => Ok(t),
+    /// `a, b`; `,` is two variables that were not set.
+    pub fn list(&mut self, name: &str) -> Result<Vec<String>, Fail> {
+        match self.text(name)?.map(|t| commas(&t)) {
+            Some(v) if v.is_empty() => fail(USAGE, format!("--{name} names nothing")),
+            v => Ok(v.unwrap_or_default()),
         }
     }
 
