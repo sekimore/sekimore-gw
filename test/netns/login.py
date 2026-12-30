@@ -216,9 +216,16 @@ c.done("the connection closed before the code was typed: the forge is not asked 
 
 # --- login.secret
 c = Checks("login.secret")
-time.sleep(0.5)
-rec = [r for r in api("GET", "/v1/records/gateway/manage?limit=1000")[1]["records"] if "login" in json.dumps(r)]
-c("recorded", len(rec) >= 8, True)
+
+def recorded():
+    rows = api("GET", "/v1/records/gateway/manage?limit=1000")[1]["records"]
+    return len([r for r in rows if "login" in json.dumps(r)])
+
+
+end = time.time() + 15
+while recorded() < 8 and time.time() < end:
+    time.sleep(0.2)
+c("recorded", recorded(), lambda n: n >= 8)
 gw.send_signal(signal.SIGTERM)
 gw.wait(15)
 hits = sh("grep", "-rlF", "-e", TOKEN, "-e", b64(TOKEN), "-e", "ABCD-1234", "-e", "dc-1", "/var/lib/sekimore-gw", "/run/sekimore-gw").stdout.split()
@@ -227,7 +234,7 @@ with open(LOG) as f:
     f.seek(log0)
     log = f.read()
 c("in the log", [v for v in (TOKEN, b64(TOKEN), "ABCD-1234") if v in log], [])
-c("the log says who", "login name=github host=read.example: signed in me" in log, True)
+c("the log says who", "login name=github host=read.example: handed over me" in log, True)
 config("standalone")
 gw = start()
 c("mode standalone", api("POST", "/v1/logins", {"name": "github", "host": "read.example", "client_id": "x", "scopes": ["repo"]})[0], 409)

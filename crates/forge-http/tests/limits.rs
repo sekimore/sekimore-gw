@@ -122,7 +122,7 @@ async fn call(
     let r = r.body(body.unwrap_or_else(|| full(Bytes::new()))).unwrap();
     let (r, why) = match zone.judge(r, up.clone()).await {
         Verdict::Answer(a) => (a.response, None),
-        Verdict::Refuse(r) => (r.response.map(full), Some(r.why)),
+        Verdict::Refuse(r) => (r.response.map(full), Some(r.why.into())),
         Verdict::Forward(_) => panic!("the forge handler forwards nothing"),
     };
     let (head, body) = r.into_parts();
@@ -315,7 +315,7 @@ async fn two_zones_cannot_stop_a_third() {
             let r = r.body(full(Bytes::new())).unwrap();
             match z.judge(r, up.clone()).await {
                 Verdict::Answer(a) => kept.push(a),
-                Verdict::Refuse(r) => break assert_eq!(r.why, "busy"),
+                Verdict::Refuse(r) => break assert_eq!(&*r.why, "busy"),
                 Verdict::Forward(_) => panic!(),
             }
         }
@@ -408,7 +408,7 @@ async fn a_zone_that_takes_no_answers_leaves_room_for_others() {
             let r = r.body(full(Bytes::new())).unwrap();
             match z.judge(r, up).await {
                 Verdict::Answer(a) => Ok(a.response),
-                Verdict::Refuse(r) => Err((r.response.status().as_u16(), r.why)),
+                Verdict::Refuse(r) => Err((r.response.status().as_u16(), String::from(r.why))),
                 Verdict::Forward(_) => panic!(),
             }
         }

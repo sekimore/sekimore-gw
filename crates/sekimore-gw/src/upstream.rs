@@ -225,9 +225,11 @@ impl Own {
         let secret = match (o.auth, &sent.under.secret) {
             (Auth::None, _) => None,
             (_, None) => {
-                return Err(no_credential(format!(
-                    "the approved rules have no secret for {host}"
-                )));
+                let why = format!("the approved rules have no secret for {host}");
+                return Err(Not {
+                    full: why.clone(),
+                    error: SendError::NotInRules(why),
+                });
             }
             (auth, Some(b)) => {
                 let value = self.rt.secret(rules, &b.name).await;
@@ -268,7 +270,7 @@ impl Own {
         let tls = read(&self.rt.shared().upstream_tls);
         let response = exchange(host, &tls, tcp, request).await;
         let mut response = response.map_err(|e| match body.refusal() {
-            Some(r) => failed(r.why),
+            Some(r) => failed(r.why.into()),
             None => failed(e),
         })?;
         let status = response.status();
@@ -995,7 +997,7 @@ mod tests {
         let no_secret = RULES.lines().take(2).collect::<Vec<_>>().join("\n");
         s.rt.set_rules(rules(&no_secret));
         let e = s.own().send(out("git.example", GIT, "/", empty())).await;
-        let SendError::NoCredential(why) = e.unwrap_err() else {
+        let SendError::NotInRules(why) = e.unwrap_err() else {
             panic!()
         };
         assert_eq!(why, "the approved rules have no secret for git.example");

@@ -116,12 +116,15 @@ secrets:
 - Both hosts are judged or both are closed. If the ceiling or `trusted.remove` cuts one, the other goes too.
 - The file `services.json` of the bundle names the first forge only.
 - With `mode: standalone` a tenant can have `forges` as well, but there are no secrets there, so every
-  request to the forge is refused.
+  request to the forge is refused, and the answer says so.
 - **Memory.** What the handlers hold and work on has a limit for all zones together: 35 % of the
   machine's memory (or of what the service is limited to), at least 256 MiB and at most 1 GiB.
   `forge_memory_mib` in `gateway.yml` sets another one between these, from the next start. One zone gets
   half of it at most, and each has a part that others cannot take. A call that finds no room gets `busy`
   and can be sent again; one that can never fit gets `too_large`.
+- **Clones are outside that limit**, as they are passed on and not kept: up to 512 at once in a zone, like
+  all connections. 510 that nobody reads took up to 370 MiB, measured in one zone. With two zones, and
+  35 % for the rest, 2 GiB for the gateway is enough and not much more than that.
 - Not tested with the real GitHub yet, only with a small server that plays it. This does it, with one
   sign-in, in two new private repositories (Docker is all it needs):
 
@@ -533,6 +536,11 @@ POST /v1/logins
 ```
 
 - The answer is on this connection only. Close it to stop: then the token, if there was one, is gone.
+- **Throw a line without its line end away**: the connection broke in it, and what is there of a `value`
+  can be the whole token. Tell the person then that an unused token may be left on the forge. The same
+  if the connection ends before `value` or `failed`.
+- The log and the records say `handed over` once the token was written to the connection. That the client
+  read it is not known here.
 - Instead of `value`: `{"event":"failed","why":"…"}`. `alive` comes every 15 seconds; skip events you do not know.
 - One sign-in at a time for each `name`: a new one ends the old one. 8 in all (429).
 - Make sure that a token can be stored before you start: nobody else has it once it is issued.
@@ -660,7 +668,7 @@ What each tenant did, and what was done to the tenants, as numbered JSON lines u
 | Stream | |
 |---|---|
 | `tenant/<name>/dns` | names asked for, the answer and why; `forwarded` if an upstream was asked |
-| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. When the handler asks the forge itself: `send` before the first packet and `sent` at the end, with the operation, the host, what in `forges` it is about, the name of the secret, the status, the bytes and what went wrong; and `request answered` with the status and bytes the zone got. `signature` for each one asked for (above) |
+| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. A refusal by the handler of a forge has the operation, if it is one the gateway knows, and the repository or board that was asked for: also one that is not in the rules, if it has the form of such a name, cut to 140 characters. When the handler asks the forge itself: `send` before the first packet and `sent` at the end, with the operation, the host, what in `forges` it is about, the name of the secret, the status, the bytes and what went wrong; and `request answered` with the status and bytes the zone got. `signature` for each one asked for (above) |
 | `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
 | `tenant/<name>/first` | where it went and what it was refused, each once (below) |
 | `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and stops of the service |
@@ -691,7 +699,7 @@ GET /v1/records/tenant/sandbox/conn?after=5&limit=100
 - `seq` goes on across restarts and is used once in a source; order by it, not by the time. An
   `after` above the newest record gets 409: what you read before is not of this stream.
   `start` marks a new making of the tenant, with its `instance`.
-- Not recorded: HTTP paths, queries, headers and bodies, and the text of rule documents. A `Host`
+- Not recorded, but for those names: HTTP paths, queries, headers and bodies, and the text of rule documents. A `Host`
   with more in it than a name is recorded as `null`. All text is printable ASCII, the rest escaped.
 - Recording never holds up traffic or decides about it. What is over the rate of a stream, or finds
   the disk full or not answering, is left out and counted: in `lost`, in the status, and by a

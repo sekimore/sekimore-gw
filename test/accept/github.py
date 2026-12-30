@@ -324,6 +324,26 @@ forges:
         ok(c, "fetch", git("fetch", "-q", "--prune", "origin"))
         c.done("clone by the ssh address, push, a push of 2,500 files, fetch; main, a tag, another branch, a deletion and a forced push are refused")
 
+    # the token has no scope for workflows. Whether GitHub refuses the push for that is the question:
+    # the gateway lets it through, as the branch is allowed
+    @part
+    def _():
+        c = Checks("github.workflow")
+        at = git("rev-parse", "HEAD")[1]
+        git("switch", "-q", "-c", "me/workflow", "origin/main")
+        os.makedirs(D + "/work/.github/workflows", exist_ok=True)
+        # it runs only when somebody starts it
+        open(D + "/work/.github/workflows/never.yml", "w").write("on: workflow_dispatch\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps: [{run: 'true'}]\n")
+        git("add", ".github")
+        git("commit", "-q", "-m", "a workflow")
+        n = sent()
+        p = git("push", "origin", "me/workflow")
+        c("the gateway sent it", sent() - n > 2, True)
+        c("what git says is true", tip("me/workflow") == (git("rev-parse", "HEAD")[1] if p[0] == 0 else None), True)
+        git("switch", "-q", "me/one")
+        c("back again", git("rev-parse", "HEAD")[1], at)
+        c.done("a push that changes a workflow, with a token without that scope: " + ("GitHub TAKES it" if p[0] == 0 else "GitHub refuses it: " + " ".join(p[2].split())[-300:]))
+
     @part
     def _():
         c = Checks("github.pr")

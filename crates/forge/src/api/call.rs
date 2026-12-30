@@ -228,12 +228,7 @@ impl Call {
         if !valid_full_name(&repo) {
             return Err(unknown());
         }
-        let rest: Vec<&str> = parts.next().map_or(vec![], |r| r.split('/').collect());
-        let (op, path) = OPS
-            .iter()
-            .filter(|o| o.method == method)
-            .find_map(|o| Some((o, take_path(o.path, &rest)?)))
-            .ok_or_else(unknown)?;
+        let (op, path) = at(method, parts.next()).ok_or_else(unknown)?;
         let path = path.into_iter().map(|(n, s)| {
             let s = unescape(s, false).ok_or_else(|| bad(format!("{n}: not a valid escape")))?;
             Ok((n, segment(n, &s)?))
@@ -432,6 +427,16 @@ impl Call {
         }
         t
     }
+}
+
+/// The operation at this path of a repository, and what stands for the names in it.
+pub(super) fn at<'a>(
+    method: &str,
+    rest: Option<&'a str>,
+) -> Option<(&'static Op, Vec<(&'static str, &'a str)>)> {
+    let segments: Vec<&str> = rest.map_or(vec![], |r| r.split('/').collect());
+    let mut ops = OPS.iter().filter(|o| o.method == method);
+    ops.find_map(|o| Some((o, take_path(o.path, &segments)?)))
 }
 
 /// Whether the segments are this path, and what stands for its names.

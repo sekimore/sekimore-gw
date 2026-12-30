@@ -1,6 +1,7 @@
 //! git's smart HTTP protocol. A fetch is streamed both ways; a push goes through the judge.
 
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -9,20 +10,20 @@ use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{HeaderName, Method, Request, Response, StatusCode};
 use http_body::Frame;
 use http_body_util::BodyExt;
-use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::advert::Advertisement;
 use sekimore_gw_forge::api::{self, Reply, size};
 use sekimore_gw_forge::git_http::{GitRequest, Step};
 use sekimore_gw_forge::pack::Limits;
 use sekimore_gw_forge::push::{PushJudge, Verdict as Judged};
 use sekimore_gw_forge::rules::Service;
+use sekimore_gw_forge::{Asked, Denied};
 use sekimore_gw_handler::{Answer, Auth, Body, BoxError, Refusal, SendError, Verdict, full};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::room::{Held, busy};
 use crate::stream::{IDLE, Push, kept, timed};
-use crate::{Ask, Unread, beginning, collect, request, response, sign_in, status, status_of};
+use crate::{Ask, Unread, beginning, collect, no_credential, request, response, status, status_of};
 
 const GIT_PROTOCOL: HeaderName = HeaderName::from_static("git-protocol");
 /// All refs of a repository, as the forge lists them. As in the 0.3 gateway.
@@ -47,18 +48,23 @@ fn refuse(d: &Denied) -> Refusal {
 
 fn failed(ask: &Ask, e: &SendError) -> Refusal {
     match e {
-        SendError::NoCredential(why) => {
-            let mut r = Refusal::new(status_of(e), sign_in(&ask.relay));
-            r.why.clone_from(why);
+        SendError::NoCredential(why) | SendError::NotInRules(why) => {
+            let mut r = Refusal::new(status_of(e), no_credential(&ask.relay, e));
+            r.why = why.as_str().into();
             r
         }
         SendError::Failed(why) => Refusal::new(status_of(e), why.as_str()),
     }
 }
 
-pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
+pub async fn judge(
+    ask: &Ask,
+    r: Request<Body>,
+    asked: &OnceLock<Asked>,
+) -> Result<Verdict, Refusal> {
     let (r, body) = r.into_parts();
     let target = r.uri.path_and_query().map_or("/", |p| p.as_str());
+    asked.get_or_init(|| Asked::git(&ask.relay.forge, target));
     let git = match GitRequest::read(&ask.relay.forge, r.method.as_str(), target) {
         None => {
             let why = format!(
@@ -327,9 +333,9 @@ async fn feed(
     let denied = |judge: &PushJudge, d: &Denied| match judge.refusal(d) {
         // to git a push that was answered with a report of what was refused
         Some(report) => Fed::Denied(Refusal {
-            why: d.kind.into(),
             response: stream(git, "result", Response::new(full(Bytes::new())))
                 .map(|_| report.into()),
+            ..refuse(d)
         }),
         None => Fed::Denied(refuse(d)),
     };

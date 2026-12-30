@@ -35,6 +35,8 @@ type Canned = Box<dyn Fn(&str, &Value) -> (u16, Vec<(&'static str, String)>, Str
 
 /// As a status: the gateway has no credential for the forge.
 const NO_SECRET: u32 = 1;
+/// As a status: the rules have none for it.
+const NO_RULE: u32 = 3;
 /// As a status: the organization has not approved the app.
 const APP: u32 = 2;
 
@@ -60,6 +62,9 @@ impl Forge {
         let s = self.git_status.load(Ordering::Relaxed);
         if s == NO_SECRET {
             return Err(SendError::NoCredential("nobody has signed in".into()));
+        }
+        if s == NO_RULE {
+            return Err(SendError::NotInRules("the rules have none".into()));
         }
         if s == APP {
             let says = "The 'org' organization has enabled OAuth App access restrictions";
@@ -195,6 +200,9 @@ impl Upstream for Up {
             let (status, headers, text) = (self.0.api)(&target, &body);
             if text == "NO SECRET" {
                 return Err(SendError::NoCredential("nobody has signed in".into()));
+            }
+            if text == "NO RULE" {
+                return Err(SendError::NotInRules("the rules have none".into()));
             }
             if text == "LOST" {
                 return Err(SendError::Failed("the connection broke".into()));
@@ -388,7 +396,7 @@ impl World {
 fn done(v: Verdict) -> (Response<Body>, Option<String>) {
     match v {
         Verdict::Answer(a) => (a.response, None),
-        Verdict::Refuse(r) => (r.response.map(full), Some(r.why)),
+        Verdict::Refuse(r) => (r.response.map(full), Some(r.why.into())),
         Verdict::Forward(_) => panic!("the forge handler forwards nothing"),
     }
 }
@@ -595,6 +603,10 @@ async fn what_the_forge_refuses_is_told_and_asks_for_no_password() {
     let w = World::new(nothing).await;
     for (status, says) in [
         (NO_SECRET, "the person has to sign in to git.example first"),
+        (
+            NO_RULE,
+            "have no secret for git.example, so nothing was sent, and signing in does not help",
+        ),
         (401, "sign in again"),
         (403, "does not let"),
         (APP, "an owner of the organization has to approve it"),
@@ -613,7 +625,7 @@ async fn what_the_forge_refuses_is_told_and_asks_for_no_password() {
         );
         assert_eq!(
             err.contains("Sending this again does not help"),
-            matches!(status, NO_SECRET | 401),
+            matches!(status, NO_SECRET | NO_RULE | 401),
             "{err}"
         );
     }
@@ -1023,9 +1035,15 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
         }
     }
     // without a credential nothing went out, and only the person can go on
-    for (status, reply, kind) in [
-        (200, "NO SECRET", "no_credential"),
-        (401, "{}", "upstream_sign_in"),
+    for (status, reply, kind, says) in [
+        (
+            200,
+            "NO SECRET",
+            "no_credential",
+            "the person has to sign in",
+        ),
+        (200, "NO RULE", "no_credential", "signing in does not help"),
+        (401, "{}", "upstream_sign_in", "the person has to sign in"),
     ] {
         let w = World::new(move |_, _| (status, vec![], reply.into())).await;
         let (r, _) = w
@@ -1035,7 +1053,7 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
         assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!(kind)));
         let text = v["message"].as_str().unwrap();
         assert!(
-            text.contains("the person has to sign in") && text.contains("again does not help"),
+            text.contains(says) && text.contains("again does not help"),
             "{text}"
         );
     }
@@ -1045,6 +1063,118 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
         .call("api.example", "PUT", "/repos/org/app/pulls/7/merge", "{}")
         .await;
     assert_eq!(why.as_deref(), Some("failed"));
+}
+
+/// For the record of a refusal: what was asked for, wherever in the handler it was refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_says_what_was_asked_for() {
+    let w = World::new(|_, _| (404, vec![], "{}".into())).await;
+    w.clone().await;
+    w.commit("-S").await;
+    let head = w.run("work", &["rev-parse", "HEAD"]).await;
+    let line = format!(
+        "{} {} refs/heads/main\0 report-status",
+        "0".repeat(40),
+        head.trim()
+    );
+    let push = format!("{:04x}{line}0000", line.len() + 4);
+    let named = "/sekimore/v1/github/operations/";
+    let merge = format!("{named}pr.merge");
+    let (git, api) = ("git.example", "api.example");
+    let elsewhere = r#"{"args": {"repo": "org/other", "number": 1}}"#;
+    for (host, method, target, body, why, operation, subject) in [
+        (
+            git,
+            "GET",
+            "/org/other/info/refs?service=git-upload-pack",
+            "",
+            "repo_not_in_rules",
+            "git-fetch",
+            "org/other",
+        ),
+        (
+            git,
+            "POST",
+            "/org/docs/git-receive-pack",
+            "",
+            "repo_read_only",
+            "git-push",
+            "org/docs",
+        ),
+        // refused in the push itself
+        (
+            git,
+            "POST",
+            "/ORG/app/git-receive-pack",
+            &push,
+            "",
+            "git-push",
+            "org/app",
+        ),
+        (
+            api,
+            "PUT",
+            "/repos/org/docs/pulls/1/merge",
+            "{}",
+            "not_permitted",
+            "pr.merge",
+            "org/docs",
+        ),
+        (
+            api,
+            "GET",
+            "/repos/org/app/some/words",
+            "",
+            "no_operation",
+            "-",
+            "org/app",
+        ),
+        (
+            api,
+            "POST",
+            &merge,
+            elsewhere,
+            "repo_not_in_rules",
+            "pr.merge",
+            "org/other",
+        ),
+        // it cannot be read
+        (
+            api,
+            "POST",
+            &merge,
+            "some words",
+            "bad_request",
+            "pr.merge",
+            "-",
+        ),
+        (
+            api,
+            "POST",
+            "/sekimore/v1/github/operations/some.words",
+            elsewhere,
+            "no_operation",
+            "-",
+            "org/other",
+        ),
+    ] {
+        let r = Request::builder()
+            .method(method)
+            .uri(target)
+            .header("host", host);
+        let r = r.body(full(Bytes::from(body.to_string()))).unwrap();
+        let up = Arc::new(Up(w.forge.clone()));
+        let Verdict::Refuse(r) = w.handler.judge(r, up).await else {
+            panic!("{method} {target} is answered");
+        };
+        if !why.is_empty() {
+            assert_eq!(&*r.why, why, "{target}");
+        }
+        let asked = r.asked.unwrap_or_default();
+        let got = (asked.operation.as_deref(), asked.subject.as_deref());
+        let got = (got.0.unwrap_or("-"), got.1.unwrap_or("-"));
+        assert_eq!(got, (operation, subject), "{method} {target}: {}", r.why);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

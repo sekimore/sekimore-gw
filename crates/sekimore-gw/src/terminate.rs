@@ -174,8 +174,11 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         };
         let refusal = match stop {
             Stop::Refused(r) => {
-                self.log(true, &format!("refuse reason={:?}", r.why));
-                self.rec.refuse(&r.why);
+                let mut what = format!("refuse reason={:?}", r.why);
+                let asked = r.asked.iter().flat_map(|a| a.fields());
+                what.extend(asked.map(|(k, v)| format!(" {k}={v}")));
+                self.log(true, &what);
+                self.rec.refuse(&r);
                 r
             }
             Stop::NoSecret(why) => {
@@ -563,7 +566,7 @@ impl http_body::Body for Judged {
                 Ok(r) => {
                     let why = r.why.clone();
                     put(&self.shared.refusal, *r);
-                    why.into()
+                    String::from(why).into()
                 }
                 Err(e) => e,
             })),
@@ -593,7 +596,7 @@ impl Drop for FromServer {
         // the server answered before it had the whole body, and then the handler refused it: the
         // client sees the connection end
         if let Some(r) = self.shared.refusal() {
-            self.rec.refuse(&r.why);
+            self.rec.refuse(&r);
         }
     }
 }
@@ -868,7 +871,7 @@ mod tests {
         let no = Refusal::forbidden("not this branch");
         let (got, out, refused) = send(vec![Ok("one"), Err(no), Ok("two")], true).await;
         assert!(out.is_err());
-        assert_eq!(refused.unwrap().why, "not this branch");
+        assert_eq!(&*refused.unwrap().why, "not this branch");
         assert!(!got.contains("two") && !got.ends_with("0\r\n\r\n"), "{got}");
     }
 

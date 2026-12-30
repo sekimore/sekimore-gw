@@ -167,6 +167,19 @@ pub struct Exchange {
     changed: bool,
 }
 
+/// An operation's name, if there is one of that name.
+pub(crate) fn known(name: &str) -> Option<&'static str> {
+    let all = OPS.iter().map(|o| o.name);
+    let all = all.chain(GRAPH_OPS.iter().map(|o| o.name));
+    all.chain(OWN_OPS.iter().map(|o| o.name))
+        .find(|n| *n == name)
+}
+
+/// The name of the operation at this path of a repository, or at the repository itself.
+pub(crate) fn name_of(method: &str, rest: Option<&str>) -> Option<&'static str> {
+    call::at(method, rest).map(|(op, _)| op.name)
+}
+
 fn perm(name: &str) -> Result<Permission, Denied> {
     Permission::parse(name).map_err(|e| Denied::new("not_permitted", e))
 }

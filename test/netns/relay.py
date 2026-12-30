@@ -200,9 +200,19 @@ for what, a in [
     c(what, s, lambda s: s in ("400", "403", "404", "405", "421"))
 c("without TLS", curl("http://%s/repos/org/app/pulls" % API)[0], lambda s: s != "200")
 c("sent for all these", len(reached()) - n, 0)
+page, tried = 0, []
+while page is not None:
+    r = api("GET", "/v1/records/tenant/a/conn?limit=1000&after=%d" % page)[1]
+    page, tried = r["next"], tried + [r.get("data", r) for r in r["records"] if r["event"] == "request refused"]
+tried = [(r["reason"], r.get("operation"), r.get("subject")) for r in tried]
+for t in [("not_permitted", "issue.create", "org/app"), ("repo_not_in_rules", "git-fetch", "org/other"), ("no_operation", None, "org/app"), ("no_operation", None, None)]:
+    c("recorded: %s %s %s" % t, t in tried or tried, True)
 # half of a forge is closed whole, and so is all of it when the rules have it no more
 c("one host cut", apply("a", HOSTS + FORGE + SECRET, "ceiling: {deny_domains: [%s]}" % API)[0], 200)
 c("the other is closed", [dns("a", h).startswith(NX) for h in (GITS, API)], [True, True])
+c("no secret in the rules", apply("a", HOSTS + FORGE)[0], 200)
+p = gh("pr", "list")
+c("is told as that", p[0] != 0 and "signing in does not help" in p[2] or p, True)
 c("applied again", apply("a", HOSTS + FORGE + SECRET)[0], 200)
 c("works again", curl("https://%s/repos/org/app/pulls" % API)[0], "200")
 c.done("a call the rules do not permit, other repositories, raw GraphQL, paths with dots, other methods and hosts, no TLS: refused, and the forge sees nothing of it; with one host cut by the ceiling the other is closed as well")

@@ -208,7 +208,7 @@ impl Board {
         self.allowed.iter().copied()
     }
 
-    fn read(name: &str) -> Option<(bool, String, u64)> {
+    pub(crate) fn read(name: &str) -> Option<(bool, String, u64)> {
         let p: Vec<&str> = name.split('/').collect();
         let [kind @ ("orgs" | "users"), owner, "projects", n] = p[..] else {
             return None;
