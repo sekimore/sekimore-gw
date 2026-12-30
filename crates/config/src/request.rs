@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sekimore_gw_core::{AllowList, Pattern, RuleSet};
+use sekimore_gw_core::{AllowList, Layer, Pattern, RuleSet};
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
@@ -91,14 +91,14 @@ pub struct Changes {
     pub added: Vec<Change>,
 }
 
-/// An entry the ceiling cuts.
+/// An entry of which something else takes a part or all: the ceiling, or the person's own removals.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Cut {
     #[serde(flatten)]
     pub line: Line,
     /// Nothing of the entry is left; otherwise some names under its wildcard are cut
     pub whole: bool,
-    /// Entries of the ceiling that do it: the first ones, up to `MAX_CUT_BY`
+    /// The entries that do it: the first ones, up to `MAX_CUT_BY`
     pub by: Vec<String>,
     pub by_count: usize,
 }
@@ -186,22 +186,7 @@ pub fn changes(
     };
     let (removed, added) = (only(&old, &new), only(&new, &old));
 
-    let deny = s.deny()?;
-    let own = match s.projects.get(project) {
-        Some(o) => o.trusted.layer("trusted")?,
-        None => Default::default(),
-    };
-    let written = old.iter().chain(&new).map(|(_, p)| p);
-    let persons = [&deny, &own.add, &own.remove];
-    let bases: HashSet<&str> = written
-        .chain(persons.into_iter().flat_map(AllowList::patterns))
-        .map(Pattern::base)
-        .collect();
-    // no name in an entry has a `?`
-    let names: Vec<String> = bases
-        .iter()
-        .flat_map(|b| [b.to_string(), format!("?.{b}")])
-        .collect();
+    let names = names_for_all(old.iter().chain(&new), s, project)?;
 
     let mut of_removed = vec![Effect::None; removed.len()];
     let mut of_added = vec![Effect::None; added.len()];
@@ -262,6 +247,33 @@ pub fn changes(
     })
 }
 
+/// Names that stand for all: see `changes`.
+fn names_for_all<'a>(
+    lines: impl Iterator<Item = &'a (Line, Pattern)>,
+    s: &Settings,
+    project: &str,
+) -> Result<Vec<String>, ConfigError> {
+    let (deny, own) = (s.deny()?, own_layer(s, project)?);
+    let persons = [&deny, &own.add, &own.remove];
+    let bases: HashSet<&str> = lines
+        .map(|(_, p)| p)
+        .chain(persons.into_iter().flat_map(AllowList::patterns))
+        .map(Pattern::base)
+        .collect();
+    // no name in an entry has a `?`
+    Ok(bases
+        .iter()
+        .flat_map(|b| [b.to_string(), format!("?.{b}")])
+        .collect())
+}
+
+fn own_layer(s: &Settings, project: &str) -> Result<Layer, ConfigError> {
+    match s.projects.get(project) {
+        Some(o) => o.trusted.layer("trusted"),
+        None => Ok(Layer::default()),
+    }
+}
+
 /// What passes in `a` and not in `b`.
 fn differs(a: &RuleSet, b: &RuleSet, names: &[String]) -> Differs {
     let b_tcp: HashSet<_> = b.tcp().iter().collect();
@@ -312,6 +324,71 @@ pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> 
                 by_count: by.len(),
             });
         }
+    }
+    Ok(out)
+}
+
+/// The entries of `p` that do less in the trusted zone than they say because of what the person's
+/// settings for `project` remove there. When the person drops that removal they work, without
+/// another approval: who approves the entry approves that.
+pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, ConfigError> {
+    let own = own_layer(s, project)?;
+    let mut without = s.clone();
+    if let Some(o) = without.projects.get_mut(project) {
+        o.trusted.remove.clear();
+    }
+    let lines = p.lines()?;
+    let names = names_for_all(lines.iter(), s, project)?;
+    let now = effective(p, s, project, true)?;
+    let held = differs(&effective(p, &without, project, true)?, &now, &names);
+    let diff = p.trusted.layer("trusted")?;
+
+    let near = ByBase::of(&lines);
+    let mut is_held = vec![false; lines.len()];
+    let mut passes = vec![false; lines.len()];
+    let mark = |name: &str, port: Option<u16>, what: &mut Vec<bool>| {
+        // removed by the project itself: then what is below its difference is not what opens it
+        let removed = diff.remove.allows_normalized(name)
+            || port.is_some_and(|p| diff.remove_tcp.iter().any(|(h, q)| h == name && *q == p));
+        for i in near.near(name) {
+            let Some((l, pattern)) = lines.get(i) else {
+                continue;
+            };
+            let works = l.key == "trusted.add" || (l.key != "trusted.remove" && !removed);
+            if works && l.port() == port && pattern.matches(name) {
+                what[i] = true;
+            }
+        }
+    };
+    held.names.iter().for_each(|n| mark(n, None, &mut is_held));
+    held.tcp
+        .iter()
+        .for_each(|(n, p)| mark(n, Some(*p), &mut is_held));
+    names
+        .iter()
+        .filter(|n| now.allows_name(n))
+        .for_each(|n| mark(n, None, &mut passes));
+
+    let mut out = Vec::new();
+    for (((line, pattern), _), passes) in lines
+        .into_iter()
+        .zip(is_held)
+        .zip(passes)
+        .filter(|((_, held), _)| *held)
+    {
+        let names = own.remove.patterns().iter().filter(|r| r.meets(&pattern));
+        let tcp = own
+            .remove_tcp
+            .iter()
+            .map(|(h, p)| format!("{h}:{p}"))
+            .filter(|e| *e == line.entry);
+        let by: Vec<String> = names.map(|r| r.to_string()).chain(tcp).collect();
+        out.push(Cut {
+            line,
+            whole: !passes,
+            by_count: by.len(),
+            by: by.into_iter().take(MAX_CUT_BY).collect(),
+        });
     }
     Ok(out)
 }
@@ -636,7 +713,7 @@ mod tests {
                 )
             }
         };
-        let (mut n_open, mut n_not) = (0, 0);
+        let (mut n_open, mut n_not, mut n_held) = (0, 0, 0);
         for i in 0..3000 {
             let (old, new) = (p(&doc(true)), p(&doc(true)));
             let own = if i % 2 == 0 { s("{}") } else { s(&doc(false)) };
@@ -671,13 +748,41 @@ mod tests {
                 });
                 assert!(told, "{n} {is_tcp}: {c:?}");
             }
+            // what would pass if the person dropped the removals is under a line that says so
+            let mut dropped = own.clone();
+            for o in dropped.projects.values_mut() {
+                o.trusted.remove.clear();
+            }
+            let held = held_back(&new, &own, "shop").unwrap();
+            let now = effective(&new, &own, "shop", true).unwrap();
+            let then = effective(&new, &dropped, "shop", true).unwrap();
+            let mut waits = false;
+            for n in &asked {
+                for (is_tcp, waiting) in [
+                    (false, then.allows_name(n) && !now.allows_name(n)),
+                    (true, then.allows_tcp(n, 22) && !now.allows_tcp(n, 22)),
+                ] {
+                    let told = held.iter().any(|c| match c.line.entry.strip_suffix(":22") {
+                        Some(h) => is_tcp && h == n,
+                        None => !is_tcp && Pattern::parse(&c.line.entry).unwrap().matches(n),
+                    });
+                    waits |= waiting;
+                    n_held += usize::from(waiting);
+                    assert!(told || !waiting, "{n} {is_tcp}: {held:?}");
+                }
+            }
+            assert_eq!(!held.is_empty(), waits, "{new:?}\n{own:?}\n{held:?}");
+            assert!(held.iter().all(|c| c.by_count > 0), "{held:?}");
             if opened.is_empty() {
                 n_not += 1
             } else {
                 n_open += 1
             }
         }
-        assert!(n_open > 100 && n_not > 100, "{n_open} {n_not}");
+        assert!(
+            n_open > 100 && n_not > 100 && n_held > 100,
+            "{n_open} {n_not} {n_held}"
+        );
     }
 
     #[test]
@@ -690,6 +795,9 @@ mod tests {
         let t0 = std::time::Instant::now();
         let c = changes(Some(&p(&doc(1))), &p(&doc(2)), &s(&deny), "shop").unwrap();
         over_ceiling(&p(&doc(2)), &s(&deny)).unwrap();
+        let own = doc(2).replace("allow_domains: ", "projects: {shop: {trusted: {remove: ") + "}}}";
+        let h = held_back(&p(&doc(2)), &s(&own), "shop").unwrap();
+        assert!(h.len() == 2000 && h.iter().all(|c| c.whole));
         assert!(c.opens && c.added.iter().all(|c| c.effect == Effect::Opens));
         assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
     }
@@ -729,6 +837,93 @@ mod tests {
             &Settings::read(s.as_bytes()).unwrap(),
         );
         let c = c.unwrap().remove(0);
+        assert_eq!((c.by.len(), c.by_count, c.whole), (MAX_CUT_BY, 100, false));
+    }
+
+    fn held(project: &str, settings: &str) -> Vec<String> {
+        held_back(&p(project), &s(settings), "shop")
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                let part = if c.whole { "whole" } else { "part" };
+                assert_eq!(c.by_count, c.by.len());
+                format!("{} {} {part} {}", c.line.key, c.line.entry, c.by.join(","))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_the_persons_own_removals_hold_back_is_said() {
+        let own = |diff: &str| format!("projects: {{shop: {{trusted: {{{diff}}}}}}}");
+        let none: [&str; 0] = [];
+        let add = "trusted: {add: [a.example, .b.example, 'git.example:22', 'c.example:22']}";
+        assert_eq!(held(add, "{}"), none);
+        assert_eq!(held(add, &own("remove: [other.example]")), none);
+        assert_eq!(
+            held(add, &own("remove: [a.example]").replace("shop", "blog")),
+            none
+        );
+        assert_eq!(
+            held(
+                add,
+                &own("remove: [a.example, x.b.example, 'git.example:22', c.example]")
+            ),
+            [
+                "trusted.add a.example whole a.example",
+                "trusted.add .b.example part x.b.example",
+                "trusted.add git.example:22 whole git.example:22",
+                "trusted.add c.example:22 whole c.example",
+            ]
+        );
+        // entries for both zones are held back in one of them
+        assert_eq!(
+            held(
+                "allow_domains: [a.example]\nallow_tcp: ['a.example:22']",
+                &own("remove: ['*.example.org', a.example]")
+            ),
+            [
+                "allow_domains a.example whole a.example",
+                "allow_tcp a.example:22 whole a.example"
+            ]
+        );
+        // dropping the removal opens nothing: the ceiling has it, the project removes it, or the
+        // person adds it again
+        let ceiling = "ceiling: {deny_domains: [a.example]}\n".to_string();
+        let gone = own("remove: [a.example]");
+        assert_eq!(
+            held("trusted: {add: [a.example]}", &(ceiling + &gone)),
+            none
+        );
+        assert_eq!(
+            held(
+                "allow_domains: [a.example]\ntrusted: {remove: [a.example]}",
+                &gone
+            ),
+            none
+        );
+        assert_eq!(
+            held(
+                "trusted: {add: [x.b.example]}",
+                &own("remove: ['*.b.example'], add: [x.b.example]")
+            ),
+            none
+        );
+        // the project removes the wide entry and adds the narrow one: only that one waits
+        assert_eq!(
+            held(
+                "allow_domains: [.b.example]\ntrusted: {remove: [.b.example], add: [x.b.example]}",
+                &own("remove: [x.b.example]")
+            ),
+            ["trusted.add x.b.example whole x.b.example"]
+        );
+        let many: Vec<String> = (0..100).map(|i| format!("h{i}.b.example")).collect();
+        let c = held_back(
+            &p(add),
+            &s(&own(&format!("remove: [{}]", many.join(", ")))),
+            "shop",
+        )
+        .unwrap()
+        .remove(0);
         assert_eq!((c.by.len(), c.by_count, c.whole), (MAX_CUT_BY, 100, false));
     }
 

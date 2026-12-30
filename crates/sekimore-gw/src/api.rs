@@ -36,9 +36,12 @@ use crate::{API_MAX, API_MIN, VERSION};
 pub const ADMIN_GROUP: &str = "sekimore-gw-admin";
 /// Requests read or answered at once; more wait to be accepted.
 const MAX_CLIENTS: usize = 32;
+/// Answered clients that may still be sending, on top of those. Beyond that they are cut off.
+const MAX_DRAINS: usize = 64;
 /// For a whole request to arrive, and for the response to be taken. The work in between is not
 /// timed: a change runs to its end.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+const CHECK_PATH: &str = "/v1/requests:check";
 
 pub fn listen(path: &Path) -> std::io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
@@ -72,25 +75,44 @@ fn group_id(name: &str) -> Option<u32> {
 
 pub async fn serve(l: UnixListener, state: Arc<State>) {
     let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
+    let drains = Arc::new(Semaphore::new(MAX_DRAINS));
     loop {
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return;
         };
-        let Ok((s, _)) = l.accept().await else {
+        let Ok((mut s, _)) = l.accept().await else {
             crate::tenant::pause().await;
             continue;
         };
-        let st = state.clone();
+        let (st, drains) = (state.clone(), drains.clone());
         // a task of its own: what it starts is not dropped when the client goes away
         tokio::spawn(async move {
-            let _slot = slot;
-            handle(s, st).await;
+            handle(&mut s, st).await;
+            // the next client does not wait for this one to hang up
+            drop(slot);
+            if let Ok(_drain) = drains.try_acquire() {
+                http::drain(&mut s).await;
+            }
         });
     }
 }
 
-async fn handle(mut s: UnixStream, state: Arc<State>) {
-    let (code, body) = match timeout(CLIENT_TIMEOUT, http::read(&mut s)).await {
+async fn handle(s: &mut UnixStream, state: Arc<State>) {
+    // held until the answer is taken, so that they never have all of MAX_CLIENTS
+    let mut place = None;
+    let request = async {
+        let head = http::read_head(s).await?;
+        if (head.method.as_str(), head.path.as_str()) == ("POST", CHECK_PATH) {
+            place = Some(
+                state
+                    .manage
+                    .check_place()
+                    .ok_or(http::Error::Bad(503, "too many checks at once"))?,
+            );
+        }
+        head.read_body(s).await
+    };
+    let (code, body) = match timeout(CLIENT_TIMEOUT, request).await {
         Err(_) => (408, json!({"error": "the request did not arrive in time"})),
         Ok(Err(http::Error::Closed)) => return,
         Ok(Err(http::Error::Bad(code, why))) => (code, json!({"error": why})),
@@ -99,7 +121,7 @@ async fn handle(mut s: UnixStream, state: Arc<State>) {
             Err(Refused(code, why)) => (code, json!({"error": one_line(&why)})),
         },
     };
-    let _ = timeout(CLIENT_TIMEOUT, http::respond(&mut s, code, &body)).await;
+    let _ = timeout(CLIENT_TIMEOUT, http::respond(s, code, &body)).await;
 }
 
 async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused> {

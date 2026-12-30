@@ -21,7 +21,7 @@ use sekimore_gw_core::RuleSet;
 use sekimore_gw_net::netns;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::log::{info, warning};
 use crate::serve::{self, Instance, State, TenantState, now_unix};
@@ -32,11 +32,15 @@ use crate::tenant::{Applied, TenantRules};
 const READS: usize = 4;
 /// Checks at once. Apart from the applies, which do not wait for them.
 const CHECKS: usize = 2;
+/// Checks that have a place at the API: those being read and those that wait for that. Well below
+/// the places there are (`api`), so that an apply or a stop always finds one.
+const CHECK_PLACES: usize = CHECKS + 6;
 
 pub struct Manage {
     revision: AtomicU64,
     reads: Semaphore,
     checks: Semaphore,
+    check_places: Arc<Semaphore>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -71,12 +75,18 @@ impl Default for Manage {
             revision: AtomicU64::new(0),
             reads: Semaphore::new(READS),
             checks: Semaphore::new(CHECKS),
+            check_places: Arc::new(Semaphore::new(CHECK_PLACES)),
             locks: Mutex::default(),
         }
     }
 }
 
 impl Manage {
+    /// None when as many checks as may are under way.
+    pub fn check_place(&self) -> Option<OwnedSemaphorePermit> {
+        self.check_places.clone().try_acquire_owned().ok()
+    }
+
     async fn turn(&self, name: &str) -> Turn<'_> {
         let m = self
             .locks
@@ -358,15 +368,16 @@ fn check_documents(r: &CheckRequest) -> Result<Value, Refused> {
     // counts as new: the person sees all of it
     let old = approved.map(|a| Project::read(&a, &r.caller_keys));
     let internal = |e: ConfigError| Refused(500, e.0);
-    let (changes, cut) = match (&p, &s) {
+    let (changes, cut, held) = match (&p, &s) {
         (Ok(p), Ok(s)) => {
             let old = old.as_ref().and_then(|o| o.as_ref().ok());
             (
                 Some(request::changes(old, p, s, &r.project).map_err(internal)?),
                 Some(request::over_ceiling(p, s).map_err(internal)?),
+                Some(request::held_back(p, s, &r.project).map_err(internal)?),
             )
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     let mut errors = Vec::new();
     if let Err(e) = &p {
@@ -381,6 +392,7 @@ fn check_documents(r: &CheckRequest) -> Result<Value, Refused> {
         "others_keys": others_keys,
         "changes": changes,
         "over_ceiling": cut,
+        "held_back": held,
         "approved_error": old.and_then(Result::err).map(|e| one_line(&e)),
     }))
 }
@@ -402,7 +414,7 @@ async fn reading<T: Send + 'static>(
     let _slot = slots.acquire().await;
     tokio::task::spawn_blocking(move || {
         let done = work();
-        // a costly document takes 60 MB for a moment, which the allocator would keep for each
+        // a costly document takes 100 MB for a moment, which the allocator would keep for each
         // thread that ever read one
         #[cfg(target_env = "gnu")]
         // SAFETY: gives free memory back; may be called at any time from any thread.

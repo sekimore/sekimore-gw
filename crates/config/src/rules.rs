@@ -118,7 +118,7 @@ pub(crate) fn document(bytes: &[u8]) -> Result<serde_yaml_ng::Mapping, ConfigErr
     let Ok(text) = std::str::from_utf8(bytes) else {
         return err("not UTF-8");
     };
-    let v: Value = yaml::read(text, MAX_BRACKETS)?;
+    let v = yaml::read_value(text, MAX_BRACKETS)?;
     let Value::Mapping(m) = v else {
         return err("not a mapping of keys");
     };
@@ -511,7 +511,39 @@ projects:
             fill("p: \"".into(), "\\n"),
             fill("p: a".into(), "\n\n b"),
             (0..20_000).map(|i| format!("k{i}: 1\n")).collect(),
+            // each level's key is hashed with all that is in it
+            "p:\n".to_string()
+                + &(0..2300)
+                    .map(|i| format!(" {}{i}.5\n", "? ".repeat(50)))
+                    .collect::<String>(),
         ]
+    }
+
+    /// Keys that hash alike cost the square of their number. Against as many whole numbers,
+    /// which do not, so that it holds in any build on any machine.
+    #[test]
+    fn keys_cost_the_same_whatever_they_are() {
+        let time = |unit: &dyn Fn(usize) -> String| {
+            let d = "p:\n".to_string() + &(0..15_000).map(unit).collect::<String>();
+            assert!(d.len() < MAX_RULES_BYTES);
+            let t0 = std::time::Instant::now();
+            Project::read(d.as_bytes(), &["p".into()]).unwrap();
+            t0.elapsed()
+        };
+        let whole = time(&|i| format!(" {i}1:\n"));
+        for (what, unit) in [
+            (
+                "fractions",
+                &(|i| format!(" {i}.5:\n")) as &dyn Fn(usize) -> String,
+            ),
+            ("exponents", &|i| format!(" {i}e-3:\n")),
+            ("in a list", &|i| format!(" ? - {i}.5\n")),
+            ("in a mapping", &|i| format!(" ? a: {i}.5\n")),
+            ("tagged", &|i| format!(" !t {i}.5:\n")),
+        ] {
+            let t = time(unit);
+            assert!(t < whole * 20, "{what}: {t:?}, whole numbers {whole:?}");
+        }
     }
 
     #[test]

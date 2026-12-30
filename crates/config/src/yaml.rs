@@ -7,8 +7,19 @@
 //! are refused here, on the bare text, before the reader runs. Quotes and comments are not
 //! understood on purpose: what this takes for harmless is harmless wherever it stands, and the
 //! price is that a comment can have too many brackets.
+//!
+//! A fourth is in how it keeps a mapping: all numbers with a fraction have the same hash, so `n`
+//! of them as keys cost `n * n` steps. `read_value` keeps such a key as text instead.
 
-use serde::de::DeserializeOwned;
+use std::fmt;
+
+use serde::de::{
+    DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, Error, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
+};
+use serde_yaml_ng::mapping::Entry;
+use serde_yaml_ng::value::{Tag, TaggedValue};
+use serde_yaml_ng::{Mapping, Value};
 
 use crate::ConfigError;
 
@@ -20,6 +31,122 @@ const MAX_MESSAGE: usize = 1000;
 pub fn read<T: DeserializeOwned>(text: &str, max_brackets: usize) -> Result<T, ConfigError> {
     check(text, max_brackets)?;
     serde_yaml_ng::from_str(text).map_err(|e| ConfigError(one_line(&e)))
+}
+
+/// The same as plain data, whatever its keys are. A number with a fraction that is a key, or in
+/// one, comes out as a `Tagged` text: no reader of it takes that for a text or for a number.
+pub fn read_value(text: &str, max_brackets: usize) -> Result<Value, ConfigError> {
+    check(text, max_brackets)?;
+    Data { in_key: false }
+        .deserialize(serde_yaml_ng::Deserializer::from_str(text))
+        .map_err(|e| ConfigError(one_line(&e)))
+}
+
+#[derive(Clone, Copy)]
+struct Data {
+    in_key: bool,
+}
+
+/// Not a tag that a document can have: it holds a space.
+const FLOAT_KEY: &str = "number key";
+
+/// Equal numbers, however they are written, give the same key.
+fn float_key(f: f64) -> Value {
+    // -0.0 == 0.0
+    let f = if f == 0.0 { 0.0 } else { f };
+    Value::Tagged(Box::new(TaggedValue {
+        tag: Tag::new(FLOAT_KEY),
+        value: Value::String(format!("{f:e}")),
+    }))
+}
+
+impl<'de> DeserializeSeed<'de> for Data {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Data {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: Error>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+
+    fn visit_i64<E: Error>(self, i: i64) -> Result<Value, E> {
+        Ok(Value::Number(i.into()))
+    }
+
+    fn visit_u64<E: Error>(self, u: u64) -> Result<Value, E> {
+        Ok(Value::Number(u.into()))
+    }
+
+    fn visit_f64<E: Error>(self, f: f64) -> Result<Value, E> {
+        Ok(if self.in_key {
+            float_key(f)
+        } else {
+            Value::Number(f.into())
+        })
+    }
+
+    fn visit_str<E: Error>(self, s: &str) -> Result<Value, E> {
+        Ok(Value::String(s.to_owned()))
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E: Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        self.deserialize(d)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(v) = a.next_element_seed(self)? {
+            out.push(v);
+        }
+        Ok(Value::Sequence(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut out = Mapping::new();
+        while let Some(k) = a.next_key_seed(Data { in_key: true })? {
+            match out.entry(k) {
+                Entry::Vacant(e) => {
+                    e.insert(a.next_value_seed(self)?);
+                }
+                Entry::Occupied(e) => {
+                    return Err(A::Error::custom(match e.key() {
+                        Value::String(s) => format!("duplicate key \"{}\"", shown(s)),
+                        _ => "duplicate key".to_string(),
+                    }));
+                }
+            }
+        }
+        Ok(Value::Mapping(out))
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, a: A) -> Result<Value, A::Error> {
+        let (tag, contents) = a.variant::<String>()?;
+        if tag.is_empty() {
+            return Err(A::Error::custom("empty YAML tag"));
+        }
+        Ok(Value::Tagged(Box::new(TaggedValue {
+            tag: Tag::new(tag),
+            value: contents.newtype_variant_seed(self)?,
+        })))
+    }
 }
 
 fn check(text: &str, max_brackets: usize) -> Result<(), ConfigError> {
@@ -88,7 +215,6 @@ fn plain_ascii(text: &str, max: usize, backslash: bool) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use serde_yaml_ng::Value;
 
     fn e(text: &str) -> String {
         read::<Value>(text, 10).unwrap_err().0
@@ -174,6 +300,56 @@ mod tests {
         ] {
             assert!(e(t).contains("directives"), "{t:?}");
         }
+    }
+
+    /// Reads the same as the reader does by itself, but for the keys with a fraction.
+    #[test]
+    fn plain_data_is_what_the_reader_makes_of_it() {
+        for t in [
+            "a: [1, -1, 1.5, true, ~, x, '1', 1e3, .inf, {b: c, 8080: d, ~: e, true: f}]",
+            "a: !t [!u {x: !v 1}]\n? [1, x]\n: 2\n? {a: 1}\n: 3\n",
+            "'': |\n  text\n<<: {a: b}\n",
+            "",
+            "- a",
+        ] {
+            assert_eq!(
+                read_value(t, 10).unwrap(),
+                read::<Value>(t, 10).unwrap(),
+                "{t:?}"
+            );
+        }
+        for t in [
+            "a: 1\n---\nb: 1",
+            "a: [",
+            "a: *x",
+            "a: \"\\q\"",
+            &"- ".repeat(500),
+        ] {
+            let (a, b) = (read_value(t, 10), read::<Value>(t, 10));
+            assert_eq!(a.unwrap_err(), b.unwrap_err(), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_number_with_a_fraction_is_a_key_once() {
+        let v = read_value("{3.11: a, '3.11': b, 3.12: c, 3: d}", 10).unwrap();
+        assert_eq!(v.as_mapping().unwrap().len(), 4);
+        for t in [
+            "0.5: a\n0.50: b",
+            "0.0: a\n-0.0: b",
+            ".nan: a\n.NaN: b",
+            "? [0.5]\n: a\n? [5e-1]\n: b",
+            "x: {a: 1, \"\\x61\": 2}",
+            "1: a\n0x1: b",
+            "{~: a, null: b}",
+        ] {
+            let e = read_value(t, 10).unwrap_err().0;
+            assert!(e.contains("duplicate key"), "{t:?}: {e}");
+        }
+        let e = read_value("\"\\u202E\": 1\n\"\\u202E\": 2", 10)
+            .unwrap_err()
+            .0;
+        assert!(e.starts_with("duplicate key \"\\u{202e}\""), "{e}");
     }
 
     #[test]
