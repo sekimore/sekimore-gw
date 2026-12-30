@@ -48,7 +48,8 @@ struct Open {
     tenant: String,
     name: String,
     /// None: the host has no value
-    answer: oneshot::Sender<Option<Secret>>,
+    /// The value; or that there is none, and the hint
+    answer: oneshot::Sender<Result<Secret, Option<String>>>,
 }
 
 #[derive(Default)]
@@ -111,6 +112,9 @@ struct Answer {
     value_base64: Option<Zeroizing<String>>,
     #[serde(default)]
     missing: bool,
+    /// With `missing`: what the person can do, for the zone to read
+    #[serde(default)]
+    hint: Option<String>,
 }
 
 impl Events {
@@ -155,9 +159,12 @@ impl Events {
             Asked(self, id)
         };
         match timeout(ANSWER_TIME, rx).await {
-            Ok(Ok(Some(v))) => Ok(v),
-            Ok(Ok(None)) => Err(No {
-                why: "not set on the host".into(),
+            Ok(Ok(Ok(v))) => Ok(v),
+            Ok(Ok(Err(hint))) => Err(No {
+                why: match hint {
+                    Some(h) => format!("not set on the host: {h}"),
+                    None => "not set on the host".into(),
+                },
                 said: true,
             }),
             Ok(Err(_)) => Err("the host gave no usable answer".to_string().into()),
@@ -183,13 +190,18 @@ impl Events {
             return refuse(409, "the answer is for another tenant or name");
         }
         let value = match (a.value_base64, a.missing) {
-            (None, true) => None,
+            (None, true) => match a.hint {
+                Some(h) if h.len() > 200 || !h.bytes().all(|b| matches!(b, b' '..=b'~')) => {
+                    return refuse(422, "hint: up to 200 printable ASCII characters");
+                }
+                hint => Err(hint),
+            },
             (Some(b), false) => {
                 let Ok(v) = STANDARD.decode(b.as_bytes()) else {
                     return refuse(400, "value_base64: not base64");
                 };
                 match Secret::new(v) {
-                    Ok(v) => Some(v),
+                    Ok(v) => Ok(v),
                     Err(why) => return refuse(422, why),
                 }
             }
