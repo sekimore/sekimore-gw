@@ -42,6 +42,9 @@ ZONE = {
     "all.example": "198.51.100.40",
     "badcert.example": "198.51.100.40",
     "plain.example": "198.51.100.40",
+    "forge.example": "198.51.100.40",
+    "api.forge.example": "198.51.100.40",
+    "x.logs.example": "198.51.100.40",
 }
 NAMES = {"198.51.100.10": "good", "198.51.100.20": "elsewhere", "198.51.100.30": "git"}
 

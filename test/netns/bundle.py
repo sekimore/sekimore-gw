@@ -170,7 +170,7 @@ files = {f["path"]: base64.b64decode(f["content_base64"]) for f in ba["files"]}
 program = files.pop("sekimore", b"")
 files = {k: v.decode() for k, v in files.items()}
 c("keys", {k: v for k, v in ba.items() if k != "files"}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
-c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "sekimore": "0555"})
+c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "sekimore": "0555", "services.json": "0444"})
 c("the CA", files["ca.crt"], sh("sekimore-gw", "ca", "a").stdout)
 c("no private key", "PRIVATE" in json.dumps(files), False)
 c("each tenant its own", ba["files"][0] != bb["files"][0], True)
