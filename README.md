@@ -125,7 +125,9 @@ No private key and no secret is in it, and nothing in it runs by itself. `env` i
 for the container's environment, for every program and shell in it. It is the same for all rules. Its
 one variable has git read `gitconfig-signing` after all other settings (below), also after those of a
 `GIT_CONFIG_COUNT`. It is the one that `git -c` uses; in a container that has it already, add this value
-after a space.
+after a space. Git does not document it. If a git ever reads another form, **every git command** ends with
+`bogus format in GIT_CONFIG_PARAMETERS`: `unset GIT_CONFIG_PARAMETERS` helps, and signing goes on as without
+`env` (below). Tried with git 2.34, 2.47 and 2.55.
 
 The container gets the files at exactly `folder`, in place of all that was there, read-only, before its
 first program runs. Then, as root (Debian and Ubuntu, with the package `ca-certificates`):
