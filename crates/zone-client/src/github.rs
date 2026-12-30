@@ -10,7 +10,7 @@ use crate::api::{FAILED, Fail, USAGE, fail};
 use crate::args::{Args, commas};
 use crate::go::{Go, List, Part};
 use crate::show::{self, at, int, raw};
-use crate::{board, text, write};
+use crate::{board, release, text, write};
 
 /// Words, options and what it does.
 pub const COMMANDS: [(&str, &str, &str); 14] = [
@@ -99,6 +99,7 @@ pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'sta
         .chain([&CI_LOG])
         .chain(&write::COMMANDS)
         .chain(&board::COMMANDS)
+        .chain(&release::COMMANDS)
 }
 
 /// Whether a command as the service names it is here under the name it had in 0.3.
@@ -109,6 +110,7 @@ pub fn has_own(described: &str) -> bool {
         "issue sub_issue_remove" => "issue sub remove",
         // of these the first shows both, and the others have --inline
         "pr review_comments" => "pr comments",
+        "release by_tag" => "release view",
         n => &n.replace('_', "-"),
     };
     all().any(|c| c.0 == name)
@@ -168,6 +170,7 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
         "ci log" => ci_log(go, args).await,
         "milestone list" => milestones(go, args).await,
         "repo vocabulary" => vocabulary(go, args).await,
+        w if w.starts_with("release ") => return release::run(go, words, args).await,
         w if w.starts_with("project ") => return board::run(go, words, args).await,
         _ => return write::run(go, words, args).await,
     })
