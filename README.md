@@ -61,18 +61,17 @@ tenants:
 | `read-only` | `GET`, `HEAD`, `OPTIONS`, and `git clone` and `git fetch`; `git push` is refused |
 | `forward` | every request; it only records them |
 
-The zone has to trust the tenant's CA, for these names only:
+The zone has to trust the tenant's CA for these names: see [the bundle](#the-bundle-for-a-zones-container).
 
-```
-sekimore-gw ca sandbox > sandbox-ca.crt     # on the gateway; or GET /v1/tenants/sandbox/ca
-```
-
-On Debian, put it in the zone as `/usr/local/share/ca-certificates/sekimore-gw.crt` and run
-`update-ca-certificates`.
-
-- **The CA is new after each start of the service**, and when a tenant is removed and added again: give
-  the zone the new certificate then. The key is in memory only and nothing gives it out. A reload keeps
-  the CA. One tenant's CA is not good for another's names.
+- **The CA is new after each start of the service**, and when a tenant is removed or stopped and made
+  again. The key is in memory only and nothing gives it out. A reload keeps the CA. One tenant's CA is
+  not good for another's names.
+- **A handler judges what is sent under its name.** If the server also answers for another name that is in
+  `allow_domains` without a handler, a client can connect to that one and ask for the judged `Host`
+  inside TLS, past the handler and without a credential of the gateway. Give a handler to every allowed
+  name of such a server.
+- The certificate of the CA does not limit it to these names, and it is valid for 10 years. A zone that
+  trusts it trusts whatever the gateway answers for. Put it only into the zone it is for.
 - The names are exact, in lower case, and have to be in `allow_domains` as well. They are not reachable
   over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers` yet.
 - The real server's certificate is checked against `/etc/ssl/certs/ca-certificates.crt`, read at start
@@ -80,11 +79,69 @@ On Debian, put it in the zone as `/usr/local/share/ca-certificates/sekimore-gw.c
 - HTTP/1.1 only. Bodies are streamed both ways, whatever their size. WebSocket and other upgrades do not
   work. A connection is closed after 10 minutes without traffic, or 2 minutes without a next request.
 - A refusal is 403 with a line of text. 421: the `Host` is not the name of the TLS connection. 400: not
-  exactly one `Host`, or a path with `.`, `..`, an empty segment, a backslash, or a `/`, `\` or `%`
-  written with `%`. So an API that takes `feature%2Fx` in its path does not work through a handler yet.
-- `Authorization` and other headers the client sends go on as they are. They are not recorded.
+  exactly one `Host`, a `Transfer-Encoding` other than `chunked`, or a path with `.`, `..`, an empty
+  segment (also before a `;`), a backslash, or a `/`, `\` or `%` written with `%`. So an API that takes `feature%2Fx` in its path does not work through a handler yet.
+- `Authorization` and other headers the client sends go on as they are. They are not recorded. Dropped are
+  those about the connection, trailers, and `X-HTTP-Method`, `X-HTTP-Method-Override`,
+  `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL`.
+- The log has at most 20 lines a second for a tenant's requests (100 at once), and as many for refused
+  ones. The next line says how many were left out.
+- The handler for git and the API of a forge is not wired in yet. What a client sends it is in
+  [crates/forge-http/API.md](crates/forge-http/API.md).
 - A handler is a Rust type in [crates/handler](crates/handler/src/lib.rs): a request in, a refusal or
   the request to send out.
+
+## The bundle for a zone's container
+
+The files a container needs so that its programs trust the gateway and git uses it:
+
+```
+sekimore-gw bundle sandbox DIR          # on the gateway: writes the files into DIR, new or empty
+sekimore-gw ca sandbox                  # the certificate alone
+
+GET /v1/tenants/sandbox/bundle          # also with mode: standalone
+{"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
+ "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
+           {"path": "gitconfig", "mode": "0444", "content_base64": "..."}],
+ "env": []}
+```
+
+DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
+would be followed.
+
+No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
+approved rules name; they cannot name any yet.
+
+The container gets the files at exactly `folder`, in place of all that was there, read-only, before its
+first program runs. Then, as root (Debian and Ubuntu, with the package `ca-certificates`):
+
+```
+ln -sf /opt/sekimore/gateway/ca.crt /usr/local/share/ca-certificates/sekimore-gw.crt
+update-ca-certificates --fresh
+git config --system --get-all include.path | grep -qxF /opt/sekimore/gateway/gitconfig ||
+  git config --system --add include.path /opt/sekimore/gateway/gitconfig
+```
+
+- `--fresh`: a new CA has another subject under the same file name. Without it Ubuntu 22.04 keeps the
+  old link, and programs that use OpenSSL's folder of certificates refuse the new one.
+- The CA comes **in addition to** the public ones. Names without a handler show their real
+  certificates and are checked as before.
+- The CA itself is not limited to the names with a handler: whoever took over the gateway could vouch
+  for any name in this one zone.
+- `gitconfig` is for the names with a handler. It also turns their SSH addresses
+  (`git@github.com:org/app.git`) into HTTPS, unless the rules open port 22 of that name. So remotes
+  need no change.
+- **Fetch it again and repeat the steps**, also in a container that runs
+  - when the tenant has a new `instance`: after a restart of the gateway, or when it was stopped or
+    deleted and made again. With `mode: standalone` `instance` is `null`: after each restart
+  - after rules that change `domain_handlers`, or port 22 of such a name
+
+  Until then exactly the names with a handler fail, with a certificate error.
+- Programs that start later (git, curl) read the new certificate. One that runs on, such as a server or
+  an editor, may keep what it read at its start, and has to be started again.
+- Programs that bring their own list of CAs do not look at the system's: Node.js, and Python packages
+  that use `certifi` (`requests`). They cannot reach a name with a handler unless told to use
+  `/etc/ssl/certs/ca-certificates.crt`. For Node.js: `NODE_EXTRA_CA_CERTS=/opt/sekimore/gateway/ca.crt`.
 
 ## Managed mode
 
@@ -99,6 +156,7 @@ approval key nobody can open anything for a tenant.
 | Request | |
 |---|---|
 | `GET /v1/version`, `/v1/status`, `/v1/tenants` | also with `mode: standalone` |
+| `GET /v1/tenants/{name}/bundle` | the files for the zone's container (above) |
 | `PUT /v1/tenants/{name}` | create a tenant, or start a stopped one. Closed until it has rules |
 | `PUT /v1/tenants/{name}/rules` | put approved and signed rules in force, as a whole |
 | `POST /v1/requests:check` | what a requested `config.yml` would change (also with `mode: standalone`) |

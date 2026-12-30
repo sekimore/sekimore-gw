@@ -45,10 +45,10 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const TCP_DNS_IDLE: Duration = Duration::from_secs(10);
 /// After a plain HTTP response: how long the client's further bytes are read and dropped.
 const DRAIN: Duration = Duration::from_secs(1);
-/// DNS log lines per tenant: a burst, then this many per second; the rest are counted and the
+/// Log lines of a tenant about questions, as many about requests, and about refused ones: a burst, then this many per second; the rest are counted and the
 /// count is reported on the next line, so one zone cannot push the others out of the journal.
-const DNS_LOG_BURST: f64 = 100.0;
-const DNS_LOG_PER_SEC: f64 = 20.0;
+const LOG_BURST: f64 = 100.0;
+const LOG_PER_SEC: f64 = 20.0;
 
 /// A stopped tenant's sockets are given this long to close on their own.
 const STOP_GRACE: Duration = Duration::from_secs(1);
@@ -150,6 +150,9 @@ pub struct Runtime {
     dns_log: Mutex<LogBudget>,
     pub(crate) records: Streams,
     pub(crate) signing: signing::Zone,
+    request_log: Mutex<LogBudget>,
+    /// Its own, so that refused requests do not push out the lines of the others
+    refused_log: Mutex<LogBudget>,
     /// Made when it is first asked for
     ca: OnceLock<Result<Ca, String>>,
     /// The number of the next connection
@@ -171,11 +174,31 @@ struct LogBudget {
 }
 
 impl LogBudget {
+    fn new() -> LogBudget {
+        LogBudget {
+            tokens: LOG_BURST,
+            at: Instant::now(),
+            suppressed: 0,
+        }
+    }
+
+    fn say(this: &Mutex<LogBudget>, what: &str, line: std::fmt::Arguments<'_>) {
+        let budget = this
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take(Instant::now());
+        match budget {
+            Some(0) => info!("{line}"),
+            Some(n) => info!("{line} ({what} lines suppressed before this one: {n})"),
+            None => {}
+        }
+    }
+
     /// `Some(suppressed so far)` when a line may be written.
     fn take(&mut self, now: Instant) -> Option<u64> {
         let dt = now.saturating_duration_since(self.at).as_secs_f64();
         self.at = now;
-        self.tokens = (self.tokens + dt * DNS_LOG_PER_SEC).min(DNS_LOG_BURST);
+        self.tokens = (self.tokens + dt * LOG_PER_SEC).min(LOG_BURST);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             Some(std::mem::take(&mut self.suppressed))
@@ -205,11 +228,9 @@ impl Runtime {
             shared,
             dns_slots: Arc::new(Semaphore::new(MAX_DNS_INFLIGHT)),
             conn_slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            dns_log: Mutex::new(LogBudget {
-                tokens: DNS_LOG_BURST,
-                at: Instant::now(),
-                suppressed: 0,
-            }),
+            dns_log: Mutex::new(LogBudget::new()),
+            request_log: Mutex::new(LogBudget::new()),
+            refused_log: Mutex::new(LogBudget::new()),
             records,
             signing: signing::Zone::default(),
             ca: OnceLock::new(),
@@ -389,15 +410,14 @@ impl Runtime {
     }
 
     fn dns_log(&self, line: std::fmt::Arguments<'_>) {
-        let budget = self
-            .dns_log
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take(Instant::now());
-        match budget {
-            Some(0) => info!("{line}"),
-            Some(n) => info!("{line} (dns lines suppressed before this one: {n})"),
-            None => {}
+        LogBudget::say(&self.dns_log, "dns", line);
+    }
+
+    /// A tenant can send requests on a connection as fast as they are refused.
+    pub(crate) fn request_log(&self, refused: bool, line: std::fmt::Arguments<'_>) {
+        match refused {
+            true => LogBudget::say(&self.refused_log, "refused", line),
+            false => LogBudget::say(&self.request_log, "request", line),
         }
     }
 

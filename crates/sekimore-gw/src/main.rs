@@ -1,6 +1,7 @@
 //! `sekimore-gw`: the service (`serve`) and the CLI that talks to it over its unix socket.
 
 mod api;
+mod bundle;
 mod cli;
 mod http;
 mod log;

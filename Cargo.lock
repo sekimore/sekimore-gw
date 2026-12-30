@@ -613,9 +613,27 @@ dependencies = [
  "flate2",
  "regex",
  "ring",
+ "sekimore-gw-core",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+]
+
+[[package]]
+name = "sekimore-gw-forge-http"
+version = "0.5.0-dev"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "sekimore-gw-forge",
+ "sekimore-gw-handler",
+ "serde_json",
+ "serde_yaml_ng",
+ "tokio",
 ]
 
 [[package]]

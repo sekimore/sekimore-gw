@@ -127,6 +127,9 @@ pub struct RepoDoc {
     /// Merge a pull request whose head is not a branch a push may write, or is in a fork
     #[serde(default)]
     pub merge_any_head: bool,
+    /// Delete the branch of a pull request together with merging it
+    #[serde(default)]
+    pub delete_merged_branch: bool,
     /// A tag goes up as a signed tag object
     #[serde(default = "yes")]
     pub signed_tags: bool,
@@ -157,6 +160,7 @@ pub struct Repo {
     pub delete: bool,
     pub force_push: bool,
     pub merge_any_head: bool,
+    pub delete_merged_branch: bool,
     pub signed_tags: bool,
     pub signing: Signing,
     pub signers: Signers,
@@ -168,6 +172,10 @@ impl Repo {
     pub fn allowed(&self) -> impl Iterator<Item = Permission> + '_ {
         self.allowed.iter().copied()
     }
+    /// Whose it is: the first part of its name.
+    pub fn owner(&self) -> &str {
+        self.name.split('/').next().unwrap_or_default()
+    }
     pub fn allows_push(&self, branch: &str) -> bool {
         self.push.iter().any(|g| glob(g, branch))
     }
@@ -176,6 +184,11 @@ impl Repo {
     }
     pub fn allows_base(&self, branch: &str) -> bool {
         self.bases.is_empty() || self.bases.iter().any(|g| glob(g, branch))
+    }
+    /// Whether the rules name this branch as a base; a list that takes any branch names none.
+    pub fn is_named_base(&self, branch: &str) -> bool {
+        let named = |g: &&String| !g.bytes().all(|b| b == b'*');
+        self.bases.iter().filter(named).any(|g| glob(g, branch))
     }
 }
 
@@ -314,6 +327,7 @@ impl Forge {
                 delete: r.delete,
                 force_push: r.force_push,
                 merge_any_head: r.merge_any_head,
+                delete_merged_branch: r.delete_merged_branch,
                 signed_tags: r.signed_tags,
                 signing: r.signing,
                 signers: Signers::parse(&r.signers).map_err(at)?,
