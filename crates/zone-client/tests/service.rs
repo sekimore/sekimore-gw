@@ -323,7 +323,7 @@ async fn changing() {
             ("github issue create --title t --body -%20[%20]%20do%20a%0A-%20[%20]%20do%20b R", 0, "#10 https://forge.example/org/app/issues/10"),
             ("github issue check --number 10 --match do%20a R", 0, "[x] do a in #10"),
             ("github issue check --number 10 --match do%20a R", 0, "already [x] do a in #10"),
-            ("github issue check --number 10 --match do R", 1, "sekimore: sekimore-gw: 2 items match;…"),
+            ("github issue check --number 10 --match do R", 1, "sekimore: sekimore-gw: 2 items match.…"),
             ("github issue tasks --number 10 R", 0, "…[ ] do b"),
             // refused by the rules, before the forge is asked to change anything
             ("github pr create --head late --base other --title t R", 1, "sekimore: denied: sekimore-gw: other: the approved rules let a pull request go only into main, late"),
@@ -334,7 +334,7 @@ async fn changing() {
             ("github pr view --number 8 R", 0, "#8 new one [open]…"),
             // made, and the answer broke
             ("github issue comment --number 2 --body html R", 1, "…It may have been carried out: look before you send it again"),
-            ("github issue comment --number 2 --body 502 R", 1, "…It may have been carried out: look before you send it again"),
+            ("github issue comment --number 2 --body 502 R", 1, "…It may have been carried out: look before you send it again)"),
             ("github issue comment --number 2 --body break R", 1, "…It may have been carried out: look before you send it again"),
         ],
     )
