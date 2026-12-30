@@ -362,6 +362,17 @@ pub fn effective(
     project: &str,
     trusted: bool,
 ) -> Result<RuleSet, ConfigError> {
+    Ok(both_or_none(p, s, project, trusted)?.0)
+}
+
+/// The rules in effect, and where a forge had to be closed for one of its hosts, what they would
+/// be if it had not.
+pub(crate) fn both_or_none(
+    p: &Project,
+    s: &Settings,
+    project: &str,
+    trusted: bool,
+) -> Result<(RuleSet, Option<RuleSet>), ConfigError> {
     let mut layers = vec![p.base()?];
     if trusted {
         layers.push(p.trusted.layer("trusted")?);
@@ -378,11 +389,11 @@ pub fn effective(
         .flat_map(|f| [f.host.clone(), f.api.clone()])
         .collect();
     if alone.is_empty() {
-        return Ok(set);
+        return Ok((set, None));
     }
     let all: Vec<String> = deny.patterns().iter().map(|p| p.to_string()).collect();
     let deny = list(&[all, alone].concat(), "ceiling.deny_domains")?;
-    Ok(RuleSet::new(layers, deny))
+    Ok((RuleSet::new(layers, deny), Some(set)))
 }
 
 /// The key git in one tenant of `project` can sign with. Not in the trusted zone: that one asks the

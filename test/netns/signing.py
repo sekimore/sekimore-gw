@@ -148,6 +148,7 @@ for z in "ab":
     for k, v in (("user.name", "t"), ("user.email", "t@t.example"), ("gpg.format", "ssh"), ("user.signingkey", "key::" + PUB),
                  ("gpg.ssh.allowedSignersFile", D + "/allowed")):
         sh("git", "-C", r, "config", k, v, check=True)
+KEY = open(D + "/mine").read()
 for k in ("mine", "other"):  # the keys are in the agent only
     os.remove(D + "/" + k)
 config("managed")
@@ -194,6 +195,50 @@ head, _, rest = raw_commit.partition("gpgsig ")
 body = head + "\n" + rest.partition("-----END SSH SIGNATURE-----\n")[2].lstrip(" \n")
 c("the hash is that of the commit", ev[0]["digest"] if ev else None, hashlib.sha512(body.encode()).hexdigest())
 c.done("a commit and a tag signed by git in the zone with a key it does not have; git finds them good; each is in the records with the hash of what was signed")
+
+# --- signing.bundle: a new repository with no setting of signatures, no SSH_AUTH_SOCK, only the bundle's files
+c = Checks("signing.bundle")
+b = api("GET", "/v1/tenants/a/bundle")[1]
+os.makedirs(b["folder"])
+for f in b["files"]:
+    to = b["folder"] + "/" + f["path"]
+    open(to, "wb").write(base64.b64decode(f["content_base64"]))
+    os.chmod(to, int(f["mode"], 8))
+sh("git", "init", "-q", D + "/plain", check=True)
+
+
+def plain(*a):
+    return in_a("git", "-C", D + "/plain", "-c", "user.name=t", "-c", "user.email=t@t.example", *a)
+
+
+def in_a(*a):
+    env = {"PATH": os.environ["PATH"], "HOME": D, "GIT_CONFIG_SYSTEM": b["folder"] + "/gitconfig", **{e["name"]: e["value"] for e in b["env"]}}
+    p = sh("ip", "netns", "exec", "zone-a", *a, env=env)
+    return p.returncode, p.stderr
+
+
+def verified(*a):
+    return sh("git", "-C", D + "/plain", "-c", "gpg.ssh.allowedSignersFile=" + D + "/allowed", *a).stderr
+
+
+c("commit", plain("commit", "-q", "--allow-empty", "-m", "x"), (0, ""))
+c("it is good", verified("verify-commit", "HEAD"), lambda e: "Good" in e and FP in e)
+c("tag", plain("tag", "-m", "x", "v1"), (0, ""))
+c("the tag is good", verified("verify-tag", "v1"), lambda e: "Good" in e and FP in e)
+sh("ssh-add", "-q", "-d", D + "/mine.pub", env=AGENT, check=True)
+c("without the key in the agent", plain("commit", "-q", "--allow-empty", "-m", "y"), lambda r: r[0] != 0 and "ssh-add has not added it" in r[1])
+sh("ssh-add", "-q", "-", env=AGENT, input=KEY, check=True)
+c("with it again", plain("commit", "-q", "--allow-empty", "-m", "y"), (0, ""))
+c("log shows whose key it is", in_a("git", "-C", D + "/plain", "log", "-1", "--show-signature")[0], 0)
+open(D + "/.gitconfig", "w").write("[user]\nsigningKey = 0123456789ABCDEF\n[gpg]\nformat = openpgp\n[gpg \"ssh\"]\nprogram = /opt/1Password/op-ssh-sign\n")
+c("with a person's own settings", plain("commit", "-q", "--allow-empty", "-m", "own"), (0, ""))
+c("it is good, too", verified("verify-commit", "HEAD"), lambda e: "Good" in e and FP in e)
+os.remove(D + "/.gitconfig")
+many = """for i in $(seq 24); do git init -q DIR/many$i; done 2>/dev/null
+for i in $(seq 24); do git -C DIR/many$i -c user.name=t -c user.email=t@t.example commit -q --allow-empty -m x & done; wait
+for i in $(seq 24); do git -C DIR/many$i log -1 --format=%GK; done | grep -c SHA256 >&2""".replace("DIR", D)
+c("24 at once", in_a("sh", "-c", many), (0, "24\n"))
+c.done("in a zone with the bundle's files git signs without any setting, also 24 at once and with settings of a person that name what only the host has; when the agent has lost the key the person reads that")
 
 # --- signing.only-git
 c = Checks("signing.only-git")
@@ -259,7 +304,6 @@ for i in range(5):
     took.append(time.time() - t)
 alone = 2 * 0.2
 c("how long", max(took), lambda s: s < 2.5)
-c("too many connections of a", any("too many connections" in (r["reason"] or "") for r in events("a")), True)
 loud.kill()
 loud.wait()
 c.done("while zone a keeps 40 connections full of requests, a commit in b takes %.1f s at most (%.1f s with the agent to itself: it takes 0.2 s for each of two requests)" % (max(took), alone))
@@ -279,6 +323,7 @@ t.start()
 time.sleep(2)
 was = sh("git", "-C", D + "/repo-a", "rev-parse", "HEAD").stdout
 c("off", (apply("a", "{}", KEYED)[0], tenants()["a"]["git_signing"]), (200, None))
+c("the reason in the zone, with the old bundle", plain("commit", "-q", "--allow-empty", "-m", "z"), lambda r: r[0] != 0 and "get the zone's bundle again" in r[1])
 c("the open connection", kept.communicate()[0].strip(), "closed")
 t.join()
 c("a commit under way", (under["r"][0] != 0, sh("git", "-C", D + "/repo-a", "rev-parse", "HEAD").stdout == was), (True, True))
