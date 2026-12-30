@@ -293,7 +293,7 @@ impl Project {
         if trusted {
             allows.push(&diff.add);
         }
-        self.secrets.of_zone(trusted, &allows)
+        self.secrets.of_zone(trusted, &allows, &self.relays()?)
     }
 
     /// The forges, whichever zone they are for: `forges_of` has those of one.

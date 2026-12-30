@@ -3,9 +3,10 @@
 //!
 //! A host that gets one has its requests judged: in this version only reads pass
 //! (`HandlerKind::ReadOnly`). That still opens everything the secret can read there. A token for a
-//! forge can read every private repository of its owner, so the hosts of GitHub are refused here:
-//! they need a handler that judges which repository is asked for. A forge at a name of its own is
-//! not known from its name.
+//! forge can read every private repository of its owner, so it is only for the git and API hosts of
+//! a forge in `forges`, whose handler judges which repository is asked for: `as: forge`. The hosts
+//! of GitHub are refused without that; another forge that is not in `forges` is not known from its
+//! name.
 //!
 //! ```yaml
 //! secrets:
@@ -13,15 +14,22 @@
 //!     to: [registry.npmjs.org]      # whole names, each also allowed for that zone
 //!     as: bearer                    # or basic:USER, or header:NAME
 //!     zone: sandbox                 # or trusted, or both
+//!   github:
+//!     to: [github.com, api.github.com]
+//!     as: forge                     # both are in `forges`
+//!     zone: both
 //! ```
 
 use std::fmt;
+use std::sync::Arc;
 
 use sekimore_gw_core::{AllowList, normalize_host};
+use sekimore_gw_forge::relay::Relay;
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 
 use crate::ConfigError;
+use crate::forges::credential_hosts;
 
 /// In one document; the hosts of each as well.
 pub const MAX_SECRETS: usize = 32;
@@ -36,6 +44,8 @@ pub enum As {
     Basic(String),
     /// The value alone in the header of this name, in lower case
     Header(String),
+    /// As the handler of the forge says, for what `forges` permits
+    Forge,
 }
 
 impl fmt::Display for As {
@@ -44,6 +54,7 @@ impl fmt::Display for As {
             As::Bearer => f.write_str("bearer"),
             As::Basic(user) => write!(f, "basic:{user}"),
             As::Header(name) => write!(f, "header:{name}"),
+            As::Forge => f.write_str("forge"),
         }
     }
 }
@@ -71,7 +82,11 @@ impl As {
     fn parse(s: &str) -> Option<As> {
         let printable = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(is_word);
         match s.split_once(':') {
-            None => (s == "bearer").then_some(As::Bearer),
+            None => match s {
+                "bearer" => Some(As::Bearer),
+                "forge" => Some(As::Forge),
+                _ => None,
+            },
             Some(("basic", user)) => printable(user).then(|| As::Basic(user.into())),
             Some(("header", name)) => {
                 let name = name.to_ascii_lowercase();
@@ -94,6 +109,12 @@ fn is_forge(host: &str) -> bool {
         let sub = host.strip_suffix(f);
         sub.is_some_and(|s| s.is_empty() || s.ends_with('.'))
     })
+}
+
+/// Whether a forge has more at that name: its logs, or a name under one of its own.
+fn is_near(f: &Relay, host: &str) -> bool {
+    let under = |of: &str| host.strip_suffix(of).is_some_and(|s| s.ends_with('.'));
+    f.log_hosts.allows_normalized(host) || under(&f.host) || under(&f.api)
 }
 
 fn is_word(b: u8) -> bool {
@@ -159,9 +180,16 @@ pub struct Binding {
 impl Binding {
     pub(crate) fn line(&self, trusted: bool) -> String {
         let zone = if trusted { "trusted" } else { "sandbox" };
+        let what = match self.r#as {
+            As::Forge => format!(
+                "by itself {} reaches every repository and project its owner can reach; the gateway holds the zone to what `forges` permits",
+                self.name
+            ),
+            _ => format!("reads everything that {} can read", self.name),
+        };
         format!(
-            "{} -> {} as {}, reads everything that {} can read ({zone})",
-            self.name, self.host, self.r#as, self.name
+            "{} -> {} as {}, {what} ({zone})",
+            self.name, self.host, self.r#as
         )
     }
 }
@@ -173,12 +201,13 @@ impl Secrets {
         &self,
         trusted: bool,
         allows: &[&AllowList],
+        forges: &[Arc<Relay>],
     ) -> Result<Vec<Binding>, ConfigError> {
         let mut out: Vec<Binding> = Vec::new();
         for (name, s) in self.0.iter().filter(|(_, s)| s.zone.has(trusted)) {
             let err = |why: String| Err(ConfigError(format!("secrets: {name}: {why}")));
             let Some(r#as) = As::parse(&s.r#as) else {
-                return err("as: write bearer, basic:USER or header:NAME".into());
+                return err("as: write bearer, basic:USER, header:NAME or forge".into());
             };
             for host in &s.to {
                 if normalize_host(host).as_deref() != Some(host) {
@@ -186,9 +215,16 @@ impl Secrets {
                         "{host:?} is not a whole host name in lower case (no wildcard)"
                     ));
                 }
-                if is_forge(host) {
+                let is_judged = credential_hosts(forges).any(|h| h == host);
+                if (r#as == As::Forge) != is_judged {
+                    return err(match is_judged {
+                        true => format!("{host} is in `forges`: write as: forge"),
+                        false => format!("{host} is no git or API host of an entry in `forges`"),
+                    });
+                }
+                if !is_judged && (is_forge(host) || forges.iter().any(|f| is_near(f, host))) {
                     return err(format!(
-                        "{host}: a secret for a forge needs the forge handler, which this version does not have"
+                        "{host} belongs to a forge: its secret is for the git and API hosts in `forges` only"
                     ));
                 }
                 if !allows.iter().any(|a| a.allows_normalized(host)) {
@@ -279,6 +315,48 @@ mod tests {
     }
 
     #[test]
+    fn a_forge_gets_its_own_with_its_handler_only() {
+        let forges = "forges: [{host: github.com, log_hosts: [.logs.example]}, {host: api.example, api: r.npm.example}]\n";
+        let read = |secrets: &str| {
+            let hosts = RULES.replace(
+                "[api.example",
+                "[x.logs.example, sub.api.example, api.example",
+            );
+            let doc = format!("{hosts}{forges}secrets: {secrets}\n");
+            Project::read(doc.as_bytes(), &[])
+        };
+        let p = read("{gh: {to: [github.com, api.github.com], as: forge, zone: sandbox}, ghes: {to: [api.example, r.npm.example], as: forge, zone: sandbox}}").unwrap();
+        let lines = of(&p, false);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[1],
+            "gh -> api.github.com as forge, by itself gh reaches every repository and project its owner can reach; the gateway holds the zone to what `forges` permits (sandbox)"
+        );
+        for (host, way, why) in [
+            ("github.com", "bearer", "write as: forge"),
+            (
+                "api.github.com",
+                "'basic:x-access-token'",
+                "write as: forge",
+            ),
+            // a forge at a name of its own, which `forges` tells
+            ("r.npm.example", "'header:x'", "write as: forge"),
+            ("codeload.github.com", "forge", "no git or API host"),
+            ("codeload.github.com", "bearer", "belongs to a forge"),
+            ("sub.api.example", "bearer", "belongs to a forge"),
+            ("x.logs.example", "bearer", "belongs to a forge"),
+            ("x.logs.example", "forge", "no git or API host"),
+            ("a.npm.example", "forge", "no git or API host"),
+        ] {
+            let e = read(&format!("{{a: {{to: [{host}], as: {way}, zone: both}}}}"))
+                .unwrap_err()
+                .0;
+            assert!(e.contains(why), "{host} {way}: {e}");
+        }
+        assert!(read("{a: {to: [a.npm.example], as: bearer, zone: both}}").is_ok());
+    }
+
+    #[test]
     fn what_is_not_clear_is_refused() {
         for (s, why) in [
             ("{a: {to: [api.example], as: bearer}}", "zone"),
@@ -348,23 +426,23 @@ mod tests {
             ),
             (
                 "{a: {to: [github.com], as: bearer, zone: both}}",
-                "forge handler",
+                "belongs to a forge",
             ),
             (
                 "{a: {to: [api.github.com], as: bearer, zone: both}}",
-                "forge handler",
+                "belongs to a forge",
             ),
             (
                 "{a: {to: [codeload.github.com], as: bearer, zone: both}}",
-                "forge handler",
+                "belongs to a forge",
             ),
             (
                 "{a: {to: [raw.githubusercontent.com], as: bearer, zone: both}}",
-                "forge handler",
+                "belongs to a forge",
             ),
             (
                 "{a: {to: [me.ghe.com], as: bearer, zone: both}}",
-                "forge handler",
+                "belongs to a forge",
             ),
             ("[]", "a mapping of names"),
         ] {
