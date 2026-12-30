@@ -202,8 +202,7 @@ the container: `sekimore github pr list`. It is **for the evaluation** and only 
   in the output of `pr status`, not in its exit code.
 
 The package has it as a static program for any container of the same processor, in
-`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle's
-`services.json` names no service yet.
+`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it.
 
 ## Managed mode
 

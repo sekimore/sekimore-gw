@@ -446,7 +446,8 @@ mod tests {
     use sekimore_gw_core::AddressFilter;
     use sekimore_gw_dns::upstream::Resolver;
     use sekimore_gw_egress::tls::{self, Ca};
-    use sekimore_gw_handler::full;
+    use sekimore_gw_forge_http::ForgeHandler;
+    use sekimore_gw_handler::{Handler, Verdict, full};
     use sekimore_gw_records::Records;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -491,6 +492,11 @@ mod tests {
         }
     }
 
+    const PULL: &str = "/repos/org/app/pulls/1";
+    const CLONE: &str = "/org/app.git/git-upload-pack";
+    /// What a zone has written into the forge before, at the end of a piece of these two.
+    static GUESS: Mutex<String> = Mutex::new(String::new());
+
     /// A forge that writes the token back wherever it can, in two pieces.
     fn reply(path: &str, auth: &str) -> [String; 2] {
         let (status, more) = match path {
@@ -513,6 +519,17 @@ mod tests {
                 format!("not found: {said}{}", "x".repeat(3000)),
                 11 + said.len(),
             ),
+            None if path == PULL => {
+                let said = GUESS.lock().unwrap();
+                let body = json!({"number": 1, "title": *said, "body": "x".repeat(3000)});
+                let body = body.to_string();
+                let cut = body.find(&**said).unwrap() + said.len();
+                (body, cut)
+            }
+            None if path == CLONE => {
+                let said = GUESS.lock().unwrap();
+                (format!("pack {said}{}", "x".repeat(3000)), 5 + said.len())
+            }
             None => {
                 let body = format!("you sent {auth}.");
                 let cut = body.len() - 6;
@@ -829,6 +846,89 @@ mod tests {
         }
         assert_eq!(seen[0], seen[1]);
         assert_eq!(seen[0], seen[2]);
+    }
+
+    /// What the zone gets of a clone or an answer of the API: the lengths of the pieces, and when
+    /// the first and the end were there.
+    async fn as_the_zone_sees(s: &Stage, path: &str, guess: &str) -> (Vec<usize>, [Duration; 2]) {
+        *GUESS.lock().unwrap() = guess.into();
+        let rules = s.rt.rules();
+        let relay = rules.forge("git.example").unwrap().clone();
+        let forge = ForgeHandler::of(relay, s.rt.turns());
+        let r = match path {
+            CLONE => hyper::Request::post(path).header("host", "git.example"),
+            _ => hyper::Request::get(path).header("host", "api.git.example"),
+        };
+        let started = std::time::Instant::now();
+        let v = forge.judge(r.body(empty()).unwrap(), Arc::new(s.own()));
+        let Verdict::Answer(a) = v.await else {
+            panic!("{path} is refused")
+        };
+        assert_eq!(a.response.status(), 200, "{path}");
+        let mut body = a.response.into_body();
+        let (mut lens, mut all, mut first) = (Vec::new(), Vec::new(), None);
+        while let Some(f) = body.frame().await {
+            first.get_or_insert(started.elapsed());
+            let b = f.unwrap().into_data().unwrap();
+            lens.push(b.len());
+            all.extend_from_slice(&b);
+        }
+        let end = started.elapsed();
+        assert!(String::from_utf8(all).unwrap().contains(guess));
+        (lens, [first.unwrap(), end])
+    }
+
+    const FORGE: &str = "allow_domains: [git.example, api.git.example]\n\
+        forges: [{host: git.example, api: api.git.example, permissions: {allow: [pr:read]}, repos: [{name: org/app}]}]\n\
+        secrets: {forge: {to: [git.example, api.git.example], as: forge, zone: both}}\n";
+    /// Of the same length, and right to the 14th, the 10th and no letter
+    const GUESSES: [&str; 3] = ["gho_Test012345", "gho_Test01____", "______________"];
+
+    #[tokio::test]
+    async fn a_guess_tells_nothing_in_a_clone_or_an_answer_of_the_api() {
+        let s = stage("relayed", FORGE, &[Some(TOKEN)]).await;
+        for path in [CLONE, PULL] {
+            let mut seen = Vec::new();
+            for guess in GUESSES {
+                // on a busy machine two pieces of the forge can come as one: the usual one counts
+                let mut all = std::collections::HashMap::<_, u32>::new();
+                for _ in 0..5 {
+                    *all.entry(as_the_zone_sees(&s, path, guess).await.0)
+                        .or_default() += 1;
+                }
+                seen.push(all.into_iter().max_by_key(|(_, n)| *n).unwrap().0);
+            }
+            assert_eq!(seen[0], seen[1], "{path}");
+            assert_eq!(seen[0], seen[2], "{path}");
+            // in parts, or this would say nothing
+            assert!(path == PULL || seen[0].len() > 1, "{seen:?}");
+        }
+    }
+
+    /// Says how long the three take, in turn, so that the load of the machine is the same for all:
+    /// `cargo test --release -p sekimore-gw how_long_a_guess -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "a measurement"]
+    async fn how_long_a_guess_takes() {
+        let s = stage("timed", FORGE, &[Some(TOKEN)]).await;
+        for path in [CLONE, PULL] {
+            let mut all = [const { [const { Vec::new() }; 2] }; 3];
+            for round in 0..300 {
+                for i in (0..3).map(|i| (i + round) % 3) {
+                    let (_, times) = as_the_zone_sees(&s, path, GUESSES[i]).await;
+                    for (of, t) in all[i].iter_mut().zip(times) {
+                        of.push(t.as_micros());
+                    }
+                }
+            }
+            for (guess, times) in GUESSES.iter().zip(all) {
+                let quarters = times.map(|mut t| {
+                    t.sort_unstable();
+                    [t[75], t[150], t[225]]
+                });
+                println!("{path} {guess}: first and end, quartiles in us: {quarters:?}");
+            }
+        }
     }
 
     #[tokio::test]
