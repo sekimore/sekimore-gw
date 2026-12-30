@@ -23,6 +23,9 @@ const FORMAT: u64 = 1;
 const CA: &str = "ca.crt";
 /// The command of the zone, in the folder. Git signs with it, too.
 const PROGRAM: &str = "sekimore";
+/// The settings of signing that a person's own ones must not replace.
+const SIGNING: &str = "gitconfig-signing";
+const SIGNERS: &str = "allowed_signers";
 
 const LICENSES: &str = "sekimore.licenses.txt";
 
@@ -80,6 +83,8 @@ pub fn of(
         "files": [
             file(CA, "0444", ca_pem.as_bytes()),
             file("gitconfig", "0444", gitconfig(rules).as_bytes()),
+            file(SIGNING, "0444", signing(rules).as_bytes()),
+            file(SIGNERS, "0444", NO_SIGNERS.as_bytes()),
             // for the program
             file("services.json", "0444", services.to_string().as_bytes()),
             file(PROGRAM, "0555", &program.code),
@@ -87,9 +92,29 @@ pub fn of(
         ],
         // for who puts it into a container: with another processor it does not run there
         "program": {"path": PROGRAM, "arch": arch(&program.code), "version": crate::VERSION},
-        // only what the approved rules name, and they have no key for that yet
-        "env": [],
+        // The same for all rules, as the environment of a container stays what it was at its start.
+        // Git reads this file after all others. One that is not there or empty changes nothing
+        "env": [
+            {"name": "GIT_CONFIG_COUNT", "value": "1"},
+            {"name": "GIT_CONFIG_KEY_0", "value": "include.path"},
+            {"name": "GIT_CONFIG_VALUE_0", "value": format!("{FOLDER}/{SIGNING}")},
+        ],
     })
+}
+
+/// With no file git verifies nothing. With this one it says whose key it is and that it does not
+/// know the person: the gateway does not either.
+const NO_SIGNERS: &str =
+    "# From the gateway: nobody. For your own list set gpg.ssh.allowedSignersFile.\n";
+
+fn signing(rules: &TenantRules) -> String {
+    let mut out = String::from("# From the gateway: replaced as a whole, do not edit.\n");
+    if rules.git_signing.is_some() {
+        out += &format!(
+            "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = {FOLDER}/{PROGRAM}\n\tdefaultKeyCommand = {FOLDER}/{PROGRAM} -Y key\n"
+        );
+    }
+    out
 }
 
 /// All settings git gets from the gateway, for `include.path` in the container's own file.
@@ -108,9 +133,10 @@ fn gitconfig(rules: &TenantRules) -> String {
         }
     }
     if rules.git_signing.is_some() {
-        // not tag.gpgSign: with it a plain `git tag x` wants a message
+        // Once more what is in the other file, for a program that did not get the variables. Not
+        // tag.gpgSign: with it a plain `git tag x` wants a message
         out += &format!(
-            "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = {FOLDER}/{PROGRAM}\n\tdefaultKeyCommand = {FOLDER}/{PROGRAM} -Y key\n\
+            "[include]\n\tpath = {FOLDER}/{SIGNING}\n[gpg \"ssh\"]\n\tallowedSignersFile = {FOLDER}/{SIGNERS}\n\
              [commit]\n\tgpgSign = true\n[tag]\n\tforceSignAnnotated = true\n"
         );
     }
@@ -218,13 +244,19 @@ mod tests {
     #[test]
     fn git_signs_only_where_the_rules_name_a_key() {
         let b = made_with(&[], &[], Some(Fingerprint::of(b"k")));
-        let g = text(&b, "gitconfig");
+        let (g, f) = (text(&b, "gitconfig"), text(&b, "gitconfig-signing"));
         assert!(
-            g.contains("\tprogram = /opt/sekimore/gateway/sekimore\n"),
-            "{g}"
+            f.contains("\tprogram = /opt/sekimore/gateway/sekimore\n"),
+            "{f}"
         );
+        // what a person may turn off is not where nothing can
+        assert!(!f.contains("gpgSign"), "{f}");
         assert!(g.contains("[commit]\n\tgpgSign = true\n"), "{g}");
-        assert!(!text(&made(&["git.example"], &[]), "gitconfig").contains("gpg"));
+        assert!(g.contains("\tpath = /opt/sekimore/gateway/gitconfig-signing\n"));
+        let off = made(&["git.example"], &[]);
+        assert!(!text(&off, "gitconfig").contains("gpg"));
+        assert_eq!(text(&off, "gitconfig-signing").lines().count(), 1);
+        assert_eq!(off["env"], b["env"], "a container keeps its environment");
         let s: Value = serde_json::from_str(&text(&b, "services.json")).unwrap();
         assert_eq!(
             s,
