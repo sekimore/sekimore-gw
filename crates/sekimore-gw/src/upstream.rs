@@ -481,6 +481,7 @@ mod tests {
         )
         .unwrap();
         TenantRules {
+            git_signing: None,
             forges: sekimore_gw_config::rules::forges_of(&p, &set).unwrap(),
             set,
             handlers: BTreeMap::from([("git.example".into(), HandlerKind::Forward)]),
@@ -574,6 +575,7 @@ mod tests {
         })
         .unwrap();
         let shared = tenant::Shared {
+            signer: Arc::default(),
             resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
             // only here: the forge of the test is at a loopback address
             filter: watch::Sender::new(Arc::new(AddressFilter::new(&[]))),

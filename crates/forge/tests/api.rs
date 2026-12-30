@@ -345,7 +345,7 @@ fn other_forms_of_a_next_page() {
     // more of the list, and no way to it: not the end of the list
     assert_eq!(
         list("<https://api.github.com/x?cursor=9>; rel=\"next\"").kind(),
-        "forge_reply"
+        "upstream_reply"
     );
     assert_eq!(
         list("<https://api.github.com/x?page=1>; rel=\"prev\"")
@@ -428,7 +428,7 @@ fn a_number_is_looked_up_when_the_kind_matters() {
         json!({"body": "x"}),
         |_, _| ok(issue(8, false)),
     );
-    assert_eq!((other.sent.len(), other.kind()), (1, "forge_reply"));
+    assert_eq!((other.sent.len(), other.kind()), (1, "upstream_reply"));
 }
 
 #[test]
@@ -561,8 +561,8 @@ fn a_merge_is_judged_by_what_the_forge_says_and_pinned_to_it() {
             json!({"sha": "1".repeat(40)}),
             "head_moved",
         ),
-        (json!({"number": 7}), json!({}), "forge_reply"),
-        (json!([]), json!({}), "forge_reply"),
+        (json!({"number": 7}), json!({}), "upstream_reply"),
+        (json!([]), json!({}), "upstream_reply"),
     ] {
         let r = merge(&f, p, body);
         assert_eq!((r.sent.len(), r.kind()), (1, why));
@@ -821,7 +821,7 @@ fn what_the_forge_says_comes_without_credentials() {
     let r = http(&f, "GET", "/repos/org/app", Value::Null, |_, _| {
         Canned(401, None, r#"{"message":"Bad credentials"}"#.into())
     });
-    assert_eq!(r.kind(), "forge_sign_in");
+    assert_eq!(r.kind(), "upstream_sign_in");
 }
 
 #[test]
@@ -1135,7 +1135,7 @@ fn a_reply_that_cannot_be_read_is_no_answer() {
             let r = http(&f, "GET", t, Value::Null, |_, _| {
                 Canned(200, None, body.into())
             });
-            assert_eq!(r.kind(), "forge_reply", "{t} {body}");
+            assert_eq!(r.kind(), "upstream_reply", "{t} {body}");
         }
     }
     let r = named(
@@ -1144,7 +1144,7 @@ fn a_reply_that_cannot_be_read_is_no_answer() {
         json!({"board": "orgs/org/projects/3"}),
         |_, _| Canned(200, None, "{\"data\":".into()),
     );
-    assert_eq!(r.kind(), "forge_reply");
+    assert_eq!(r.kind(), "upstream_reply");
     // what has nothing to say may be empty, and a log is a text
     let f = forge("ci:rerun, ci:read", "");
     let r = http(
@@ -1182,7 +1182,7 @@ fn a_reply_about_something_else_decides_nothing() {
         json!({}),
         say(other.clone()),
     );
-    assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"));
+    assert_eq!((r.sent.len(), r.kind()), (1, "upstream_reply"));
     for op in ["pr.ready", "pr.draft"] {
         let r = named(
             &f,
@@ -1190,11 +1190,11 @@ fn a_reply_about_something_else_decides_nothing() {
             json!({"repo": "org/app", "number": 7}),
             say(other.clone()),
         );
-        assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"), "{op}");
+        assert_eq!((r.sent.len(), r.kind()), (1, "upstream_reply"), "{op}");
     }
     let add = json!({"board": "orgs/org/projects/3", "repo": "org/app", "number": 7});
     let r = named(&f, "project.add_item", add, say(issue(9, false)));
-    assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"));
+    assert_eq!((r.sent.len(), r.kind()), (1, "upstream_reply"));
     for tag in ["refs/tags/v1.1", "refs/heads/v1", ""] {
         let r = http(
             &f,
@@ -1393,7 +1393,7 @@ fn a_sub_issue_is_linked_by_its_number_and_both_repositories_permit_it() {
             (
                 json!({"repo": "org/app", "number": 5, "child": 8}),
                 2,
-                "forge_reply",
+                "upstream_reply",
             ),
             // read-only, and not in the rules
             (
@@ -1595,7 +1595,7 @@ fn runs_are_found_by_the_name_of_a_branch_or_tag() {
         json!({"repo": "org/app", "ref": "v9"}),
         Canned(200, None, "{}".into()),
     );
-    assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"));
+    assert_eq!((r.sent.len(), r.kind()), (1, "upstream_reply"));
     for bad in [
         json!({"repo": "org/app", "ref": "main/status"}),
         json!({"repo": "org/app", "ref": "../x"}),
@@ -1652,7 +1652,7 @@ fn a_box_is_ticked_and_nothing_else_changes() {
         all.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let op = if fields.get("checked").is_some() {
+        let op = if fields.get("checked").or(fields.get("task_id")).is_some() {
             "issue.check"
         } else {
             "issue.tasks"
@@ -1688,11 +1688,7 @@ fn a_box_is_ticked_and_nothing_else_changes() {
     );
     let third = tasks[2]["id"].clone();
 
-    let r = run(
-        "issue:check",
-        false,
-        json!({"checked": true, "task_id": third}),
-    );
+    let r = run("issue:check", false, json!({"task_id": third}));
     assert_eq!(
         r.sent[1].body.as_ref().unwrap(),
         &json!({"body": TODO.replace("Two\n- [ ]", "Two\n- [x]")})
@@ -1814,9 +1810,9 @@ fn a_conversation_is_settled_only_on_the_pull_request_that_was_named() {
     both["errors"] = gone["errors"].clone();
     for (says, kind) in [
         (gone, "answered"),
-        (other, "forge_reply"),
-        (both, "forge_reply"),
-        (json!({"data": {}}), "forge_reply"),
+        (other, "upstream_reply"),
+        (both, "upstream_reply"),
+        (json!({"data": {}}), "upstream_reply"),
     ] {
         let fields = json!({"repo": "org/app", "number": 5});
         let r = named(&f, "pr.threads", fields, |_, _| ok(says.clone()));
@@ -2010,7 +2006,7 @@ fn a_branch_others_build_on_is_not_deleted_with_a_merge() {
     let fork = [("/head/repo/full_name", json!("evil/app"))];
     assert_eq!(run(any, "me/x", "main", &fork), refused);
     let unsaid = [("/base/repo/default_branch", Value::Null)];
-    assert_eq!(run(any, "me/x", "main", &unsaid).1, "forge_reply");
+    assert_eq!(run(any, "me/x", "main", &unsaid).1, "upstream_reply");
     // a list that takes any branch names none
     for rules in [any, "push: ['*'], bases: ['*']", named] {
         assert_eq!(run(rules, "me/x", "main", &[]).0, 4, "{rules}");
@@ -2264,7 +2260,7 @@ fn an_operation_of_several_steps_keeps_to_what_was_asked() {
         ("issue.sub_issue_add", &link, [5, 7], 2),
     ] {
         let r = run(op, fields, numbers, "{}");
-        assert_eq!((r.sent.len(), r.kind()), (sent, "forge_reply"), "{op}");
+        assert_eq!((r.sent.len(), r.kind()), (sent, "upstream_reply"), "{op}");
         assert!(!r.writing.contains(&true));
     }
     for (op, fields, writing) in [
@@ -2303,7 +2299,7 @@ fn every_error_has_a_kind() {
         (503, "[1]".into()),
     ] {
         let (s, kind, v) = ask(pulls, status, None, body);
-        assert_eq!((s, &kind[..]), (status, "forge"), "{v}");
+        assert_eq!((s, &kind[..]), (status, "upstream"), "{v}");
         assert!(v.get("retry_after").is_none());
     }
     let limit = "API rate limit exceeded for user ID 1.";
@@ -2391,4 +2387,84 @@ fn an_error_of_the_forge_is_not_taken_for_its_answer() {
     let board = json!({"board": "orgs/org/projects/3"});
     let r = named(&f, "project.list", board, |_, _| ok(limited.clone()));
     assert_eq!((r.sent.len(), r.end.unwrap().status), (1, 429));
+}
+
+/// What a client is told is permitted nowhere, and why: by each of the permissions that do.
+#[test]
+fn what_is_permitted_nowhere_says_what_is_missing() {
+    let why = |allow: &str, op: &str| {
+        let all = api::operations();
+        let o = all.iter().find(|o| o.name == op.replace(' ', ".")).unwrap();
+        o.refused(&forge(allow, ""))
+    };
+    let update = [
+        "issue:update",
+        "issue:close",
+        "issue:label",
+        "issue:assign",
+        "issue:milestone",
+        "pr:create",
+        "pr:close",
+        "pr:label",
+        "pr:assign",
+        "pr:milestone",
+    ];
+    for one in update {
+        assert_eq!(why(one, "issue update"), None, "{one}");
+    }
+    assert_eq!(
+        why("ci:read", "issue update").unwrap(),
+        "the approved rules permit any of this on no repository"
+    );
+    for (op, all) in [
+        ("issue view", ["issue:read", "pr:read"]),
+        ("pr update", ["pr:create", "pr:close"]),
+        ("ci checks", ["ci:read", "pr:read"]),
+    ] {
+        for one in all {
+            assert_eq!(why(one, op), None, "{op} {one}");
+        }
+        assert_eq!(
+            why("repo:read", op).unwrap(),
+            format!(
+                "the approved rules permit {} on no repository",
+                all.join(" or ")
+            )
+        );
+    }
+    let add = "project add_item";
+    for read in ["issue:read", "pr:read"] {
+        assert_eq!(why(&format!("project:add_item, {read}"), add), None);
+        assert_eq!(
+            why(read, add).unwrap(),
+            "the approved rules permit project:add_item on no board"
+        );
+    }
+    assert_eq!(
+        why("project:add_item, ci:read", add).unwrap(),
+        "the approved rules permit issue:read or pr:read on no repository"
+    );
+    // one that takes no repository needs none
+    assert_eq!(why("project:read", "project list"), None);
+}
+
+#[test]
+fn null_is_as_leaving_it_out() {
+    let f = forge("pr:read, issue:update, issue:milestone, project:read", "");
+    let list = json!({"repo": "org/app", "state": null, "page": null});
+    let r = named(&f, "pr.list", list, |_, _| ok(json!([])));
+    assert_eq!(
+        r.sent[0].target.split('?').next(),
+        Some("/repos/org/app/pulls")
+    );
+    assert!(!r.sent[0].target.contains("state"), "{}", r.sent[0].target);
+    assert_eq!(r.end.unwrap().status, 200);
+    let r = named(&f, "pr.list", json!({"repo": null}), |_, _| ok(json!([])));
+    assert_eq!(r.kind(), "bad_request");
+    // but where it clears
+    let change = json!({"repo": "org/app", "number": 5, "title": null, "milestone": null});
+    let r = named(&f, "issue.update", change, |_, _| ok(issue(5, false)));
+    let sent = r.sent.last().unwrap();
+    let body = sent.body.as_ref().unwrap();
+    assert_eq!((sent.method, body), ("PATCH", &json!({"milestone": null})));
 }

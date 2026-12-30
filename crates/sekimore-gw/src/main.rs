@@ -10,6 +10,7 @@ mod manage;
 mod record;
 mod secrets;
 mod serve;
+mod signing;
 mod tenant;
 mod terminate;
 mod upstream;

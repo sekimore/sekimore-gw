@@ -22,6 +22,7 @@ sekimore-gw-egress.workspace = true
 sekimore-gw-records.workspace = true
 sekimore-gw-forge.workspace = true
 sekimore-gw-handler.workspace = true
+sekimore-gw-signing.workspace = true
 base64.workspace = true
 bytes.workspace = true
 http-body.workspace = true
@@ -37,6 +38,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 http-body-util = { workspace = true, features = ["channel"] }
+ring.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
