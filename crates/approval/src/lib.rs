@@ -3,9 +3,11 @@
 //! only.
 //!
 //! What is signed names everything that decides what the tenant may reach, and where and when it
-//! may be applied. `instance` is a random number of the gateway's, new each time a tenant is
-//! created or started, and the revision only goes up within it. So a signature is good for one
-//! change, on one gateway, once: there is nothing to remember about the ones used before.
+//! may be applied. `token` is a random number of the gateway's, new each time a tenant is created or
+//! started and each time rules are applied to it. So a signature is good for one change, on one
+//! gateway, once, and there is nothing to remember about the ones used before. Nor can one be made
+//! for later: a number that can be foretold, such as a count of the changes, could be shown to the
+//! signer before its time.
 
 use std::fmt;
 
@@ -39,6 +41,8 @@ impl fmt::Debug for Key {
 }
 
 impl Key {
+    /// Does not tell 32 bytes that are the key of nobody (about half of all there are, so a typo
+    /// likely): no signature verifies then.
     pub fn parse(s: &str) -> Result<Key, &'static str> {
         let b: [u8; 32] = s
             .strip_prefix(PREFIX)
@@ -94,8 +98,8 @@ pub struct Statement<'a> {
     pub peer_mac: &'a str,
     pub peer_address: &'a str,
     pub instance: &'a str,
-    /// The one in force that these rules replace; 0 for none
-    pub if_revision: u64,
+    /// The tenant's, as it is before these rules are applied
+    pub token: &'a str,
     pub approval_id: &'a str,
     pub project: &'a str,
     pub trusted: bool,
@@ -106,10 +110,9 @@ pub struct Statement<'a> {
 
 impl Statement<'_> {
     /// Each field with its length before it, as 8 bytes, the highest first. All fields are always
-    /// there, in this order; `caller_keys` is their number and then each of them. Numbers are
-    /// decimal text.
+    /// there, in this order, text as UTF-8; `caller_keys` is their number, in decimal, and then
+    /// each of them.
     pub fn message(&self) -> Vec<u8> {
-        let revision = self.if_revision.to_string();
         let count = self.caller_keys.len().to_string();
         let mut out = Vec::with_capacity(self.config.len() + self.settings.len() + 1024);
         let mut field = |b: &[u8]| {
@@ -124,7 +127,7 @@ impl Statement<'_> {
             self.peer_mac,
             self.peer_address,
             self.instance,
-            &revision,
+            self.token,
             self.approval_id,
             self.project,
             if self.trusted { "true" } else { "false" },
@@ -165,7 +168,6 @@ mod tests {
         caller_keys: Vec<String>,
         config: Vec<u8>,
         settings: Vec<u8>,
-        if_revision: u64,
         trusted: bool,
     }
 
@@ -179,6 +181,7 @@ mod tests {
                 &w["peer"]["mac"],
                 &w["peer"]["address"],
                 &r["instance"],
+                &r["token"],
                 &r["approval_id"],
                 &r["project"],
             ];
@@ -187,7 +190,6 @@ mod tests {
                 caller_keys: serde_json::from_value(r["caller_keys"].clone()).unwrap(),
                 config: b64(&r["config_base64"]),
                 settings: b64(&r["settings_base64"]),
-                if_revision: r["if_revision"].as_u64().unwrap(),
                 trusted: r["trusted"].as_bool().unwrap(),
             }
         }
@@ -200,9 +202,9 @@ mod tests {
                 peer_mac: &self.s[3],
                 peer_address: &self.s[4],
                 instance: &self.s[5],
-                if_revision: self.if_revision,
-                approval_id: &self.s[6],
-                project: &self.s[7],
+                token: &self.s[6],
+                approval_id: &self.s[7],
+                project: &self.s[8],
                 trusted: self.trusted,
                 caller_keys: &self.caller_keys,
                 config: &self.config,
@@ -254,17 +256,16 @@ mod tests {
             assert!(!seen.contains(&m));
             seen.push(m);
         };
-        for i in 0..8 {
+        for i in 0..9 {
             add(&|p| p.s[i].push('x'));
             // the last letter goes to the next field
-            if i < 7 {
+            if i < 8 {
                 add(&|p| {
                     let c = p.s[i].pop().unwrap();
                     p.s[i + 1].insert(0, c);
                 });
             }
         }
-        add(&|p| p.if_revision += 1);
         add(&|p| p.trusted = !p.trusted);
         add(&|p| p.config.push(b'\n'));
         add(&|p| p.settings.push(b'\n'));

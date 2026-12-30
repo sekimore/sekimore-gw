@@ -311,8 +311,8 @@ bad = [
     ("bracket nesting", rules("a: " + "[" * 260000), 422), ("nesting behind quotes", rules("a: " + "[ \"]\", " * 40000), 422), ("nesting behind comments", rules("a: " + "[ #]\n" * 50000), 422),
     ("alias bomb", rules("a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000)), 422), ("alias bomb in settings", rules(OPEN, "a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000)), 422),
     ("directives", rules("".join("%%TAG !a%d! b\n" % i for i in range(15000)) + "---\n" + OPEN), 422),
-    ("no instance", rules(OPEN, instance=None), 400), ("no revision", rules(OPEN, if_revision=None), 400), ("another instance", rules(OPEN, instance="0" * 32), 409),
-    ("older revision", rules(OPEN, if_revision=1), 409), ("revision 0", rules(OPEN, if_revision=0), 409), ("newer revision", rules(OPEN, if_revision=1 << 40), 409),
+    ("no instance", rules(OPEN, instance=None), 400), ("no token", rules(OPEN, token=None), 400), ("another instance", rules(OPEN, instance="0" * 32), 409),
+    ("another token", rules(OPEN, token="0" * 32), 409), ("empty token", rules(OPEN, token=""), 409), ("the count as a token", rules(OPEN, token=1), 400), ("the count besides it", rules(OPEN, if_revision=1), 400),
     ("U+202E as a key", rules('"\\u202Ex": 1'), 422), ("in settings", rules(OPEN, '"\\u202Ex": 1'), 422), ("in the request", rules(OPEN, **{"\u202ex": 1}), 400),
     ("no settings", rules(OPEN, settings_base64=None), 400), ("no trusted", rules(OPEN, trusted=None), 400), ("trusted as text", rules(OPEN, trusted="false"), 400),
     ("not base64", rules(OPEN, config_base64="%%"), 400), ("unknown field", rules(OPEN, force=True), 400), ("project", rules(OPEN, project="a/b"), 400),
@@ -323,14 +323,14 @@ got, reasons, slowest, at = [], [], 0, now("a")
 for what, body, want in bad:
     if isinstance(body, dict):
         body = {**at, **body}
-        body.pop({"no instance": "instance", "no revision": "if_revision"}.get(what), None)
+        body.pop({"no instance": "instance", "no token": "token"}.get(what), None)
         body = signed("a", body)
         body = json.dumps(body).encode()
     t0 = time.time()
     code, b = api("PUT", "/v1/tenants/a/rules", body)
     slowest = max(slowest, time.time() - t0)
     if code == 422:
-        r = check(None, **{k: v for k, v in json.loads(body).items() if k not in ("trusted", "instance", "if_revision", "approval_id", "signature_base64")})
+        r = check(None, **{k: v for k, v in json.loads(body).items() if k not in ("trusted", "instance", "token", "approval_id", "signature_base64")})
         reasons.append((what, [b["error"]], [e + "; nothing applied" for e in r[1]["errors"]], r[1]["ok"]))
     got.append("%s %d" % (what, code))
     c(what, (code, all(" " <= x <= "~" for x in b.get("error", "\n"))), (want, True))
@@ -359,7 +359,7 @@ for _ in range(3):
     rs = parallel([lambda i=i: (i % 2, apply("a", SETS[i % 2] + PAD, caller_keys=["ports"], **at)) for i in range(24)])
     won = [(i, r[1]["revision"]) for i, r in rs if r[0] == 200]
     c("one carried out", (len(won), {r[0] for _, r in rs}), (1, {200, 409}))
-    c("in force", now("a")["if_revision"], won[0][1])
+    c("in force", tenants()["a"]["applied"]["revision"], won[0][1])
     out.append([dns("a", n) == YES for n in NAMES])
     c("that set, whole", out[-1], [[True, True, False, False], [False, False, True, True]][won[0][0]])
 at = now("a")

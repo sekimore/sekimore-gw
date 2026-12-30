@@ -196,6 +196,7 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
                     "own_section": o.own_section,
                     "approval_id": o.applied.approval_id,
                     "key": o.applied.key,
+                    "token": &*o.applied.token,
                 }),
             ))
         }
@@ -242,8 +243,10 @@ fn status(state: &State) -> Value {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    // what is in the file is not what is in force
+    let refused = reload.as_ref().is_some_and(|(_, r)| r.is_err());
     json!({
-        "state": if failed == 0 && records["error"].is_null() && !no_key { "running" } else { "degraded" },
+        "state": if failed == 0 && records["error"].is_null() && !no_key && !refused { "running" } else { "degraded" },
         "version": VERSION,
         "mode": state.mode.to_string(),
         "config": state.config_path.display().to_string(),
@@ -313,11 +316,17 @@ async fn row(t: &TenantState) -> Value {
                 .map(|(k, v)| (k, json!(v)))
                 .collect::<serde_json::Map<_, _>>()
         });
+    // null for a tenant of the file and one that is not running
+    let mut token = None;
     let in_force = match t {
-        TenantState::Up(rt) => match rt.in_force() {
-            InForce::Rules(r) => Some(r),
-            _ => None,
-        },
+        TenantState::Up(rt) => {
+            let now = rt.in_force();
+            token = rt.token_of(&now);
+            match now {
+                InForce::Rules(r) => Some(r),
+                _ => None,
+            }
+        }
         _ => None,
     };
     let (names, tcp) = match t {
@@ -339,6 +348,8 @@ async fn row(t: &TenantState) -> Value {
         "name": cfg.name,
         "label": cfg.label,
         "instance": t.instance().as_deref(),
+        // of the rules that are in this row
+        "token": token.as_deref(),
         "state": st,
         "detail": detail,
         "netns": cfg.netns(),

@@ -122,7 +122,7 @@ def tenants():
 def now(z):
     """What a caller has seen of the tenant when it decides about it."""
     t = tenants().get(z)
-    return {"instance": t["instance"], "if_revision": (t["applied"] or {"revision": 0})["revision"]} if t else {"instance": "none", "if_revision": 0}
+    return {"instance": t["instance"], "token": t["token"] or "none"} if t else {"instance": "none", "token": "none"}
 
 
 def put(z, body):

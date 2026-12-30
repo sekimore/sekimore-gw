@@ -173,7 +173,7 @@ c.done("%d records of connections with name, address, verdict and bytes; the HTT
 # --- what was done to the tenants
 c = Checks("records.manage")
 apply("a", "allow_domains: [marker-7f3a.example]\nunknown-7f3a: 1\n")
-apply("a", SEEN, if_revision=99)
+apply("a", SEEN, token="0" * 32)
 stop("b")
 create("b")
 delete("b")

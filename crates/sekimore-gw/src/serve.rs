@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use crate::log::{error, info, warning};
 use crate::manage::Refused;
 use crate::record;
-use crate::tenant::{Runtime, Shared, TenantRules};
+use crate::tenant::{Runtime, Shared, TenantRules, Token};
 
 /// Which making of a tenant this is: a new one each time it is created or started again, never
 /// used twice, also not by another run of the service. What a caller decided about one making
@@ -293,6 +293,13 @@ impl State {
         crate::tenant::read(&self.approval_keys)
     }
 
+    /// Does `f` if the key is still in the file. A reload that takes it out waits for `f`, so once
+    /// that is done nothing the key signed is put in force.
+    pub fn while_listed<T>(&self, key: &Key, f: impl FnOnce() -> T) -> Option<T> {
+        let keys = self.approval_keys.read().unwrap_or_else(|p| p.into_inner());
+        keys.contains(key).then(f)
+    }
+
     /// An empty list leaves the ones there are.
     fn set_upstream(&self, servers: Vec<std::net::Ipv4Addr>) {
         if servers.is_empty() {
@@ -329,6 +336,7 @@ pub async fn bring_up(
     state: &Arc<State>,
     t: &Tenant,
     instance: Instance,
+    token: Option<Token>,
 ) -> std::io::Result<Arc<Runtime>> {
     let (name, wire) = (t.name.clone(), t.clone());
     // setting up the guard sets its counters back
@@ -347,7 +355,7 @@ pub async fn bring_up(
         record::guard_left(&streams.guard, left);
     }
     record::start(&streams, instance.as_deref());
-    let rt = Runtime::new(t.clone(), instance, state.shared.clone(), streams);
+    let rt = Runtime::new(t.clone(), instance, token, state.shared.clone(), streams);
     let tasks = rt.start()?;
     info!(
         "tenant {name} up ({outcome:?}) netns={} address={}/{}",
@@ -368,7 +376,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
         .map(|t| {
             let state = state.clone();
             tokio::spawn(async move {
-                let r = bring_up(&state, &t, None).await;
+                let r = bring_up(&state, &t, None, None).await;
                 (t, r)
             })
         })

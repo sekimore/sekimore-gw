@@ -22,7 +22,7 @@ def message(name, wire, r):
     """`wire` is the body the tenant was created with, `r` the body of the rules request."""
     keys = r.get("caller_keys", [])
     text = [name, wire["mac"], wire["address"], wire["peer"]["mac"], wire["peer"]["address"], r["instance"],
-            str(r["if_revision"]), r["approval_id"], r["project"], "true" if r["trusted"] else "false", str(len(keys)), *keys]
+            r["token"], r["approval_id"], r["project"], "true" if r["trusted"] else "false", str(len(keys)), *keys]
     fields = [DOMAIN, *(t.encode() for t in text), base64.b64decode(r["config_base64"]), base64.b64decode(r["settings_base64"])]
     return b"".join(len(f).to_bytes(8, "big") + f for f in fields)
 
@@ -58,13 +58,14 @@ def main():
     config = b"schema: 1\nallow_domains: [pypi.org]\ntrusted: {add: [deploy.example]}\nports: {web: 8080}\n"
     settings = b"schema: 1\nceiling: {deny_domains: [gist.example]}\n"
     cases = [
-        ("first rules of a sandbox", "sandbox", wires[0], "00112233445566778899aabbccddeeff", 0, "4f4e67c", False, ["ports"], config, settings),
-        ("the trusted zone, on revision 12, two caller's keys", "trusted", wires[1], "ffeeddccbbaa99887766554433221100", 12, "4f4e67c", True, ["ports", "x-note"], config, settings),
-        ("empty documents, no caller's keys, bytes that are not ASCII", "sandbox", wires[0], "00112233445566778899aabbccddeeff", 13, "sha256:0a1b", False, [], "{} # café\r\n".encode(), b"{}"),
+        ("first rules of a sandbox", "sandbox", wires[0], "00112233445566778899aabbccddeeff", "0f1e2d3c4b5a69788796a5b4c3d2e1f0", "4f4e67c", False, ["ports"], config, settings),
+        ("the trusted zone, a /28, two caller's keys", "trusted", wires[1], "ffeeddccbbaa99887766554433221100", "5a5a0000111122223333444455556666", "4f4e67c", True, ["ports", "x-note"], config, settings),
+        ("empty documents, no caller's keys, bytes that are not ASCII", "sandbox", wires[0], "00112233445566778899aabbccddeeff", "deadbeef0000000000000000cafef00d", "sha256:0a1b", False, [], "{} # café\r\n".encode(), b"{}"),
     ]
+    wires[1]["address"] = "10.100.2.1/28"
     out = []
-    for what, name, wire, instance, revision, approval, trusted, keys, c, s in cases:
-        r = {"instance": instance, "if_revision": revision, "config_base64": b64(c), "settings_base64": b64(s), "project": "shop",
+    for what, name, wire, instance, token, approval, trusted, keys, c, s in cases:
+        r = {"instance": instance, "token": token, "config_base64": b64(c), "settings_base64": b64(s), "project": "shop",
              "trusted": trusted, "caller_keys": keys, "approval_id": approval}
         out.append({"what": what, "name": name, "tenant": wire, "request": key.signed(name, wire, r),
                     "public_key": key.public, "message_hex": message(name, wire, r).hex()})

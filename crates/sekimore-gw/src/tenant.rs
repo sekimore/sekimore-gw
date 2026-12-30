@@ -57,6 +57,9 @@ pub struct TenantRules {
     pub applied: Option<Applied>,
 }
 
+/// A random number that cannot be foretold.
+pub type Token = Arc<str>;
+
 #[derive(Debug, Clone)]
 pub struct Applied {
     pub revision: u64,
@@ -66,6 +69,8 @@ pub struct Applied {
     /// What the caller calls the approval, and the key that signed it
     pub approval_id: String,
     pub key: String,
+    /// See `Runtime::token`
+    pub token: Token,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +116,8 @@ pub struct Runtime {
     pub cfg: Tenant,
     /// See `serve::Instance`
     pub instance: Instance,
+    /// Until rules are applied
+    first_token: Option<Token>,
     /// Open connections watch it.
     rules: watch::Sender<InForce>,
     cache: Mutex<Cache>,
@@ -158,6 +165,7 @@ impl Runtime {
     pub fn new(
         cfg: Tenant,
         instance: Instance,
+        first_token: Option<Token>,
         shared: Arc<Shared>,
         records: Streams,
     ) -> Arc<Runtime> {
@@ -166,6 +174,7 @@ impl Runtime {
             rules,
             cfg,
             instance,
+            first_token,
             cache: Mutex::new(Cache::default()),
             shared,
             dns_slots: Arc::new(Semaphore::new(MAX_DNS_INFLIGHT)),
@@ -220,9 +229,20 @@ impl Runtime {
         }
     }
 
-    /// The revision applied last; 0 if none was.
-    pub fn revision(&self) -> u64 {
-        self.rules().applied.as_ref().map_or(0, |a| a.revision)
+    /// What names the rules in force, or that there are none yet: new with each making of the
+    /// tenant and each apply. The next apply has to name it.
+    /// None for a tenant of the file.
+    pub fn token(&self) -> Option<Token> {
+        self.token_of(&self.in_force())
+    }
+
+    /// The same, for what was in force when the caller looked.
+    pub fn token_of(&self, now: &InForce) -> Option<Token> {
+        match now {
+            InForce::Rules(r) => r.applied.as_ref().map(|a| a.token.clone()),
+            InForce::Closed => self.first_token.clone(),
+            InForce::Stopped => None,
+        }
     }
 
     /// New rules; open connections they no longer allow are closed. False once stopped.
@@ -1038,6 +1058,7 @@ mod tests {
         let t = sekimore_gw_config::parse(c).unwrap().tenants.remove(0);
         Runtime::new(
             t,
+            None,
             None,
             Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
