@@ -85,7 +85,9 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
   `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL`.
 - The log has at most 20 lines a second for a tenant's requests (100 at once), and as many for refused
   ones. The next line says how many were left out.
-- The handler for git and the API of a forge is not wired in yet. What a client sends it is in
+- The handler for git and the API of a forge is not wired in yet. Its rules are the key `forges`, in a
+  tenant of the file or in a project's `config.yml`; both are read and checked, and then refused, as
+  nothing would keep them. What a client sends it is in
   [crates/forge-http/API.md](crates/forge-http/API.md).
 - A handler is a Rust type in [crates/handler](crates/handler/src/lib.rs): a request in, a refusal or
   the request to send out.

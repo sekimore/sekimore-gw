@@ -400,6 +400,7 @@ fn check_documents(r: &CheckRequest) -> Result<Value, Refused> {
         project: p,
         others_keys,
     } = Request::read(&config, &r.caller_keys);
+    let p = p.and_then(enforced);
     let s = Settings::read(&settings);
     // if the approved copy does not read (it was approved for another version, say), every line
     // counts as new: the person sees all of it
@@ -517,6 +518,11 @@ struct Signed {
     key: Key,
 }
 
+/// Only rules that this service can keep.
+fn enforced(p: Project) -> Result<Project, ConfigError> {
+    sekimore_gw_config::forges::wired(p.forges.len()).map(|()| p)
+}
+
 /// Checks the signature, and only then reads the documents, from the bytes that were signed.
 /// Takes a while for a large document: not for the async workers.
 fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refused> {
@@ -524,6 +530,7 @@ fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refu
     let settings = decode("settings_base64", &r.settings_base64)?;
     let key = check_signature(keys, t, r, &config, &settings)?;
     let p = Project::read(&config, &r.caller_keys)
+        .and_then(enforced)
         .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     let s = Settings::read(&settings)
         .or_else(|e| refuse(422, format!("settings: {e}; nothing applied")))?;
@@ -622,4 +629,26 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
         applied,
         own_section,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_check_says_that_a_forge_is_not_judged_yet() {
+        let check = |config: &str| {
+            let b64 = |t: &str| base64::prelude::BASE64_STANDARD.encode(t);
+            let r = json!({"config_base64": b64(config), "settings_base64": b64("{}"), "project": "shop"});
+            check_documents(&serde_json::from_value(r).unwrap())
+                .unwrap_or_else(|e| panic!("{}", e.1))
+        };
+        let hosts = "allow_domains: [github.com, api.github.com]\n";
+        assert_eq!(check(hosts)["ok"], true);
+        let v = check(&format!("{hosts}forges: [{{host: github.com}}]\n"));
+        assert_eq!(v["ok"], false);
+        let why = "config: forges: this version of the gateway cannot enforce it yet";
+        assert_eq!(v["errors"], json!([why]));
+    }
 }
