@@ -82,17 +82,12 @@ pub struct Outgoing {
 }
 
 /// How the gateway writes the credential into `Authorization`.
-/// `secret` is its name in the rules: a handler never has the value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Which one it is follows from the host and the owner; a handler has neither name nor value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Auth {
     None,
-    Bearer {
-        secret: Arc<str>,
-    },
-    Basic {
-        user: &'static str,
-        secret: Arc<str>,
-    },
+    Bearer,
+    Basic { user: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

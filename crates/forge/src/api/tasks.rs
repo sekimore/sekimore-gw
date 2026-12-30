@@ -107,6 +107,8 @@ pub fn tasks(text: &str, clean: impl Fn(&str) -> String) -> Vec<Task> {
     let mut out: Vec<Task> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut comment = false;
+    // Whether the line before was empty: without that, text goes on what is above it
+    let mut blank = false;
     let mut heading = String::new();
     // Open list items: (indent, text), so a nested item knows its parent
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -114,6 +116,7 @@ pub fn tasks(text: &str, clean: impl Fn(&str) -> String) -> Vec<Task> {
     for (i, raw) in text.split('\n').enumerate() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim_start();
+        let after_blank = std::mem::replace(&mut blank, trimmed.is_empty());
         if let Some((mark, long)) = fence {
             if fence_of(trimmed)
                 .is_some_and(|(c, n, rest)| c == mark && n >= long && rest.trim().is_empty())
@@ -149,7 +152,7 @@ pub fn tasks(text: &str, clean: impl Fn(&str) -> String) -> Vec<Task> {
                 continue;
             }
             // A paragraph that is not indented under a list ends it
-            if line.len() == trimmed.len() {
+            if after_blank && line.len() == trimmed.len() {
                 stack.clear();
             }
             continue;
@@ -159,6 +162,11 @@ pub fn tasks(text: &str, clean: impl Fn(&str) -> String) -> Vec<Task> {
         }
         let parent = stack.last().map(|(_, t)| t.clone()).unwrap_or_default();
         let rest = &line[body_at..];
+        if let Some((c, n, _)) = fence_of(rest).filter(|f| f.0 == '~' || !f.2.contains('`')) {
+            fence = Some((c, n));
+            stack.push((indent, String::new()));
+            continue;
+        }
         let item_text = match task_box(rest) {
             Some((checked, mark, t)) => {
                 let t = clean(t);
@@ -293,6 +301,20 @@ mod tests {
             let all = tasks(&format!("{hidden}\n\n- [ ] yes\n    - [ ] nested\n"));
             let texts: Vec<&str> = all.iter().map(|t| t.text.as_str()).collect();
             assert_eq!(texts, ["yes", "nested"], "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_list_goes_on_past_a_line_that_is_not_indented() {
+        let t = tasks("- [ ] a\ngoes on\n    - [ ] b\n\ntext\n\n    - [ ] code\n");
+        let texts: Vec<_> = t.iter().map(|x| (&x.text[..], &x.parent[..])).collect();
+        assert_eq!(texts, [("a", ""), ("b", "a")]);
+        for marker in ["-", "1."] {
+            let t = tasks(&format!(
+                "{marker} ```sh\n   - [ ] no\n   ```\n{marker} [ ] yes\n"
+            ));
+            let texts: Vec<_> = t.iter().map(|x| &x.text[..]).collect();
+            assert_eq!(texts, ["yes"], "{marker}");
         }
     }
 

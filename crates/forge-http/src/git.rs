@@ -141,12 +141,21 @@ async fn send(
     // the user name GitHub documents for tokens; it takes any
     let auth = Auth::Basic {
         user: "x-access-token",
-        secret: ask.relay.secret.clone(),
     };
     let repo = git.auth.repo();
     let about = (repo.name.as_str(), Some(repo.owner()));
     let r = ask.send(operation, &ask.relay.host, auth, about, q).await;
-    good(ask, r.map_err(|e| failed(ask, &e))?)
+    let r = r.map_err(|e| failed(ask, &e))?;
+    if r.status() == StatusCode::FORBIDDEN {
+        let (head, body) = r.into_parts();
+        let says = collect(body, 64 << 10).await.unwrap_or_default();
+        let says = String::from_utf8_lossy(&says).to_ascii_lowercase();
+        if says.contains("oauth app access restrictions") {
+            return Err(Refusal::forbidden(api::APP));
+        }
+        return good(ask, Response::from_parts(head, full(Bytes::new())));
+    }
+    good(ask, r)
 }
 
 fn good(ask: &Ask, r: Response<Body>) -> Result<Response<Body>, Refusal> {

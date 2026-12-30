@@ -19,7 +19,6 @@ use tokio::time::{Instant, sleep};
 const RULES: &str = "
 host: git.example
 api: api.example
-secret: forge
 log_hosts: [.logs.example]
 permissions: { allow: [pr:read, pr:create, ci:read, project:read, issue:read, project:add_item] }
 repos: [{ name: org/app, mode: read-write, push: ['me/*'] }]
