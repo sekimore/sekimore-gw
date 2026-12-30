@@ -3,6 +3,7 @@ name = "sekimore-gw-dns"
 description = "The per-tenant DNS of sekimore-gw: answers from the tenant's allow list"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
