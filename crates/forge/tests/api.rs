@@ -2400,6 +2400,11 @@ fn a_graphql_change_is_refused_only_where_it_says_so() {
     for said in [
         json!({"data": null, "errors": [timeout]}),
         json!({"errors": [error("INTERNAL", "x")]}),
+        json!({"errors": "no", "data": made}),
+        json!({"errors": {"message": "no"}}),
+        json!({"data": null}),
+        json!({"data": nothing}),
+        json!({}),
         json!({"errors": [error("FORBIDDEN", "x"), timeout]}),
         json!({"data": made, "errors": [error("FORBIDDEN", "a field of the answer")]}),
     ] {
