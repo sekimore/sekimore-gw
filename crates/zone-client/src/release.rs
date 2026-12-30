@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::api::{FAILED, Fail, USAGE, fail};
+use crate::api::{FAILED, Fail, MAYBE_DONE, USAGE, fail};
 use crate::args::Args;
 use crate::github::needed_text;
 use crate::go::{Go, List, Part};
@@ -87,7 +87,7 @@ async fn create(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     if raw(&v, "/tag_name").is_empty() {
         return fail(
             FAILED,
-            "release.create: the answer cannot be read. It may have been carried out: look before you send it again",
+            format!("release.create: the answer cannot be read{MAYBE_DONE}"),
         );
     }
     go.out.say(format!("created release {}", named(&v)))
