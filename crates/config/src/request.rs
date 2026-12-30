@@ -354,16 +354,35 @@ pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> 
     let deny = s.deny()?;
     let mut out = Vec::new();
     let relays = p.relays()?;
+    // under the ceiling alone: the person's settings for a project are not what this is about
+    let mut ceiling = s.clone();
+    ceiling.projects.clear();
+    let zones = [false, true].map(|trusted| effective(p, &ceiling, "", trusted));
+    let [sandbox, trusted] = zones;
+    let zones = [(false, sandbox?), (true, trusted?)];
     for (line, pattern) in p.lines()? {
         if line.key == "trusted.remove" {
             continue;
         }
         let whole = deny.patterns().iter().find(|d| d.covers(&pattern));
+        // whether it works, in each zone it is for: one in which the project has taken away the
+        // other half itself is not closed for that
+        let works = |set: &RuleSet| match (&pattern, line.port()) {
+            (Pattern::Exact(h), Some(port)) => set.allows_tcp(h, port),
+            (Pattern::Exact(h), None) => set.allows_name(h),
+            _ => false,
+        };
+        let own: Vec<bool> = zones
+            .iter()
+            .filter(|(trusted, _)| *trusted || !line.key.starts_with("trusted."))
+            .map(|(_, set)| works(set))
+            .collect();
         let half: Vec<&Pattern> = others(&relays, &pattern)
-            .filter(|_| whole.is_none())
+            .filter(|_| whole.is_none() && own.contains(&false))
             .filter_map(|other| deny.patterns().iter().find(|d| d.matches(other)))
             .collect();
-        let all = whole.is_some() || (!half.is_empty() && matches!(pattern, Pattern::Exact(_)));
+        let exact = matches!(pattern, Pattern::Exact(_));
+        let all = whole.is_some() || (exact && !half.is_empty() && !own.contains(&true));
         let by: Vec<&Pattern> = match whole {
             Some(d) => vec![d],
             None => deny
@@ -1193,6 +1212,31 @@ mod tests {
             true,
             &["-trusted.remove api.github.com opens", &b],
         );
+
+        // in the trusted zone the project has taken away the rest itself, and SSH stays
+        let ssh = "trusted: {remove: [github.com], add: ['github.com:22']}\n";
+        let one = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com}]\n";
+        let deny = "ceiling: {deny_domains: [api.github.com]}";
+        let c = cut(over_ceiling(&p(&format!("{one}{ssh}")), &s(deny)).unwrap());
+        assert_eq!(c, want("api.github.com")[..2]);
+        let c = cut(over_ceiling(
+            &p(&format!("{one}allow_tcp: ['github.com:22']\n{ssh}")),
+            &s(deny),
+        )
+        .unwrap());
+        assert_eq!(
+            c[2],
+            ("github.com:22".into(), false, "api.github.com".into())
+        );
+        // the forge goes, and with it what kept port 22 closed
+        let tcp = "allow_tcp: ['github.com:22']\n";
+        let (opens, lines) = diff_with(&format!("{one}{tcp}"), tcp, deny);
+        for zone in ["sandbox", "trusted"] {
+            let line = format!(
+                "-forges github.com closed in the {zone} zone, all of it: api.github.com is not allowed there opens"
+            );
+            assert!(opens && lines.contains(&line), "{lines:?}");
+        }
 
         // a new forge that the ceiling closes opens nothing
         let deny = "ceiling: {deny_domains: [api.github.com]}";

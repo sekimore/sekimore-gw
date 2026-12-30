@@ -105,7 +105,9 @@ pub struct ZoneRoom {
     large: Arc<Semaphore>,
 }
 
-/// Memory in use. Given back when it is dropped and no work with it goes on.
+/// Memory in use. Given back when it is dropped and no work with it goes on. A clone is the same
+/// memory, for work that finds out on its way how much it needs.
+#[derive(Clone)]
 pub struct Held(Arc<Part>);
 
 struct Part {
