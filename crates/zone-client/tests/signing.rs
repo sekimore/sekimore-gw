@@ -236,6 +236,36 @@ fn a_key_of_an_agent_in_the_container_is_the_persons_choice() {
     ok(&mut z.git(&["-c", &v, "verify-commit", "HEAD"]));
 }
 
+/// Such an agent does not hold a commit up. That another key signs is said, but git keeps to itself
+/// what the program says when it succeeds: the README has that.
+#[test]
+fn an_agent_in_the_container_that_is_silent_is_named() {
+    let ip = "127.0.0.11";
+    let z = Zone::new(ip, "ed25519");
+    z.gateway(ip);
+    ok(z.cmd("ssh-keygen")
+        .args(["-q", "-N", "", "-t", "ed25519", "-f", "other"]));
+    fs::remove_file(z.dir.join("other")).unwrap();
+    let silent = z.dir.join("silent");
+    let _l = std::os::unix::net::UnixListener::bind(&silent).unwrap();
+    let key = z.dir.join("other.pub").display().to_string();
+    ok(&mut z.git(&["config", "user.signingkey", &key]));
+    let o = out(z.commit().env("SSH_AUTH_SOCK", &silent));
+    assert!(o.status.success(), "{o:?}");
+    let said = |o: &Output| String::from_utf8_lossy(&o.stderr).contains("does not answer");
+    assert!(
+        !said(&o),
+        "git shows it now, so the README is to be changed"
+    );
+    ok(&mut z.git(&["verify-commit", "HEAD"]));
+    fs::write(z.dir.join("text"), "tree 0").unwrap();
+    let o = out(z
+        .cmd(&z.dir.join("sekimore").display().to_string())
+        .args(["-Y", "sign", "-n", "git", "-f", &key, "text"])
+        .env("SSH_AUTH_SOCK", &silent));
+    assert!(said(&o), "{o:?}");
+}
+
 #[test]
 fn a_key_of_the_zones_own_does_not_go_to_the_gateway() {
     let z = Zone::new("127.0.0.4", "ed25519");

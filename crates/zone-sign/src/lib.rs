@@ -13,7 +13,6 @@
 //!
 //! No names are looked up, so it can be linked statically.
 
-use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -73,19 +72,18 @@ fn print_key() -> Result<i32, String> {
     Ok(0)
 }
 
-/// The container's own program. An image without OpenSSH may have it in the folder that sekimore-vm
-/// brings along, which is not in PATH.
+/// The program that sekimore-vm brings along, where it is there: the container cannot change it, and
+/// an image without OpenSSH has no other. Else the container's own.
 fn openssh(name: &str) -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    find(name, &path, Path::new(LAYER))
+    find(name, Path::new(LAYER))
 }
 
-fn find(name: &str, path: &OsStr, layer: &Path) -> PathBuf {
-    let is = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0);
-    let own = std::env::split_paths(path).any(|d| is(&d.join(name)));
-    Some(layer.join(name))
-        .filter(|p| !own && is(p))
-        .unwrap_or_else(|| name.into())
+fn find(name: &str, layer: &Path) -> PathBuf {
+    let brought = layer.join(name);
+    match std::fs::metadata(&brought) {
+        Ok(m) if m.is_file() && m.mode() & 0o111 != 0 => brought,
+        _ => name.into(),
+    }
 }
 
 /// Becomes the container's own; returns only if that fails.
@@ -150,17 +148,25 @@ fn in_own_agent(key: &[u8]) -> bool {
     }
     let mut c = Command::new(openssh("ssh-add"));
     c.arg("-L").stdin(Stdio::null()).stderr(Stdio::null());
-    output(&mut c, OWN_AGENT).is_some_and(|o| {
-        String::from_utf8_lossy(&o)
+    match output(&mut c, OWN_AGENT) {
+        Ok(o) => String::from_utf8_lossy(&o)
             .lines()
-            .any(|l| of_line(l).is_some_and(|k| k == key))
-    })
+            .any(|l| of_line(l).is_some_and(|k| k == key)),
+        Err(e) => {
+            if e.kind() == io::ErrorKind::TimedOut {
+                eprintln!(
+                    "sekimore: the ssh-agent at SSH_AUTH_SOCK in this container does not answer. If it has the key that git names, that key does not sign now: the gateway's does"
+                );
+            }
+            false
+        }
+    }
 }
 
 /// What `c` prints, if it ends within `limit`: a socket may be there and nobody behind it.
-fn output(c: &mut Command, limit: Duration) -> Option<Vec<u8>> {
-    let mut p = c.stdout(Stdio::piped()).spawn().ok()?;
-    let mut out = p.stdout.take()?;
+fn output(c: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
+    let mut p = c.stdout(Stdio::piped()).spawn()?;
+    let mut out = p.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let (all, read) = channel();
     std::thread::spawn(move || {
         let mut b = Vec::new();
@@ -169,7 +175,7 @@ fn output(c: &mut Command, limit: Duration) -> Option<Vec<u8>> {
     let b = read.recv_timeout(limit);
     let _ = p.kill();
     let _ = p.wait();
-    b.ok()?.ok()
+    b.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
 /// The gateway's address, from the bundle this program is in.
@@ -429,28 +435,17 @@ mod tests {
     }
 
     #[test]
-    fn the_containers_own_openssh_comes_before_the_one_brought_along() {
+    fn the_openssh_brought_along_comes_before_the_containers() {
         let d = Dir::new().unwrap();
-        let (own, layer) = (d.0.join("bin"), d.0.join("layer"));
-        let make = |dir: &Path, mode| {
-            std::fs::create_dir_all(dir).unwrap();
-            let f = dir.join("ssh-keygen");
-            std::fs::write(&f, "").unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
-            f
-        };
-        let found = || find("ssh-keygen", own.as_os_str(), &layer);
-        assert_eq!(
-            found(),
-            Path::new("ssh-keygen"),
-            "neither: what is missing has this name"
-        );
-        let brought = make(&layer, 0o755);
-        assert_eq!(found(), brought);
-        make(&own, 0o644);
-        assert_eq!(found(), brought, "not a program");
-        make(&own, 0o755);
+        let f = d.0.join("ssh-keygen");
+        let found = || find("ssh-keygen", &d.0);
         assert_eq!(found(), Path::new("ssh-keygen"));
+        std::fs::write(&f, "").unwrap();
+        let mode = |m| std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o644);
+        assert_eq!(found(), Path::new("ssh-keygen"), "not a program");
+        mode(0o755);
+        assert_eq!(found(), f);
     }
 
     #[test]
@@ -459,7 +454,8 @@ mod tests {
         let long = Duration::from_secs(20);
         assert_eq!(sh("echo key", long).unwrap(), b"key\n");
         let t = Instant::now();
-        assert!(sh("echo key; exec sleep 20", SHORT).is_none());
+        let e = sh("echo key; exec sleep 20", SHORT).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert!(t.elapsed() < Duration::from_secs(10));
     }
 }
