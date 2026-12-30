@@ -32,6 +32,8 @@ FOLDER = "/opt/sekimore/gateway"
 D = tempfile.mkdtemp()
 os.chmod(D, 0o755)
 TOKEN = None
+tag = "sekimore-gw-acceptance-%06d" % random.randrange(10 ** 6)
+made = []  # the repositories of this run
 seen = []
 report = open(OUT + "/github.md", "w")
 
@@ -72,6 +74,9 @@ def sign_in():
 
 
 def direct(method, path, body=None):
+    # it changes nothing but what this run has made
+    if method != "GET" and path not in ("/user/repos", "/graphql") and path not in ["/repos/" + r for r in made]:
+        raise SystemExit("not a repository of this run: " + path)
     r = urllib.request.Request("https://" + API + path, json.dumps(body).encode() if body is not None else None,
                                {"Authorization": "Bearer " + TOKEN, "Accept": "application/vnd.github+json"}, method=method)
     try:
@@ -158,6 +163,28 @@ def part(rows):
         c.done("")
 
 
+BEFORE = """
+This tries sekimore-gw with the real GitHub and your account. Before you agree:
+
+What it does
+- It makes two private repositories, %s and %s-other, and two boards of the
+  same names. It writes to nothing else. If a repository of that name is there already, it stops.
+- It reads %s, for the runs of its CI and a log.
+- At the end it deletes the boards. Delete the repositories yourself: it says where.
+
+The sign-in
+- The page names the GitHub CLI, whose public name this uses, as today's relay (0.3) does.
+- The token could do anything in all of your repositories. It is only in the memory of this container
+  and is not written down.
+- GitHub keeps a limited number of tokens for one person, app and set of permissions (ten, as far as we
+  know), and a new one ends the oldest. So `gh` or today's relay may have to sign in again, here or on
+  another machine.
+- The token stays valid afterwards, and only you can end it: https://github.com/settings/applications,
+  GitHub CLI, Revoke. That ends ALL tokens of that app, those of `gh` and of today's relay too. If you
+  use these, rather leave it: nobody has the token once the container is gone.
+"""
+
+
 class Host:
     def __init__(self):
         self.asked = 0
@@ -178,12 +205,13 @@ class Host:
                 api("POST", "/v1/events/%s/answer" % e["id"], {"tenant": e["tenant"], "name": e["name"], "value_base64": b64(TOKEN)})
 
 
-print(__doc__.split("\n\n")[1])
+print(BEFORE % (tag, tag, CI), flush=True)
+if input("Go on? y or n: ").strip().lower() != "y":
+    raise SystemExit("stopped, nothing was done")
 TOKEN = sign_in()
 me = direct("GET", "/user")[1]["login"]
-tag = "sekimore-gw-acceptance-%06d" % random.randrange(10 ** 6)
 REPO, OTHER = "%s/%s" % (me, tag), "%s/%s-other" % (me, tag)
-ids, owner, made = [], graph("query($l: String!) { user(login: $l) { id } }", l=me)["user"]["id"], []
+ids, owner = [], graph("query($l: String!) { user(login: $l) { id } }", l=me)["user"]["id"]
 
 
 def clean():
@@ -202,7 +230,7 @@ try:
     for r in (REPO, OTHER):
         s, a = direct("POST", "/user/repos", {"name": r.split("/")[1], "private": True, "auto_init": True, "description": "A test of sekimore-gw. It can be deleted."})
         if s != 201:
-            raise SystemExit("GitHub does not make %s: %s %s" % (r, s, a.get("message")))
+            raise SystemExit("GitHub does not make %s, is it there already? %s %s" % (r, s, a))
         made.append(r)
     numbers = []
     for t in (tag, tag + "-other"):

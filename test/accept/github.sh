@@ -1,5 +1,6 @@
 #!/bin/bash
-# The gateway against the real GitHub, in a throwaway container. A person signs in once.
+# The gateway against the real GitHub, in a throwaway container. A person signs in once. Before that it
+# says what it does and what the sign-in means, and asks.
 #   test/accept/github.sh [path/to.deb]
 # Without a package it builds one, in a container as well. Needs Docker and nothing else, and leaves
 # two private repositories to delete: it says where. What it does at GitHub is in github.py.
