@@ -1,10 +1,10 @@
 //! The forge's API: each call is an [`Exchange`], whose steps are sent from here.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, LINK, LOCATION};
+use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, LINK, LOCATION, RETRY_AFTER};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step};
@@ -200,6 +200,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                 status: head.status.as_u16(),
                 link: text(LINK),
                 location: text(LOCATION),
+                retry_after: retry_after(&text),
                 body: &body,
             };
             // the credential itself is masked by `send`
@@ -211,6 +212,20 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
         exchange = back;
         step = next.map_err(denied)?;
     }
+}
+
+/// Seconds until the forge takes more, as GitHub says it.
+fn retry_after<'a>(header: &impl Fn(HeaderName) -> Option<&'a str>) -> Option<u64> {
+    let number = |h: HeaderName| header(h)?.parse::<u64>().ok();
+    if let Some(s) = number(RETRY_AFTER) {
+        return Some(s);
+    }
+    if number(HeaderName::from_static("x-ratelimit-remaining")) != Some(0) {
+        return None;
+    }
+    let at = number(HeaderName::from_static("x-ratelimit-reset"))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(at.saturating_sub(now.as_secs()))
 }
 
 /// What the zone may do, as refusals would tell it one by one. No key and no secret's name.
@@ -269,10 +284,7 @@ pub async fn send(
     q: forge::Request,
 ) -> Result<Response<Body>, SendError> {
     let version = HeaderName::from_static("x-github-api-version");
-    let mut h = vec![
-        (ACCEPT, "application/vnd.github+json"),
-        (version, "2022-11-28"),
-    ];
+    let mut h = vec![(ACCEPT, q.accept), (version, "2022-11-28")];
     let body = q.body.map(|b| b.to_string());
     h.extend(body.iter().map(|_| (CONTENT_TYPE, JSON)));
     let method = Method::from_bytes(q.method.as_bytes());
