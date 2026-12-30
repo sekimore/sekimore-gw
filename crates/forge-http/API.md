@@ -31,7 +31,7 @@ for a password.
  "rules": {
    "host": "github.com", "api": "api.github.com",
    "repos": [{"name": "org/app", "mode": "read-write", "push": ["me/*"], "tags": [], "bases": ["main"],
-     "delete": false, "force_push": false, "merge_any_head": false, "signed_tags": true,
+     "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": false, "signed_tags": true,
      "signing": "required", "permissions": ["pr:create", "pr:read"]}],
    "boards": [{"name": "orgs/org/projects/3", "permissions": ["project:read"]}]}}
 ```
@@ -51,13 +51,28 @@ The status and the JSON of the forge, with credentials masked as `[redacted]`. `
 A new release becomes the latest one unless it is a draft, a prerelease, or sent with
 `make_latest: "false"`. Send that for a release of an older line.
 
+Some answers have parts of the gateway's own:
+
+- `issue.sub_issues`: an issue of a repository this zone may not read is `{"hidden": true}`.
+- An issue whose parent is in a repository this zone may not read has `"parent_hidden": true` in
+  place of `parent_issue_url`.
+- `issue.tasks`: `{"tasks": [{"id", "checked", "text", "heading", "parent"}]}`, the boxes in the text
+  of an issue or pull request, or with `comment_id` of a comment in its conversation.
+- `issue.check`: `{"changed", "task"}`. `match` is a part of the item's text and has to fit exactly
+  one; `under` (its heading) and `parent` (the item it is nested in) narrow it; or `task_id` from
+  `issue.tasks`. Only the box changes.
+- `pr.merge` with `delete_branch`: the forge's answer and `branch_deleted`, and `branch_message` when
+  it is false (somebody pushed to it, or the forge protects it). The merge is made then all the same.
+  The default branch and those the rules name in `bases` are not deleted: with one of them the call
+  is refused and nothing is merged.
+
 ### Paging
 
 Lists of REST: `per_page` (up to 100) and `page` or `after`. If there is more, the answer has
 `Link: <…>; rel="next"`. Take `page` or `after` from the query of that address and send the
 operation again with it. No `Link` means that this was the last page.
 
-`project.list` and `project.fields`: `first` (up to 100, 50 when left out) and `after`. The answer
+`project.list`, `project.fields` and `pr.threads`: `first` (up to 100, 50 when left out) and `after`. The answer
 has `pageInfo { hasNextPage endCursor }`; `endCursor` is the next `after`.
 
 ### Errors
@@ -75,7 +90,7 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 400 | `bad_request` | A field is missing, unknown or of the wrong form |
 | 403 | `no_operation` | No such operation |
 | 403 | `not_permitted`, `repo_not_in_rules`, `repo_read_only`, `board_not_in_rules` | The approved rules do not permit it |
-| 403 | `base_not_allowed`, `head_not_allowed`, `not_own_comment`, `not_on_board`, `no_tag`, `head_moved` | Permitted in general, but not for this branch, comment, item or tag, or no longer |
+| 403 | `base_not_allowed`, `head_not_allowed`, `not_own_comment`, `not_on_board`, `not_on_pull`, `no_tag`, `head_moved` | Permitted in general, but not for this branch, comment, item or tag, or no longer |
 | 403 | `forge_sign_in`, `no_credential` | The person has to sign in. Sending it again does not help until then: ask them |
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
 | 403 | `host_not_allowed` | The log is at a host that is not in `log_hosts` |
@@ -85,6 +100,10 @@ Show `message`; decide by `kind`. Kinds may be added.
 
 An error of the forge comes with the forge's status and body. GraphQL's errors (`errors` in the
 body) come as 422.
+
+Where the forge is known not to give something to a fine-grained token (`ci.checks`, the boards of a
+person, a change that two owners have to permit), its refusal ends with a hint that says so. For
+`ci.checks`, `ci.runs` with `head_sha` and `ci.jobs` show what GitHub Actions did.
 
 A request larger than 1 MiB or an answer larger than 64 MiB is refused. Eight calls of a zone run
 at once and two of its pushes; the others wait.
@@ -103,13 +122,15 @@ at once and two of its pushes; the others wait.
 | `pr.review_comments` | pr:read | repo*, number* (int), per_page (int), page (int), after |
 | `pr.create` | pr:create | repo*, title, head*, base*, body, draft (flag) |
 | `pr.update` | by the fields: pr:create, pr:close | repo*, number* (int), title, body, base, state (open/closed) |
-| `pr.merge` | pr:merge | repo*, number* (int), merge_method (merge/squash/rebase), commit_title, commit_message, sha |
+| `pr.merge` | pr:merge | repo*, number* (int), merge_method (merge/squash/rebase), commit_title, commit_message, sha, delete_branch (flag) |
 | `pr.review` | pr:review | repo*, number* (int), event (APPROVE/REQUEST_CHANGES/COMMENT), body, commit_id |
 | `pr.request_review` | pr:request_review | repo*, number* (int), reviewers (texts), team_reviewers (texts) |
 | `pr.reply` | pr:comment | repo*, number* (int), id* (int), body |
 | `issue.list` | issue:read | repo*, state (open/closed/all), labels, assignee, creator, mentioned, milestone, since, sort (created/updated/comments), direction (asc/desc), per_page (int), page (int), after |
 | `issue.view` | issue:read or pr:read, by what the number is | repo*, number* (int) |
 | `issue.comments` | issue:read or pr:read, by what the number is | repo*, number* (int), since, per_page (int), page (int), after |
+| `issue.sub_issues` | issue:read | repo*, number* (int), per_page (int), page (int), after |
+| `issue.parent` | issue:read | repo*, number* (int) |
 | `issue.create` | issue:create, and issue:label, issue:assign, issue:milestone for these fields | repo*, title, body, labels (texts), assignees (texts), milestone (int) |
 | `issue.update` | by the fields: issue:… or pr:… update (create for a pull request), close, label, assign, milestone | repo*, number* (int), title, body, state (open/closed), state_reason (completed/not_planned/duplicate/reopened), labels (texts), assignees (texts), milestone (int_or_null) |
 | `issue.comment` | issue:comment or pr:comment, by what the number is | repo*, number* (int), body |
@@ -145,6 +166,9 @@ at once and two of its pushes; the others wait.
 | `repo.commit` | repo:read | repo*, ref*, per_page (int), page (int), after |
 | `repo.labels` | repo:read | repo*, per_page (int), page (int), after |
 | `repo.assignees` | repo:read | repo*, per_page (int), page (int), after |
+| `pr.threads` | pr:read | repo*, number* (int), first (int), after |
+| `pr.resolve` | pr:resolve | repo*, number* (int), thread_id* |
+| `pr.unresolve` | pr:resolve | repo*, number* (int), thread_id* |
 | `pr.ready` | pr:create | repo*, number* (int) |
 | `pr.draft` | pr:create | repo*, number* (int) |
 | `project.fields` | project:read | board*, first (int), after |
@@ -153,3 +177,7 @@ at once and two of its pushes; the others wait.
 | `project.update_item` | project:update_item | board*, item_id*, field_id*, value* (value) |
 | `project.archive` | project:update_item | board*, item_id* |
 | `project.unarchive` | project:update_item | board*, item_id* |
+| `issue.sub_issue_add` | issue:update on both repositories | repo*, number* (int), child* (int), child_repo |
+| `issue.sub_issue_remove` | issue:update on both repositories | repo*, number* (int), child* (int), child_repo |
+| `issue.tasks` | issue:read or pr:read, by what the number is | repo*, number* (int), comment_id (int) |
+| `issue.check` | issue:check or pr:check, by what the number is | repo*, number* (int), comment_id (int), checked* (flag), task_id, match, under, parent |

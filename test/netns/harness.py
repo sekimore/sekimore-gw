@@ -38,9 +38,11 @@ def row(name, ok, detail):
 
 class Checks:
     """Collects the conditions of one row; the detail names the ones that failed."""
+    open = None
 
     def __init__(self, name):
         self.name, self.bad = name, []
+        Checks.open = self
 
     def __call__(self, what, got, want):
         ok = want(got) if callable(want) else got == want
@@ -49,7 +51,19 @@ class Checks:
         return ok
 
     def done(self, detail):
+        Checks.open = None
         row(self.name, not self.bad, "; ".join(self.bad) if self.bad else detail)
+
+
+def crashed(kind, e, trace):
+    """A script that ends in the middle of a row fails that row, with what it had found."""
+    if Checks.open:
+        Checks.open("the script", "%s: %s" % (kind.__name__, e), None)
+        Checks.open.done("")
+    sys.__excepthook__(kind, e, trace)
+
+
+sys.excepthook = crashed
 
 
 def raw(data, sock=SOCK):
