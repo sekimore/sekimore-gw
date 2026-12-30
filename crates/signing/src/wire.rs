@@ -24,6 +24,16 @@ impl<'a> Reader<'a> {
         self.take(n)
     }
 
+    /// A positive number, without the zero byte that keeps its first bit from being a sign. Written
+    /// in no other way than the shortest.
+    pub fn mpint(&mut self) -> Option<&'a [u8]> {
+        match self.string()? {
+            [0, rest @ ..] if rest.first().is_some_and(|b| *b >= 0x80) => Some(rest),
+            n if n.first().is_some_and(|b| (1..0x80).contains(b)) => Some(n),
+            _ => None,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

@@ -16,6 +16,15 @@
 //! checked. So the same filter can stand twice, in the gateway and again on the host, which need
 //! not trust the gateway's virtual machine.
 //!
+//! A signature goes back only if it verifies as one of the permitted key over this very request, so
+//! the record of the request is true for it. Two kinds of key cannot be verified here, ECDSA P-521
+//! and RSA of less than 2048 or more than 8192 bits: there only the form is checked.
+//!
+//! The answers of the agent have no number that ties them to a request. So whoever moves the bytes
+//! sends one request at a time, and closes the connection to the agent when an answer does not come
+//! in time or does not fit: on the same connection the late answer would be taken for that to the
+//! next request. For the keys above that would be found out, for the other two it would not.
+//!
 //! # Why this is no login
 //!
 //! What a client signs to log in over SSH begins with the length of the session id, four bytes. An
@@ -47,6 +56,7 @@
 //! signature in a repository can be held against the records, and a record that fits no known
 //! object is one made for elsewhere. The record cannot name the kind of object, for the reason above.
 
+mod verify;
 mod wire;
 
 use std::fmt;
@@ -199,8 +209,10 @@ impl fmt::Display for Refused {
 pub enum Failed {
     /// The agent said no: the person declined, the agent is locked or the key is gone.
     Declined,
-    /// The answer is not one to this request.
+    /// The answer is not one to this request. Close the connection to the agent.
     Unexpected,
+    /// A signature, but not of the permitted key over this request. Close the connection too.
+    Signature,
 }
 
 impl fmt::Display for Failed {
@@ -208,6 +220,7 @@ impl fmt::Display for Failed {
         f.write_str(match self {
             Failed::Declined => "the agent declined",
             Failed::Unexpected => "the agent's answer does not fit the request",
+            Failed::Signature => "the agent's signature is not one of the key over the request",
         })
     }
 }
@@ -219,9 +232,29 @@ pub struct Signing {
     flags: u32,
     /// The name of the algorithm the signature has to have.
     algorithm: String,
-    pub hash: Hash,
+    hash: Hash,
+    digest: Vec<u8>,
+}
+
+impl Signing {
+    pub fn hash(&self) -> Hash {
+        self.hash
+    }
+
     /// The hash of what is signed: for a commit or a tag, of the object without its signature.
-    pub digest: Vec<u8>,
+    pub fn digest(&self) -> &[u8] {
+        &self.digest
+    }
+
+    /// What the agent signs.
+    fn data(&self) -> Vec<u8> {
+        let mut v = MAGIC.to_vec();
+        put_string(&mut v, NAMESPACE);
+        put_string(&mut v, b"");
+        put_string(&mut v, self.hash.name().as_bytes());
+        put_string(&mut v, &self.digest);
+        v
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,14 +269,9 @@ impl Request {
         match self {
             Request::List => vec![REQUEST_IDENTITIES],
             Request::Sign(s) => {
-                let mut data = MAGIC.to_vec();
-                put_string(&mut data, NAMESPACE);
-                put_string(&mut data, b"");
-                put_string(&mut data, s.hash.name().as_bytes());
-                put_string(&mut data, &s.digest);
                 let mut v = vec![SIGN_REQUEST];
                 put_string(&mut v, &s.key);
-                put_string(&mut v, &data);
+                put_string(&mut v, &s.data());
                 v.extend(s.flags.to_be_bytes());
                 v
             }
@@ -343,9 +371,8 @@ impl Filter {
             (Request::Sign(s), Some(SIGN_RESPONSE)) => {
                 let signature = r.string().filter(|_| r.is_empty());
                 let signature = signature.ok_or(Failed::Unexpected)?;
-                let named = Reader(signature).string();
-                if named != Some(s.algorithm.as_bytes()) {
-                    return Err(Failed::Unexpected);
+                if !verify::is_of(&s.key, &s.algorithm, &s.data(), signature) {
+                    return Err(Failed::Signature);
                 }
                 let mut message = vec![SIGN_RESPONSE];
                 put_string(&mut message, signature);
