@@ -11,7 +11,7 @@ pub use crate::go::Out;
 use crate::show::{at, list, raw};
 use crate::text;
 
-const USAGE_TEXT: &str = "Usage: sgw-agent <COMMAND>
+const USAGE_TEXT: &str = "Usage: sekimore <COMMAND>
 
 Commands:
   whoami                  the repositories and boards of this zone and what is permitted on them
@@ -25,7 +25,7 @@ pub async fn run(args: &[String], place: &Place, mut out: Out<'_>) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             if !e.why.is_empty() {
-                out.note(format!("sgw-agent: {}", text::block(&e.why)));
+                out.note(format!("sekimore: {}", text::block(&e.why)));
             }
             e.code
         }
@@ -35,7 +35,7 @@ pub async fn run(args: &[String], place: &Place, mut out: Out<'_>) -> i32 {
 async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<(), Fail> {
     if argv.first().is_some_and(|a| a == "--version" || a == "-V") {
         return out.say(format!(
-            "sgw-agent {} (evaluation)",
+            "sekimore {} (evaluation)",
             env!("CARGO_PKG_VERSION")
         ));
     }
@@ -72,7 +72,7 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
         if had.contains(&first.as_str()) {
             return fail(
                 USAGE,
-                format!("the commands for GitHub are `sgw-agent github {first} …`"),
+                format!("the commands for GitHub are `sekimore github {first} …`"),
             );
         }
         let all: Vec<String> = services.iter().map(|s| text::line(&s.name)).collect();
@@ -95,7 +95,7 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     if help {
         return out.say(match (own, found) {
             (Some((name, options, about)), _) => {
-                format!("{about}\n\nUsage: sgw-agent github {name} {options} [--repo <ORG/REPO>]")
+                format!("{about}\n\nUsage: sekimore github {name} {options} [--repo <ORG/REPO>]")
             }
             (_, Some(c)) => c.help(&service.name),
             _ => String::new(),
@@ -103,7 +103,8 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     }
     let mut repo = String::new();
     if is_github && (own.is_some() || found.is_some_and(|c| c.has("repo"))) {
-        repo = the_repo(&d.rules, args.text("repo")?)?;
+        let env = std::env::var("SEKIMORE_REPO").ok();
+        repo = the_repo(&d.rules, args.text("repo")?, env, origin)?;
     }
     let mut go = Go {
         place,
@@ -126,7 +127,7 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
 }
 
 fn denied(mut e: Fail, say_so: bool) -> Fail {
-    if say_so && e.status != 0 {
+    if say_so && e.refused {
         e.why = format!("denied: {}", e.why);
     }
     e
@@ -166,11 +167,11 @@ fn no_such_command(
     if all.is_empty() {
         return fail(
             USAGE,
-            format!("unrecognized command `{name} {words}`; see: sgw-agent {name} --help"),
+            format!("unrecognized command `{name} {words}`; see: sekimore {name} --help"),
         );
     }
     let text = format!(
-        "{}\n\nUsage: sgw-agent {name} <COMMAND> [OPTIONS]; <COMMAND> --help has the options\n\nCommands:\n{}",
+        "{}\n\nUsage: sekimore {name} <COMMAND> [OPTIONS]; <COMMAND> --help has the options\n\nCommands:\n{}",
         d.about,
         all.join("\n")
     );
@@ -224,7 +225,7 @@ async fn described(go: &mut Go<'_, '_>, c: &Command, args: &mut Args) -> Result<
     }
     if let Some((k, v)) = answer.next {
         go.out.note(format!(
-            "sgw-agent: (there is more: --{k} {} for the next page)",
+            "sekimore: (there is more: --{k} {} for the next page)",
             text::line(&v)
         ));
     }
@@ -232,9 +233,13 @@ async fn described(go: &mut Go<'_, '_>, c: &Command, args: &mut Args) -> Result<
 }
 
 /// `--repo`, SEKIMORE_REPO, the repository of the folder's `origin`, or the only one there is.
-fn the_repo(rules: &Value, asked: Option<String>) -> Result<String, Fail> {
+fn the_repo(
+    rules: &Value,
+    asked: Option<String>,
+    env: Option<String>,
+    origin: impl FnOnce() -> String,
+) -> Result<String, Fail> {
     let host = raw(rules, "/host");
-    let env = std::env::var("SEKIMORE_REPO").ok();
     if let Some(r) = asked.or(env).filter(|r| !r.is_empty()) {
         // it may have its host in front
         return Ok(match r.split_once('/') {
@@ -242,22 +247,24 @@ fn the_repo(rules: &Value, asked: Option<String>) -> Result<String, Fail> {
             _ => r,
         });
     }
-    let git = std::process::Command::new("git")
-        .args(["config", "--get", "remote.origin.url"])
-        .output();
-    let url = git
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    if let Some(r) = repo_of(&url, host) {
+    if let Some(r) = repo_of(&origin(), host) {
         return Ok(r);
     }
     match list(rules, "/repos") {
         [one] => Ok(raw(one, "/name").into()),
         _ => fail(
             USAGE,
-            "which repository? --repo org/app (sgw-agent whoami lists them)",
+            "which repository? --repo org/app (sekimore whoami lists them)",
         ),
     }
+}
+
+fn origin() -> String {
+    let git = std::process::Command::new("git")
+        .args(["config", "--get", "remote.origin.url"])
+        .output();
+    git.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 fn repo_of(url: &str, host: &str) -> Option<String> {
@@ -288,7 +295,7 @@ async fn whoami(
             out.say(rules_text(&d.rules))?;
         } else {
             out.say(format!(
-                "{}: {} (sgw-agent {} --help)",
+                "{}: {} (sekimore {} --help)",
                 text::line(&s.name),
                 d.about,
                 text::line(&s.name)
@@ -413,17 +420,29 @@ mod tests {
         ] {
             assert_eq!(r(u), None, "{u}");
         }
-        let rules = json!({"host": "git.example", "repos": [{"name": "o/r"}]});
-        assert_eq!(
-            the_repo(&rules, Some("git.example/a/b".into()))
-                .ok()
-                .as_deref(),
-            Some("a/b")
-        );
-        assert_eq!(
-            the_repo(&rules, Some("a/b".into())).ok().as_deref(),
-            Some("a/b")
-        );
+    }
+
+    #[test]
+    fn which_repository() {
+        let one = json!({"host": "git.example", "repos": [{"name": "o/one"}]});
+        let two = json!({"host": "git.example", "repos": [{"name": "o/one"}, {"name": "o/two"}]});
+        let r = |rules: &Value, asked: &str, env: &str, origin: &str| {
+            let some = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+            the_repo(rules, some(asked), some(env), || origin.into()).map_err(|e| e.code)
+        };
+        let here = "git@git.example:o/here.git";
+        for (rules, asked, env, origin, want) in [
+            (&two, "git.example/a/b", "o/env", here, Ok("a/b")),
+            (&two, "a/b", "", here, Ok("a/b")),
+            (&two, "", "o/env", here, Ok("o/env")),
+            (&two, "", "", here, Ok("o/here")),
+            (&one, "", "", "", Ok("o/one")),
+            // never one of several, and nothing from another host
+            (&two, "", "", "", Err(USAGE)),
+            (&two, "", "", "git@other.example:o/two.git", Err(USAGE)),
+        ] {
+            assert_eq!(r(rules, asked, env, origin), want.map(String::from));
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ fn main() {
             rt.block_on(run::run(&args, &api::Place::default(), out))
         }
         Err(e) => {
-            eprintln!("sgw-agent: {e}");
+            eprintln!("sekimore: {e}");
             api::FAILED
         }
     };

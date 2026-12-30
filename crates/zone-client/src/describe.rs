@@ -171,7 +171,7 @@ impl Command {
     }
 
     pub fn help(&self, service: &str) -> String {
-        let mut usage = format!("Usage: sgw-agent {service} {}", self.name);
+        let mut usage = format!("Usage: sekimore {service} {}", self.name);
         let mut options = String::new();
         if self.target {
             usage += " --target <TARGET>";
