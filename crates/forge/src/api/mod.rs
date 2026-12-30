@@ -670,7 +670,13 @@ impl Exchange {
                 ));
             }
             out.content_type = "text/plain; charset=utf-8";
-            out.body = redactor.text(&String::from_utf8_lossy(r.body)).into_bytes();
+            let body = String::from_utf8_lossy(r.body);
+            out.body = if is_log {
+                redactor.log(&body)
+            } else {
+                redactor.text(&body)
+            }
+            .into_bytes();
             return Ok(out);
         };
         match &self.what {
@@ -730,7 +736,7 @@ impl Exchange {
             200..=299 => Ok(Step::Answer(Answer {
                 status: 200,
                 content_type: "text/plain; charset=utf-8",
-                body: redactor.text(&String::from_utf8_lossy(r.body)).into_bytes(),
+                body: redactor.log(&String::from_utf8_lossy(r.body)).into_bytes(),
                 next: None,
             })),
             s => Ok(Step::Answer(Answer {
