@@ -410,6 +410,11 @@ impl First {
         }
     }
 
+    /// Rules of which no record says the sums as they are.
+    pub(crate) fn changed(&self) -> u64 {
+        self.lock().rules.values().filter(|r| r.changed).count() as u64
+    }
+
     pub(crate) fn unread(&self, why: String) {
         self.lock().unread = Some(why);
     }
@@ -428,7 +433,8 @@ impl First {
 
     /// Takes in what earlier runs wrote, in the stream and by `save`, and writes what is new to
     /// that.
-    pub(crate) fn load(&self, records: Vec<Value>, saved: &[u8]) {
+    /// False if what was saved does not read; the sums go on from their last records then.
+    pub(crate) fn load(&self, records: Vec<Value>, saved: Option<&[u8]>) -> bool {
         let mut old = State::default();
         for v in &records {
             let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -469,8 +475,10 @@ impl First {
             }
         }
         // a file from before the last line, if the service was killed since, has less than that
-        let saved: Vec<(String, u64, u64, u64, u64, u64)> =
-            serde_json::from_slice(saved).unwrap_or_default();
+        type Saved = Vec<(String, u64, u64, u64, u64, u64)>;
+        let saved = saved.map(serde_json::from_slice::<Saved>);
+        let reads = !matches!(saved, Some(Err(_)));
+        let saved = saved.and_then(Result::ok).unwrap_or_default();
         for (rule, questions, connections, sent, received, names) in saved {
             let r = self.sums(&mut old, &rule);
             let more = |now: &mut u64, saved: u64| {
@@ -493,7 +501,7 @@ impl First {
         }
         let mut s = self.lock();
         if s.loaded {
-            return;
+            return reads;
         }
         old.closed = s.closed;
         let new = std::mem::replace(&mut *s, old);
@@ -527,6 +535,7 @@ impl First {
         if s.closed {
             self.finish(&mut s);
         }
+        reads
     }
 
     /// The tenant is deleted. Its last sums are written now, or once the earlier ones are read.

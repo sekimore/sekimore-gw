@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::disk;
 use crate::first::First;
 use crate::queue::{Kind, Lost, Queue};
 use crate::read::{self, Page};
@@ -24,7 +25,18 @@ const TICK: Duration = Duration::from_secs(1);
 /// The writer has not moved for so long: the disk does not answer.
 const STUCK: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 
+/// Held for a moment only, never during file work: see `disk`.
+#[cfg(not(test))]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    guard(m)
+}
+
+#[cfg(test)]
+fn lock<T>(m: &Mutex<T>) -> crate::disk::tests::Held<'_, T> {
+    crate::disk::tests::Held::new(guard(m))
+}
+
+fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -55,6 +67,8 @@ struct SourceState {
     gone: Option<Gone>,
     /// The file that says it is deleted is written
     marked: bool,
+    /// Why it is not known whether there is one. Until it is, no tenant goes on in its streams
+    unread: Option<String>,
     /// Nothing is left to do for it when it is deleted
     closed: bool,
     /// It is being removed from the disk
@@ -160,8 +174,11 @@ struct Inner {
     kept: Mutex<Option<String>>,
     /// Records lost by sources that are removed
     lost_before: AtomicU64,
-    /// Sums that are neither in a record nor in the file for them, when the service stopped
+    /// Rules with sums that are neither in a record nor in the file for them; from `saving` on
     unsaved: AtomicU64,
+    saving: AtomicBool,
+    /// For the log of the service
+    notes: Mutex<Vec<String>>,
     /// Deleted while it was not known which tenants have records
     deleted_unlisted: Mutex<BTreeMap<String, u64>>,
 }
@@ -268,10 +285,7 @@ impl Stream {
         let Some(s) = lock(&self.index).segs.front().copied() else {
             return Ok(false);
         };
-        match std::fs::remove_file(segment::path(&self.dir, s.first)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        disk::remove(&segment::path(&self.dir, s.first))?;
         let mut i = lock(&self.index);
         i.segs.pop_front();
         if i.segs.is_empty() {
@@ -418,13 +432,29 @@ impl Stream {
 }
 
 /// The time a stream was last written, for the order deleted tenants go in.
-fn written_ms(dir: &Path, i: &Index) -> u64 {
-    i.segs
-        .back()
-        .and_then(|s| std::fs::metadata(segment::path(dir, s.first)).ok())
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+fn written_ms(dir: &Path, last: Option<Segment>) -> u64 {
+    let Some(s) = last else {
+        return 0;
+    };
+    let p = segment::path(dir, s.first);
+    disk::asks(&p);
+    let at = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    at.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Since when the tenant of a directory is deleted; None if it is not. An error, as text, is
+/// neither.
+fn mark_of(dir: &Path) -> Result<Option<u64>, String> {
+    let p = dir.join(DELETED);
+    match disk::read(&p) {
+        Ok(at) => {
+            let at = String::from_utf8_lossy(&at).trim().parse::<u64>();
+            Ok(Some(at.unwrap_or(0).min(u64::MAX / 2)))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
 }
 
 fn line(at: u64, event: &str, fields: &Value) -> Vec<u8> {
@@ -437,6 +467,31 @@ fn line(at: u64, event: &str, fields: &Value) -> Vec<u8> {
         _ => format!("{head},\"cut\":true}}"),
     };
     line.into_bytes()
+}
+
+/// Of several of one name that are not deleted (it could not be written, or a tenant came while
+/// the disk was not readable) the newest one counts.
+fn settle_names(sources: &mut BTreeMap<Source, SourceState>) {
+    let mut newest: BTreeMap<String, (bool, u64, Source)> = BTreeMap::new();
+    for (n, s) in sources.iter().filter(|(_, s)| s.unread.is_none()) {
+        let at = match s.gone {
+            None => (true, 0),
+            Some(Gone::Waiting(at)) => (false, at),
+            Some(Gone::Deleted(_)) => continue,
+        };
+        if let Some(t) = &s.tenant {
+            let this = (at.0, at.1, n.clone());
+            let e = newest.entry(t.clone()).or_insert_with(|| this.clone());
+            *e = this.max(e.clone());
+        }
+    }
+    for (n, s) in sources.iter_mut().filter(|(_, s)| s.unread.is_none()) {
+        if let (Some(Gone::Waiting(at)), Some(t)) = (s.gone, &s.tenant) {
+            if newest.get(t).is_some_and(|(_, _, newest)| newest != n) {
+                s.gone = Some(Gone::Deleted(at));
+            }
+        }
+    }
 }
 
 /// The tenant of a directory `<name>.<id>`.
@@ -479,6 +534,7 @@ impl Inner {
             first: first.map(|s| First::new(s, self.limits.caps())),
             gone: None,
             marked: false,
+            unread: None,
             closed: false,
             doomed: false,
         }
@@ -488,7 +544,7 @@ impl Inner {
     /// error at the stream.
     fn found(&self) -> io::Result<Vec<(Source, SourceState)>> {
         let dir = self.dir.join("tenant");
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match disk::list(&dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             r => r?,
         };
@@ -502,27 +558,26 @@ impl Inner {
             };
             let source = format!("tenant/{dir_name}");
             let mut s = self.make(&source, Some(tenant), true);
-            s.gone = Some(match std::fs::read_to_string(e.path().join(DELETED)) {
-                Ok(at) => {
-                    s.marked = true;
-                    s.closed = !e.path().join(SUMS).exists();
-                    Gone::Deleted(at.trim().parse::<u64>().unwrap_or(0).min(u64::MAX / 2))
+            s.closed = matches!(disk::exists(&e.path().join(SUMS)), Ok(false));
+            let mark = mark_of(&e.path());
+            s.marked = matches!(mark, Ok(Some(_)));
+            s.gone = Some(match mark {
+                Ok(Some(at)) => Gone::Deleted(at),
+                other => {
+                    s.unread = other.err();
+                    let last = s.streams.iter().map(|(_, s)| {
+                        let last = lock(&s.index).segs.back().copied();
+                        written_ms(&s.dir, last)
+                    });
+                    Gone::Waiting(last.max().unwrap_or(0))
                 }
-                Err(_) => Gone::Waiting(
-                    s.streams
-                        .iter()
-                        .map(|(_, s)| written_ms(&s.dir, &lock(&s.index)))
-                        .max()
-                        .unwrap_or(0),
-                ),
             });
             out.push((source, s));
         }
         Ok(out)
     }
 
-    /// Takes in what `found` finds. Of several of one name that are not deleted (it could not be
-    /// written, or a tenant came while the disk was not readable) the newest one counts.
+    /// Takes in what `found` finds.
     fn list_disk(&self) {
         let found = match self.found() {
             Ok(f) => f,
@@ -538,30 +593,12 @@ impl Inner {
             let at = s.tenant.as_ref().and_then(|t| deleted.get(t));
             if let (Some(at), Some(Gone::Waiting(_))) = (at, s.gone) {
                 s.gone = Some(Gone::Deleted(*at));
+                s.unread = None;
             }
             // one that came in the meantime is there with what it has
             sources.entry(source).or_insert(s);
         }
-        let mut newest: BTreeMap<String, (bool, u64, Source)> = BTreeMap::new();
-        for (n, s) in sources.iter() {
-            let at = match s.gone {
-                None => (true, 0),
-                Some(Gone::Waiting(at)) => (false, at),
-                Some(Gone::Deleted(_)) => continue,
-            };
-            if let Some(t) = &s.tenant {
-                let this = (at.0, at.1, n.clone());
-                let e = newest.entry(t.clone()).or_insert_with(|| this.clone());
-                *e = this.max(e.clone());
-            }
-        }
-        for (n, s) in sources.iter_mut() {
-            if let (Some(Gone::Waiting(at)), Some(t)) = (s.gone, &s.tenant) {
-                if newest.get(t).is_some_and(|(_, _, newest)| newest != n) {
-                    s.gone = Some(Gone::Deleted(at));
-                }
-            }
-        }
+        settle_names(&mut sources);
         *lock(&self.unlisted) = None;
         self.share.store(true, Ordering::Relaxed);
     }
@@ -671,10 +708,7 @@ impl Inner {
     /// Removes a source that is doomed.
     fn remove(&self, name: &str, writing: &mut BTreeMap<String, Writing>) -> io::Result<()> {
         writing.retain(|stream, _| !stream.starts_with(&format!("{name}/")));
-        match std::fs::remove_dir_all(self.dir.join(name)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        disk::remove_all(&self.dir.join(name))?;
         lock(&self.sources).remove(name);
         Ok(())
     }
@@ -694,13 +728,41 @@ impl Inner {
             let dir = self.dir.join(&n);
             let r = segment::create_dir(&dir).and_then(|()| {
                 let f = dir.join(DELETED);
-                std::fs::write(&f, at.to_string())?;
-                File::open(&f)?.sync_all()
+                disk::write(&f, at.to_string().as_bytes())
             });
             // else at the next look
             if r.is_ok() {
                 if let Some(s) = lock(&self.sources).get_mut(&n) {
                     s.marked = true;
+                }
+            }
+        }
+    }
+
+    /// Looks again whether there is a mark where that could not be read.
+    fn read_marks(&self) {
+        let which = |s: &SourceState| s.unread.is_some() && !s.doomed;
+        let again: Vec<Source> = lock(&self.sources)
+            .iter()
+            .filter(|(_, s)| which(s))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in again {
+            let mark = mark_of(&self.dir.join(&n));
+            let mut sources = lock(&self.sources);
+            // it can have been deleted meanwhile
+            let Some(s) = sources.get_mut(&n).filter(|s| which(s)) else {
+                continue;
+            };
+            match mark {
+                Err(e) => s.unread = Some(e),
+                Ok(at) => {
+                    s.unread = None;
+                    if let Some(at) = at {
+                        (s.gone, s.marked) = (Some(Gone::Deleted(at)), true);
+                    }
+                    settle_names(&mut sources);
+                    self.share.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -729,12 +791,20 @@ impl Inner {
             if lock(&s.index).next == 0 && !self.look(&s) {
                 continue;
             }
-            let sums = match std::fs::read(s.dir.with_file_name(SUMS)) {
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-                r => r,
+            let file = s.dir.with_file_name(SUMS);
+            let sums = match disk::read(&file) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                r => r.map(Some),
             };
             match s.whole().and_then(|v| Ok((v, sums?))) {
-                Ok((v, sums)) => f.load(v, &sums),
+                Ok((v, sums)) => {
+                    if !f.load(v, sums.as_deref()) {
+                        lock(&self.notes).push(format!(
+                            "{} does not read: the sums go on from their last records",
+                            file.display()
+                        ));
+                    }
+                }
                 Err(e) => f.unread(format!("{}: {e}", s.dir.display())),
             }
         }
@@ -747,37 +817,44 @@ impl Inner {
             .filter(|(_, s)| !s.doomed)
             .filter_map(|(n, s)| Some((n.clone(), s.first.as_ref()?.save())))
             .collect();
+        let count = all.iter().map(|(_, (_, count))| count).sum();
+        self.unsaved.store(count, Ordering::Relaxed);
+        self.saving.store(true, Ordering::Release);
         for (n, (sums, count)) in all {
+            // none: the earlier ones could not be read
             let Some(sums) = sums else {
-                self.unsaved.fetch_add(count, Ordering::Relaxed);
                 continue;
             };
             let dir = self.dir.join(&n);
             let new = dir.join("sums.new");
             let r = segment::create_dir(&dir)
-                .and_then(|()| std::fs::write(&new, &sums))
-                .and_then(|()| File::open(&new)?.sync_all())
-                .and_then(|()| std::fs::rename(&new, dir.join(SUMS)));
-            if r.is_err() {
-                self.unsaved.fetch_add(count, Ordering::Relaxed);
+                .and_then(|()| disk::write(&new, &sums))
+                .and_then(|()| disk::rename(&new, &dir.join(SUMS)));
+            if r.is_ok() {
+                self.unsaved.fetch_sub(count, Ordering::Relaxed);
             }
         }
     }
 
     /// The last sums of a deleted tenant are records by now.
     fn drop_sums(&self) {
-        let mut sources = lock(&self.sources);
-        for (n, s) in sources.iter_mut() {
-            let gone = matches!(s.gone, Some(Gone::Deleted(_))) && !s.closed && !s.doomed;
-            let written = s
-                .streams
-                .iter()
-                .all(|(n, s)| *n != FIRST || lock(&s.queue).is_empty());
-            if gone && written && s.first.as_ref().is_none_or(|f| f.is_done()) {
-                s.closed = match std::fs::remove_file(self.dir.join(n).join(SUMS)) {
-                    Err(e) => e.kind() == ErrorKind::NotFound,
-                    Ok(()) => true,
-                };
+        let written = |s: &SourceState| {
+            let first = s.streams.iter().filter(|(n, _)| *n == FIRST);
+            s.first.as_ref().is_none_or(|f| f.is_done())
+                && first.into_iter().all(|(_, s)| lock(&s.queue).is_empty())
+        };
+        let done: Vec<Source> = lock(&self.sources)
+            .iter()
+            .filter(|(_, s)| matches!(s.gone, Some(Gone::Deleted(_))))
+            .filter(|(_, s)| !s.closed && !s.doomed && written(s))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in done {
+            // else at the next look
+            if disk::remove(&self.dir.join(&n).join(SUMS)).is_ok() {
+                if let Some(s) = lock(&self.sources).get_mut(&n) {
+                    s.closed = true;
+                }
             }
         }
     }
@@ -799,6 +876,7 @@ impl Inner {
         if lock(&self.unlisted).is_some() {
             self.list_disk();
         }
+        self.read_marks();
         self.load_first();
         if now.is_none() {
             let sources = lock(&self.sources);
@@ -844,7 +922,7 @@ impl Inner {
         let mut writing = BTreeMap::new();
         loop {
             let stop = {
-                let s = lock(&self.wake.state);
+                let s = guard(&self.wake.state);
                 let (mut s, _) = self
                     .wake
                     .changed
@@ -885,6 +963,8 @@ impl Records {
             kept: Mutex::default(),
             lost_before: AtomicU64::new(0),
             unsaved: AtomicU64::new(0),
+            saving: false.into(),
+            notes: Mutex::default(),
             deleted_unlisted: Mutex::default(),
         });
         let gateway = inner.make(GATEWAY, None, true);
@@ -913,6 +993,7 @@ impl Records {
         let known = sources
             .iter()
             .filter(|(_, s)| s.tenant.as_deref() == Some(name) && !s.doomed)
+            .filter(|(_, s)| s.unread.is_none())
             .find(|(_, s)| !matches!(s.gone, Some(Gone::Deleted(_))))
             .map(|(n, _)| n.clone());
         let source = known.unwrap_or_else(|| format!("tenant/{name}.{}", new_id()));
@@ -956,6 +1037,7 @@ impl Records {
             let this = s.tenant.as_deref() == Some(name);
             if this && !matches!(s.gone, Some(Gone::Deleted(_))) {
                 s.gone = Some(Gone::Deleted(at));
+                s.unread = None;
                 if let Some(f) = &s.first {
                     f.close();
                 }
@@ -996,7 +1078,7 @@ impl Records {
             for (stream, s) in &st.streams {
                 let lost = lock(&s.queue).lost_in_all;
                 let unread = st.first.as_ref().filter(|_| *stream == FIRST);
-                let unread = unread.and_then(|f| f.why_unread());
+                let unread = unread.and_then(|f| f.why_unread().or_else(|| st.unread.clone()));
                 let i = lock(&s.index);
                 out.push(Listed {
                     source: source.clone(),
@@ -1055,20 +1137,33 @@ impl Records {
         Some(read::page(&s.dir, &segs, after, limit))
     }
 
-    /// Records that are not on the disk yet, lost ones of which nothing on it says so, and sums
-    /// that could not be saved.
+    /// What the service is to say in its log. Each is given once.
+    pub fn notes(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.inner.notes))
+    }
+
+    /// Rules of which the sums would be lost if the service ended now.
+    pub fn unsaved_sums(&self) -> u64 {
+        if self.inner.saving.load(Ordering::Acquire) {
+            return self.inner.unsaved.load(Ordering::Relaxed);
+        }
+        let sources = lock(&self.inner.sources);
+        let first = sources.values().filter_map(|s| s.first.as_ref());
+        first.map(|f| f.changed()).sum()
+    }
+
+    /// Records that are not on the disk yet, and lost ones of which nothing on it says so.
     pub fn waiting(&self) -> u64 {
         let sources = lock(&self.inner.sources);
         let first = sources.values().filter_map(|s| s.first.as_ref());
         let queued = sources.values().flat_map(|s| &s.streams);
-        self.inner.unsaved.load(Ordering::Relaxed)
-            + first.map(|f| f.waiting()).sum::<u64>()
+        first.map(|f| f.waiting()).sum::<u64>()
             + queued.map(|(_, s)| lock(&s.queue).waiting()).sum::<u64>()
     }
 
     /// Writes what waits and stops writing; waits at most `max` for that. True if it was done.
     pub fn finish(&self, max: Duration) -> bool {
-        let mut s = lock(&self.inner.wake.state);
+        let mut s = guard(&self.inner.wake.state);
         s.stop = true;
         self.inner.wake.changed.notify_all();
         let (s, _) = self
@@ -1095,6 +1190,7 @@ impl Index {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::disk::tests::HANGS;
     use crate::{Target, Verdict};
     use std::io::Read;
     use std::sync::atomic::AtomicU32;
@@ -1612,6 +1708,136 @@ mod tests {
         assert!(listed(&r, "tenant/a", "conn").deleted);
         r.tenant("a");
         assert_ne!(source(&r, "tenant/a"), old);
+    }
+
+    fn hang(p: &Path, yes: bool) {
+        let mut h = guard(&HANGS);
+        h.retain(|h| h != p);
+        if yes {
+            h.push(p.into());
+        }
+    }
+
+    /// Asks for the state on another thread, which a lock that is not given back would hold up.
+    fn answers(r: &Records) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = r.clone();
+        std::thread::spawn(move || {
+            r.health();
+            r.waiting();
+            r.deleted("nobody");
+            let _ = tx.send(r.unsaved_sums());
+        });
+        rx.recv_timeout(Duration::from_secs(1)).is_ok()
+    }
+
+    #[test]
+    fn a_file_that_does_not_go_away_holds_up_nobody() {
+        let d = Dir::new();
+        let r = open(&d);
+        r.tenant("a").first.add("*.w", 1, 1, 5, 5);
+        say(&r.tenant("b").conn, 1);
+        until("written", || listed(&r, "tenant/b", "conn").newest == 1);
+        for (n, file) in [("a", SUMS), ("b", DELETED)] {
+            let p = d.0.join(source(&r, &format!("tenant/{n}"))).join(file);
+            hang(&p, true);
+            r.deleted(n);
+            until("hangs", || r.health().error.is_some());
+            assert!(answers(&r), "{file}");
+            hang(&p, false);
+            until("goes on", || r.health().error.is_none());
+        }
+        assert!(r.finish(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn sums_that_are_not_saved_in_time_are_counted() {
+        let d = Dir::new();
+        let r = open(&d);
+        let t = r.tenant("a");
+        t.first.add("*.w", 1, 1, 5, 5);
+        t.first.add("x.example", 1, 1, 5, 5);
+        r.tenant("b").first.add("*.w", 1, 1, 5, 5);
+        let new = d.0.join(source(&r, "tenant/a")).join("sums.new");
+        hang(&new, true);
+        assert!(!r.finish(Duration::from_secs(1)));
+        assert!((2..=3).contains(&r.unsaved_sums()), "{}", r.unsaved_sums());
+        hang(&new, false);
+        until("saved", || r.unsaved_sums() == 0);
+        assert!(r.finish(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn sums_that_do_not_read_are_said_once() {
+        let d = Dir::new();
+        let r = open(&d);
+        r.tenant("a").first.add("*.w", 1, 1, 70_000, 5);
+        assert!(r.finish(Duration::from_secs(10)));
+        assert!(r.notes().is_empty());
+        let f = d.tenants("a").remove(0).join(SUMS);
+        for bad in ["", "[[\"*.w\",1", "{}"] {
+            std::fs::write(&f, bad).unwrap();
+            let r = open(&d);
+            let t = r.tenant("a");
+            until("loaded", || t.first.is_loaded());
+            // the note is there a moment after
+            until("said", || !guard(&r.inner.notes).is_empty());
+            let notes = r.notes();
+            assert!(
+                notes.len() == 1 && notes[0].contains("/sums does not read"),
+                "{notes:?}"
+            );
+            t.first.add("*.w", 1, 1, 5, 5);
+            assert!(r.finish(Duration::from_secs(10)));
+            assert!(r.notes().is_empty());
+        }
+        let r = open(&d);
+        r.tenant("a");
+        r.deleted("a");
+        assert!(r.finish(Duration::from_secs(10)));
+        let last = rules_of(&r, "tenant/a", "*.w").pop().unwrap();
+        // the last record, and what came in the last of the three runs
+        assert_eq!(last["sent"], 70_005);
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_read_is_not_taken_for_none() {
+        for deleted in [true, false] {
+            let d = Dir::new();
+            let r = open(&d);
+            say(&r.tenant("a").conn, 1);
+            if deleted {
+                r.deleted("a");
+            }
+            assert!(r.finish(Duration::from_secs(10)));
+            let old = source(&r, "tenant/a");
+            // a directory cannot be read, not even by root
+            let (mark, aside) = (d.0.join(&old).join(DELETED), d.0.join("aside"));
+            if deleted {
+                std::fs::rename(&mark, &aside).unwrap();
+            }
+            std::fs::create_dir(&mark).unwrap();
+            let r = open(&d);
+            assert!(r.health().error.is_some_and(|e| e.contains("/deleted: ")));
+            say(&r.tenant("a").conn, 1);
+            let new = source(&r, "tenant/a");
+            assert_ne!(new, old);
+            std::fs::remove_dir(&mark).unwrap();
+            if deleted {
+                std::fs::rename(&aside, &mark).unwrap();
+            }
+            until("read", || r.health().error.is_none());
+            // one of the name is there: the earlier one is over either way
+            assert!(
+                r.list()
+                    .iter()
+                    .filter(|l| l.source == old)
+                    .all(|l| l.deleted)
+            );
+            assert_eq!(source(&r, "tenant/a"), new);
+            assert!(r.finish(Duration::from_secs(10)));
+            assert!(d.0.join(&old).join(DELETED).is_file());
+        }
     }
 
     #[test]

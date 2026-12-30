@@ -195,7 +195,9 @@ GET /v1/records/tenant/sandbox/conn?after=5&limit=100
   stay under theirs. `tenant/<name>` means the one that is there, or else the last one. To read on,
   use the `source` of the answer. A restart, or a stop without deleting, does not change it. After a
   restart, `DELETE` also ends the source of a tenant that was not created again, even if it answers
-  404 because nothing else is left of it.
+  404 because nothing else is left of it. With `mode: standalone`, a tenant taken out of the file
+  while the service is stopped is not known as deleted: if the name comes back, it goes on in the
+  old streams.
 - `next` is what to send as `after` for the page that follows, `null` on the last one. A page has
   at most 1000 records (100 without `limit`) and 1 MiB. Four are read at a time; more get 503.
 - `seq` goes on across restarts and is used once in a source; order by it, not by the time. An

@@ -29,11 +29,13 @@ fn first_of(name: &str) -> Option<u64> {
 }
 
 pub fn create_dir(dir: &Path) -> io::Result<()> {
+    crate::disk::asks(dir);
     DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
 /// For adding at the end; it has to be a new one if `new`.
 pub fn open(dir: &Path, first: u64, new: bool) -> io::Result<File> {
+    crate::disk::asks(dir);
     OpenOptions::new()
         .append(true)
         .create_new(new)
@@ -43,6 +45,7 @@ pub fn open(dir: &Path, first: u64, new: bool) -> io::Result<File> {
 
 /// Adds `buf` at the end, on the disk itself if `sync`. What a failure leaves of it is still there.
 pub fn append(f: &mut File, buf: &[u8], sync: bool) -> io::Result<()> {
+    crate::disk::asks(Path::new("a segment"));
     #[cfg(test)]
     faults::before_append(f, buf)?;
     f.write_all(buf)?;
@@ -103,7 +106,7 @@ pub fn record(line: &[u8], s: Segment, from: u64) -> Option<(u64, Value)> {
 /// The segments there are, oldest first, and the number of the next record. What a crash left of
 /// a last line is cut off, so that the next line does not become a part of it.
 pub fn scan(dir: &Path) -> io::Result<(Vec<Segment>, u64)> {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::disk::list(dir) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), 1)),
         r => r?,
     };

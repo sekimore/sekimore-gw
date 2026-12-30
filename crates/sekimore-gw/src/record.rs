@@ -347,11 +347,18 @@ impl Drop for Conn {
     }
 }
 
+pub fn say_notes(r: &Records) {
+    for n in r.notes() {
+        warning!("records: {}", one_line(&n));
+    }
+}
+
 /// Says in the log when records begin not to be written, and when they are again: what is lost
 /// meanwhile is known in memory only.
 pub async fn watch_disk(state: Arc<State>) {
     let mut failing = None;
     loop {
+        say_notes(&state.records);
         let h = state.records.health();
         match (&h.error, failing) {
             (Some(e), None) => {

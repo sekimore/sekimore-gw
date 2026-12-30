@@ -20,6 +20,7 @@
 //! recorded: a record that finds no room, or no disk, is counted, and the count is itself a
 //! record (`lost`) as soon as one can be written.
 
+mod disk;
 mod first;
 mod queue;
 mod read;

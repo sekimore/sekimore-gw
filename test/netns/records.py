@@ -512,6 +512,30 @@ c.done("after a restart a tenant is deleted, with its namespace (200) and withou
 gw.terminate()
 gw.wait()
 
+# --- the service stops while `ip` hangs in a create
+c = Checks("records.stop-hung")
+IP, HUNG = shutil.which("ip"), OUT + "/hung-ip"
+with open(HUNG, "w") as f:
+    f.write("#!/bin/sh\nexec sleep 20\n")
+os.chmod(HUNG, 0o755)
+gw = start()
+subprocess.run(["mount", "--bind", HUNG, IP], check=True)
+x = socket.socket(socket.AF_UNIX)
+x.connect(SOCK)
+put = json.dumps(bad).encode()
+x.sendall(b"PUT /v1/tenants/zz HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(put) + put)
+c("it hangs", until(lambda: "zz" in tenants()), True)
+time.sleep(0.3)
+t1 = time.time()
+gw.terminate()
+c("exit", gw.wait(), 0)
+took = time.time() - t1
+c("in time", took, lambda t: t < 4)
+subprocess.run(["umount", IP], check=True)
+x.close()
+c("last record", lines(DIR + "/gateway/manage")[-1]["event"], "service stopping")
+c.done("a create in which `ip` hangs for 20 s: the service stops in %.1f s, and its stop is recorded" % took)
+
 # --- a full disk
 c = Checks("records.disk-full")
 SMALL = "/mnt/small"

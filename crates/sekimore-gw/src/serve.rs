@@ -136,7 +136,7 @@ pub fn run(config_path: PathBuf) -> i32 {
             return 1;
         }
     };
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         let state = Arc::new(State {
             config_path,
             mode: config.mode,
@@ -223,15 +223,21 @@ pub fn run(config_path: PathBuf) -> i32 {
             "service stopping",
             || json!({"still_open": open}),
         );
-        let _ = tokio::task::spawn_blocking(move || r.finish(FINISH)).await;
-        let left = state.records.waiting();
-        if left > 0 || open > 0 {
+        let done = tokio::task::spawn_blocking(move || r.finish(FINISH)).await;
+        let done = matches!(done, Ok(true));
+        record::say_notes(&state.records);
+        let (left, sums) = (state.records.waiting(), state.records.unsaved_sums());
+        if !done || left > 0 || sums > 0 || open > 0 {
             warning!(
-                "stopped with {left} records not written, and {open} connections and questions whose end is not recorded"
+                "stopped {}with {left} records not written, the sums of {sums} rules not saved, and {open} connections and questions whose end is not recorded",
+                if done { "" } else { "before the disk was done, " }
             );
         }
         0
-    })
+    });
+    // what hangs (`ip`, the disk) is left behind: everything that can be written is
+    rt.shutdown_background();
+    code
 }
 
 impl State {

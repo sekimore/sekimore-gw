@@ -35,7 +35,9 @@ pub fn page(dir: &Path, segs: &[Segment], after: u64, limit: usize) -> io::Resul
     let mut damaged = 0;
     for s in segs.get(from..).unwrap_or_default() {
         let mut b = Vec::new();
-        match File::open(path(dir, s.first)) {
+        let segment = path(dir, s.first);
+        crate::disk::asks(&segment);
+        match File::open(segment) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             f => f?.take(s.len).read_to_end(&mut b)?,
         };
