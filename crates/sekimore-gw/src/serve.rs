@@ -8,8 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sekimore_gw_approval::Key;
 use sekimore_gw_config::{Config, Mode, Tenant};
-use sekimore_gw_core::AddressFilter;
+use sekimore_gw_core::{AddressFilter, HandlerKind};
 use sekimore_gw_dns::upstream::{Resolver, resolv_conf_servers};
+use sekimore_gw_forge_http::Room;
 use sekimore_gw_net::netns;
 use sekimore_gw_records::Kind;
 use serde_json::json;
@@ -107,11 +108,42 @@ fn say_no_key(c: &Config) {
 fn upstream_tls(c: &Config) -> UpstreamTls {
     let r = sekimore_gw_egress::tls::client(Path::new(sekimore_gw_egress::tls::SYSTEM_ROOTS));
     if let Err(e) = &r {
-        if c.tenants.iter().any(|t| !t.domain_handlers.is_empty()) {
-            warning!("names with a handler cannot be reached: {e}");
+        if c.tenants
+            .iter()
+            .any(|t| !t.domain_handlers.is_empty() || !t.forges.is_empty())
+        {
+            warning!("names with a handler or a forge cannot be reached: {e}");
         }
     }
     r
+}
+
+/// The memory of the machine in bytes, or what the service is limited to if that is less. 0 when it
+/// cannot be read, which gives the least bound there is.
+fn machine_memory() -> u64 {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let group = read("/proc/self/cgroup");
+    let group = group.lines().find_map(|l| l.strip_prefix("0::"));
+    let limit = |g: &str| read(&format!("/sys/fs/cgroup{g}/memory.max"));
+    memory_of(
+        &read("/proc/meminfo"),
+        &group.map(limit).unwrap_or_default(),
+    )
+}
+
+fn memory_of(meminfo: &str, limit: &str) -> u64 {
+    let total = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"));
+    let kib = total.and_then(|t| t.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    let all = kib.unwrap_or_default().saturating_mul(1024);
+    // "max" when there is none
+    limit.trim().parse().map_or(all, |l: u64| l.min(all))
+}
+
+/// The handlers without those that the hosts of forges have by themselves.
+fn written(r: &TenantRules) -> BTreeMap<String, HandlerKind> {
+    let mut all = r.handlers.clone();
+    all.retain(|_, k| *k != HandlerKind::Forge);
+    all
 }
 
 fn upstream_servers(c: &Config) -> Vec<std::net::Ipv4Addr> {
@@ -140,6 +172,10 @@ pub fn run(config_path: PathBuf) -> i32 {
         return 2;
     }
     let memory = crate::secrets::Memory::new();
+    let room = match config.forge_memory_mib {
+        Some(mib) => Room::new(usize::try_from(mib << 20).unwrap_or(usize::MAX)),
+        None => Room::of_machine(machine_memory()),
+    };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -177,6 +213,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 memory,
                 logins: Arc::default(),
                 signer: crate::signing::Signer::start(&config.api_socket),
+                room,
             }),
             records,
             records_config: config.records.clone(),
@@ -592,7 +629,7 @@ async fn reload(state: &Arc<State>) {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
                     let now = rt.rules();
                     if now.set != t.rule_set()
-                        || now.handlers != t.domain_handlers
+                        || written(&now) != t.domain_handlers
                         || now.forges != t.forges
                         || now.git_signing != t.git_signing
                     {
@@ -672,4 +709,23 @@ fn notify(msg: &str) {
     } else {
         sock.send_to(msg.as_bytes(), &path)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_is_the_machines_or_what_the_group_may_have() {
+        let info = "MemFree:  1 kB\nMemTotal:        2048 kB\nBuffers: 9 kB\n";
+        for (limit, bytes) in [
+            ("", 2 << 20),
+            ("max\n", 2 << 20),
+            ("1048576\n", 1 << 20),
+            ("99999999999\n", 2 << 20),
+        ] {
+            assert_eq!(memory_of(info, limit), bytes, "{limit:?}");
+        }
+        assert_eq!(memory_of("", "max"), 0);
+    }
 }

@@ -13,6 +13,7 @@ use sekimore_gw_config::is_tenant_name;
 use sekimore_gw_config::yaml::one_line;
 use sekimore_gw_core::{HandlerKind, normalize_host};
 use sekimore_gw_egress::judge::Kind as Way;
+use sekimore_gw_handler::Refusal;
 use sekimore_gw_net::netns;
 use sekimore_gw_records::{Kind, Limits, Records, Stream, Target, Tenant, Verdict};
 use serde_json::{Map, Value, json};
@@ -420,8 +421,16 @@ impl Requests {
 
     /// Not permitted. If the handler said so in the middle of the body, a part of it has left:
     /// then a `request` is before this.
-    pub fn refuse(&self, why: &str) {
-        self.push(Kind::Refused, "request refused", "reason", why);
+    pub fn refuse(&self, r: &Refusal) {
+        self.streams
+            .conn
+            .push(Kind::Refused, "request refused", || {
+                let mut m = self.fields.clone();
+                m.insert("reason".into(), text(&r.why).into());
+                let asked = r.asked.iter().flat_map(|a| a.fields());
+                m.extend(asked.map(|(k, v)| (k.into(), text(v).into())));
+                m.into()
+            });
     }
 
     /// Permitted, and there is no response.

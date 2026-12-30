@@ -23,7 +23,7 @@ mod git;
 mod room;
 mod stream;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HOST};
@@ -32,10 +32,11 @@ use http_body_util::BodyExt;
 use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::relay::Relay;
 use sekimore_gw_handler::{
-    Auth, Body, Handler, Judging, Outgoing, Refusal, SendError, Upstream, Verdict,
+    self as handler, Auth, Body, Handler, Judging, Outgoing, Refusal, SendError, Upstream, Verdict,
 };
 use tokio::sync::Semaphore;
 
+pub use describe::service;
 pub use room::Room;
 use room::{Held, ZoneRoom};
 
@@ -46,32 +47,42 @@ const REFS: usize = 2;
 /// Calls of the API at once.
 const CALLS: usize = 8;
 
-/// One for each tenant: a tenant that uses up its turns waits for itself and nobody else.
+/// The handler of one forge for one tenant. It keeps nothing: one can be made for each request.
 pub struct ForgeHandler {
     relay: Arc<Relay>,
     turns: Arc<Turns>,
 }
 
-struct Turns {
+/// One for each tenant, whatever forges it has and however often its rules change: a tenant that
+/// uses up its turns waits for itself and nobody else.
+pub struct Turns {
     room: Arc<ZoneRoom>,
     pushes: Semaphore,
     refs: Semaphore,
     calls: Semaphore,
 }
 
-impl ForgeHandler {
-    /// `room` is the same for all tenants.
-    pub fn new(relay: Arc<Relay>, room: Arc<Room>) -> Self {
-        let turns = Turns {
+impl Turns {
+    /// `room` is the same for all tenants. A tenant without a forge needs none of this, and would
+    /// take from the part of the others.
+    pub fn new(room: Arc<Room>) -> Arc<Self> {
+        Arc::new(Turns {
             room: ZoneRoom::new(room),
             refs: Semaphore::new(REFS),
             pushes: Semaphore::new(PUSHES),
             calls: Semaphore::new(CALLS),
-        };
-        ForgeHandler {
-            relay,
-            turns: Arc::new(turns),
-        }
+        })
+    }
+}
+
+impl ForgeHandler {
+    /// For a tenant with this forge only.
+    pub fn new(relay: Arc<Relay>, room: Arc<Room>) -> Self {
+        Self::of(relay, Turns::new(room))
+    }
+
+    pub fn of(relay: Arc<Relay>, turns: Arc<Turns>) -> Self {
+        ForgeHandler { relay, turns }
     }
 }
 
@@ -88,15 +99,24 @@ impl Handler for ForgeHandler {
             up,
         };
         Box::pin(async move {
+            let asked = OnceLock::new();
             let done = if is_api {
-                api::judge(&ask, request).await
+                api::judge(&ask, request, &asked).await
             } else if is_git {
-                git::judge(&ask, request).await
+                git::judge(&ask, request, &asked).await
             } else {
                 let why = "this is no host of the forge in the approved rules";
                 Err(Refusal::new(StatusCode::MISDIRECTED_REQUEST, why))
             };
-            done.unwrap_or_else(Verdict::Refuse)
+            done.unwrap_or_else(|mut r| {
+                r.asked = asked.into_inner().map(|a| {
+                    Box::new(handler::Asked {
+                        operation: a.operation.map(Into::into),
+                        subject: a.subject,
+                    })
+                });
+                Verdict::Refuse(r)
+            })
         })
     }
 
@@ -230,19 +250,25 @@ fn status(d: &Denied) -> StatusCode {
     }
 }
 
-/// Nothing was sent, because the credential is missing. What the gateway knows of the reason is
-/// for the record; in the zone it always comes to the same.
-fn sign_in(relay: &Relay) -> String {
-    format!(
-        "the person has to sign in to {} first. {}",
-        relay.host,
-        sekimore_gw_forge::api::ASK
-    )
+/// Nothing was sent, because there is no credential: what the person can do about it. What the
+/// gateway knows of the reason besides is for the record.
+fn no_credential(relay: &Relay, e: &SendError) -> String {
+    let host = &relay.host;
+    match e {
+        SendError::NotInRules(_) => format!(
+            "the approved rules have no secret for {host}, so nothing was sent, and signing in does not help. The person has to name one in `secrets` of the project's config.yml and approve that (with `mode: standalone` the gateway has no secrets). {}",
+            sekimore_gw_forge::api::ASK
+        ),
+        _ => format!(
+            "the person has to sign in to {host} first. {}",
+            sekimore_gw_forge::api::ASK
+        ),
+    }
 }
 
 fn status_of(e: &SendError) -> StatusCode {
     match e {
-        SendError::NoCredential(_) => StatusCode::FORBIDDEN,
+        SendError::NoCredential(_) | SendError::NotInRules(_) => StatusCode::FORBIDDEN,
         SendError::Failed(_) => StatusCode::BAD_GATEWAY,
     }
 }

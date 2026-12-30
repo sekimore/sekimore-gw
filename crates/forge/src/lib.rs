@@ -18,6 +18,7 @@
 
 pub mod advert;
 pub mod api;
+mod asked;
 pub mod git_http;
 pub mod object;
 pub mod oid;
@@ -29,5 +30,6 @@ pub mod relay;
 pub mod rules;
 pub mod sshsig;
 
+pub use asked::Asked;
 pub use oid::Oid;
 pub use rules::Denied;

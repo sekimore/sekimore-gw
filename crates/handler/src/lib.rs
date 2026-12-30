@@ -16,7 +16,8 @@
 //!   `Upstream` and may write the answer itself. It never sees a credential on its way: it says
 //!   that a request is to have one, and the gateway adds it if the rules tie it to that host.
 //! - `operation` and `why` are recorded. They name what was asked for in the words of the
-//!   rules (`git-fetch`), never a path, a query, a header or a part of a body.
+//!   rules (`git-fetch`), never a path, a query, a header or a part of a body. A refusal also has
+//!   the repository or board that was asked for.
 
 mod builtin;
 pub mod target;
@@ -94,12 +95,15 @@ pub enum Auth {
 pub enum SendError {
     /// Nothing was sent: there is no such credential, or it is not for this host
     NoCredential(String),
+    /// Nothing was sent: the rules have no credential for this host, whoever signs in
+    NotInRules(String),
     Failed(String),
 }
 
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (SendError::NoCredential(why) | SendError::Failed(why)) = self;
+        let (SendError::NoCredential(why) | SendError::NotInRules(why) | SendError::Failed(why)) =
+            self;
         f.write_str(why)
     }
 }
@@ -126,11 +130,34 @@ pub struct Forward {
     pub request: Request<Body>,
 }
 
+/// What a refused request asked for.
+#[derive(Debug, Default)]
+pub struct Asked {
+    /// By its name in the rules, if it is one the handler knows
+    pub operation: Option<Cow<'static, str>>,
+    /// A repository or a board. One the rules do not name is the zone's own word: a handler gives
+    /// it only where it has the form of such a name, and not long
+    pub subject: Option<String>,
+}
+
+impl Asked {
+    /// The names and values for a record.
+    pub fn fields(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let all = [
+            ("operation", self.operation.as_deref()),
+            ("subject", self.subject.as_deref()),
+        ];
+        all.into_iter().filter_map(|(k, v)| Some((k, v?)))
+    }
+}
+
 /// Why a request does not go upstream, and what its client is told.
 #[derive(Debug)]
 pub struct Refusal {
     /// For the record
-    pub why: String,
+    pub why: Box<str>,
+    /// For the record
+    pub asked: Option<Box<Asked>>,
     pub response: Response<Bytes>,
 }
 
@@ -144,7 +171,11 @@ impl Refusal {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("text/plain; charset=utf-8"),
         );
-        Refusal { why, response }
+        Refusal {
+            why: why.into(),
+            asked: None,
+            response,
+        }
     }
 
     /// 403: understood, and not permitted.

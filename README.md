@@ -73,7 +73,7 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
 - The certificate of the CA does not limit it to these names, and it is valid for 10 years. A zone that
   trusts it trusts whatever the gateway answers for. Put it only into the zone it is for.
 - The names are exact, in lower case, and have to be in `allow_domains` as well. They are not reachable
-  over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers` yet.
+  over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers`.
 - The real server's certificate is checked against `/etc/ssl/certs/ca-certificates.crt`, read at start
   and on reload. If it is not good, nothing is sent and the client gets 502 with the reason.
 - HTTP/1.1 only. Bodies are streamed both ways, whatever their size. WebSocket and other upgrades do not
@@ -86,12 +86,51 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
   `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL`, also with `_` for `-`.
 - The log has at most 20 lines a second for a tenant's requests (100 at once), and as many for refused
   ones. The next line says how many were left out, or one of its own when it has been quiet for a second.
-- The handler for git and the API of a forge is not wired in yet. Its rules are the key `forges`, in a
-  tenant of the file or in a project's `config.yml`; both are read and checked, and then refused, as
-  nothing would keep them. What a client sends it is in
-  [crates/forge-http/API.md](crates/forge-http/API.md).
+- The hosts in `forges` have a handler of their own: see [forges](#forges).
 - A handler is a Rust type in [crates/handler](crates/handler/src/lib.rs): a request in, a refusal or
   the request to send out.
+
+## Forges
+
+git and the API of GitHub, held to what the approved rules permit. The zone has no token: the gateway
+adds the one of the person to what it let through. In a project's `config.yml`, with `mode: managed`:
+
+```yaml
+allow_domains: [github.com, api.github.com]
+forges:
+  - host: github.com
+    log_hosts: [.blob.core.windows.net]      # where GitHub keeps the logs of jobs
+    permissions: { allow: [pr:read, pr:create, ci:read, issue:read] }
+    repos: [{ name: org/app, mode: read-write, push: ["me/*"], bases: [main] }]
+    boards: [{ name: orgs/org/projects/3, permissions: { allow: [project:read] } }]
+secrets:
+  github: { to: [github.com, api.github.com], as: forge, zone: sandbox }
+```
+
+- **What the rules do not name is refused**, and nothing of it is sent: other repositories, other calls of
+  the API, GraphQL of the client's own. The keys are described in
+  [crates/forge/src/rules.rs](crates/forge/src/rules.rs).
+- In the zone git works as usual, also with addresses like `git@github.com:org/app.git`. A refused push says
+  why, in git's own words. The command `sekimore github` from the bundle does the rest; other clients find
+  the calls in [crates/forge-http/API.md](crates/forge-http/API.md).
+- Both hosts are judged or both are closed. If the ceiling or `trusted.remove` cuts one, the other goes too.
+- The file `services.json` of the bundle names the first forge only.
+- With `mode: standalone` a tenant can have `forges` as well, but there are no secrets there, so every
+  request to the forge is refused, and the answer says so.
+- **Memory.** What the handlers hold and work on has a limit for all zones together: 35 % of the
+  machine's memory (or of what the service is limited to), at least 256 MiB and at most 1 GiB.
+  `forge_memory_mib` in `gateway.yml` sets another one between these, from the next start. One zone gets
+  half of it at most, and each has a part that others cannot take. A call that finds no room gets `busy`
+  and can be sent again; one that can never fit gets `too_large`.
+- **Clones are outside that limit**, as they are passed on and not kept: up to 512 at once in a zone, like
+  all connections. 510 that nobody reads took up to 370 MiB, measured in one zone. With two zones, and
+  35 % for the rest, 2 GiB for the gateway is enough and not much more than that.
+- Not tested with the real GitHub yet, only with a small server that plays it. This does it, with one
+  sign-in, in two new private repositories (Docker is all it needs):
+
+```
+test/accept/github.sh
+```
 
 ## The bundle for a zone's container
 
@@ -182,8 +221,7 @@ the container: `sekimore github pr list`. It is **for the evaluation** and only 
   in the output of `pr status`, not in its exit code.
 
 The package has it as a static program for any container of the same processor, in
-`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle's
-`services.json` names no service yet.
+`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it.
 
 ## Managed mode
 
@@ -432,7 +470,7 @@ secrets:
   only to what the handler of that forge sends for a permitted operation. The line a person approves says so. It goes to the git and API hosts in
   `forges`, never to `log_hosts` or a name below them, and redirects are not followed. The hosts of GitHub
   are refused in any other way. Another forge that is not in `forges` is not recognized: do not put a
-  token for one here. (`forges` is refused in this version until its handler is wired in.)
+  token for one here.
 - What the zone sends as `Authorization`, or in the header the secret goes into, is dropped. So are `Range` and
   `Accept-Encoding`.
 - **The response is searched for the value**, headers as well: as it is, in base64 and in hexadecimal, also
@@ -630,7 +668,7 @@ What each tenant did, and what was done to the tenants, as numbered JSON lines u
 | Stream | |
 |---|---|
 | `tenant/<name>/dns` | names asked for, the answer and why; `forwarded` if an upstream was asked |
-| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. When the handler asks the forge itself: `send` before the first packet and `sent` at the end, with the operation, the host, what in `forges` it is about, the name of the secret, the status, the bytes and what went wrong; and `request answered` with the status and bytes the zone got. `signature` for each one asked for (above) |
+| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. A refusal by the handler of a forge has the operation, if it is one the gateway knows, and the repository or board that was asked for: also one that is not in the rules, if it has the form of such a name, cut to 140 characters. When the handler asks the forge itself: `send` before the first packet and `sent` at the end, with the operation, the host, what in `forges` it is about, the name of the secret, the status, the bytes and what went wrong; and `request answered` with the status and bytes the zone got. `signature` for each one asked for (above) |
 | `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
 | `tenant/<name>/first` | where it went and what it was refused, each once (below) |
 | `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and stops of the service |
@@ -661,7 +699,7 @@ GET /v1/records/tenant/sandbox/conn?after=5&limit=100
 - `seq` goes on across restarts and is used once in a source; order by it, not by the time. An
   `after` above the newest record gets 409: what you read before is not of this stream.
   `start` marks a new making of the tenant, with its `instance`.
-- Not recorded: HTTP paths, queries, headers and bodies, and the text of rule documents. A `Host`
+- Not recorded, but for those names: HTTP paths, queries, headers and bodies, and the text of rule documents. A `Host`
   with more in it than a name is recorded as `null`. All text is printable ASCII, the rest escaped.
 - Recording never holds up traffic or decides about it. What is over the rate of a stream, or finds
   the disk full or not answering, is left out and counted: in `lost`, in the status, and by a

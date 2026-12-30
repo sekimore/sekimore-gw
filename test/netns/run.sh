@@ -470,6 +470,8 @@ python3 "$here/bundle.py" "$OUT" "$LOG" || fails=$((fails + 1))
 python3 "$here/records.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- signing.*: git in a zone signing with a key of an ssh-agent outside
 python3 "$here/signing.py" "$OUT" "$LOG" || fails=$((fails + 1))
+# --- forge.*: git and the API of a forge, judged, with the token of the person
+python3 "$here/relay.py" "$OUT" "$LOG" || fails=$((fails + 1))
 
 pkill -f 'sekimore-gw serve'
 {

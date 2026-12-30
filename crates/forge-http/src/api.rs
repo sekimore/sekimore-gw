@@ -1,19 +1,20 @@
 //! The forge's API: each call is an [`Exchange`], whose steps are sent from here.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, LINK, LOCATION, RETRY_AFTER};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step, size};
+use sekimore_gw_forge::{Asked, Denied};
 use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
-use serde_json::json;
+use serde_json::{Map, json};
 
 use crate::describe::{self, PROTOCOL, PROTOCOL_HEADER, Path};
 use crate::stream::kept;
-use crate::{Ask, Unread, collect, request, response, sign_in, status, status_of};
+use crate::{Ask, Unread, collect, no_credential, request, response, status, status_of};
 
 /// What the zone sends in one call.
 const MAX_BODY: usize = 1 << 20;
@@ -49,23 +50,38 @@ fn denied(d: Denied) -> Refusal {
 
 fn failed(ask: &Ask, e: &SendError) -> Refusal {
     match e {
-        SendError::NoCredential(_) => no(status_of(e), "no_credential", &sign_in(&ask.relay)),
+        SendError::NoCredential(_) | SendError::NotInRules(_) => {
+            no(status_of(e), "no_credential", &no_credential(&ask.relay, e))
+        }
         SendError::Failed(why) => no(status_of(e), "failed", why),
     }
 }
 
-pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
+pub async fn judge(
+    ask: &Ask,
+    r: Request<Body>,
+    asked: &OnceLock<Asked>,
+) -> Result<Verdict, Refusal> {
     let writing = AtomicBool::new(false);
     let slow = |_| {
         let s = StatusCode::GATEWAY_TIMEOUT;
         lost(&writing, no(s, "failed", "the forge takes too long"))
     };
+    let rules = &ask.relay.forge;
+    let first = match Path::read(r.uri().path()) {
+        Some(Path::Call(name)) => Asked::by_name(rules, name, &Map::new()),
+        Some(_) => Asked::default(),
+        None => Asked::by_path(rules, r.method().as_str(), r.uri().path()),
+    };
     // a call holds its request and the forge's reply in memory
     let one = async {
         let _turn = ask.turns.calls.acquire().await;
-        call(ask, r, &writing).await
+        call(ask, r, &writing, asked).await
     };
-    tokio::time::timeout(MAX_TIME, one).await.map_err(slow)?
+    let done = tokio::time::timeout(MAX_TIME, one).await;
+    let done = done.map_err(slow).and_then(|done| done);
+    // what an operation called by its name is about is only in the body, which may not have been read
+    done.inspect_err(|_| drop(asked.set(first)))
 }
 
 /// A failure on the way, or that nobody knows what became of a change.
@@ -77,7 +93,12 @@ fn lost(writing: &AtomicBool, r: Refusal) -> Refusal {
     r
 }
 
-async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdict, Refusal> {
+async fn call(
+    ask: &Ask,
+    r: Request<Body>,
+    writing: &AtomicBool,
+    asked: &OnceLock<Asked>,
+) -> Result<Verdict, Refusal> {
     if r.headers().contains_key(CONTENT_ENCODING) {
         let s = StatusCode::UNSUPPORTED_MEDIA_TYPE;
         return Err(no(s, "bad_request", "an encoded body is not read"));
@@ -148,9 +169,15 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
             }
         };
         let rules = rules.clone();
-        let read = move || Ok(Exchange::named(&rules, &name, &describe::args(&body)?));
+        let read = move || {
+            let args = describe::args(&body)?;
+            let asked = Asked::by_name(&rules, &name, &args);
+            Ok((asked, Exchange::named(&rules, &name, &args)))
+        };
         let read = held.work(0, read).await.map_err(denied)?;
-        read.map_err(bad)?
+        let (what, read) = read.map_err(bad)?;
+        asked.get_or_init(|| what);
+        read
     } else {
         let target = head.uri.path_and_query().map_or("/", |p| p.as_str());
         let (rules, method, target) = (rules.clone(), method.to_string(), target.to_string());
@@ -214,7 +241,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
         };
         let (head, body) = reply
             .map_err(|e| match e {
-                SendError::NoCredential(_) => failed(ask, &e),
+                SendError::NoCredential(_) | SendError::NotInRules(_) => failed(ask, &e),
                 e => lost(writing, failed(ask, &e)),
             })?
             .into_parts();
