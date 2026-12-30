@@ -482,7 +482,10 @@ async fn reading<T: Send + 'static>(
 ) -> Result<T, Refused> {
     let (tell, done) = tokio::sync::oneshot::channel();
     let work: Work = Box::new(move || {
-        let _ = tell.send(work());
+        // nobody waits for it any more: it is not read
+        if !tell.is_closed() {
+            let _ = tell.send(work());
+        }
     });
     let failed = "reading the documents failed";
     readers.0.send(work).or_else(|_| refuse(500, failed))?;
@@ -655,6 +658,27 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test]
+    async fn a_reader_outlives_a_panic_and_skips_what_nobody_waits_for() {
+        let readers = Readers::new(1);
+        let e = reading(&readers, || -> u8 { panic!("a document") }).await;
+        assert_eq!(e.err().map(|e| e.0), Some(500));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let busy = reading(&readers, move || wait.recv().is_ok());
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = ran.clone();
+        let gone = async {
+            let one = reading(&readers, move || mark.store(true, Ordering::SeqCst));
+            // it is sent, and then given up
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), one).await;
+            go.send(()).unwrap();
+        };
+        let (first, ()) = tokio::join!(busy, gone);
+        assert!(first.is_ok_and(|f| f));
+        assert!(reading(&readers, || ()).await.is_ok());
+        assert!(!ran.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn a_check_says_that_a_forge_is_not_judged_yet() {
