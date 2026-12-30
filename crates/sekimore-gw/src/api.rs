@@ -239,11 +239,13 @@ fn ca(state: &State, name: &str) -> Result<Value, Refused> {
 
 fn bundle(state: &State, name: &str) -> Result<Value, Refused> {
     let (rt, pem) = with_ca(state, name)?;
+    let program = bundle::program().map_err(|e| Refused(500, e))?;
     let r = rt.rules();
     Ok(bundle::of(
         name,
         rt.instance.as_deref(),
         &pem,
+        &program,
         &r.set,
         &r.handlers,
     ))

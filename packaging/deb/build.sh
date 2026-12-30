@@ -2,8 +2,9 @@
 # Builds dist/sekimore-gw_<version>_<arch>.deb from a release build of this checkout.
 #   packaging/deb/build.sh            cargo build --release, then the package
 #   BIN=path packaging/deb/build.sh   package an existing binary instead
-# Needs dpkg-deb. The binary goes to /usr/lib/sekimore-gw/<version>/, /usr/bin/sekimore-gw
-# points at it.
+#   ZONE_BIN=path                     the same for the program the zones' containers get
+# Needs dpkg-deb and readelf. The binary goes to /usr/lib/sekimore-gw/<version>/, /usr/bin/sekimore-gw
+# points at it. The zones' program is next to it in zone/, where the service reads it.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -20,6 +21,19 @@ case $(uname -m) in
   aarch64|arm64) arch=arm64 ;;
   *) echo "build.sh: unsupported machine $(uname -m)" >&2; exit 1 ;;
 esac
+if [ -z "${ZONE_BIN:-}" ]; then
+  [ "${ARCH:-$arch}" = "$arch" ] || { echo "build.sh: ARCH=$ARCH needs ZONE_BIN" >&2; exit 1; }
+  # static, so that it runs in a container of any distribution; --target keeps the flag from
+  # programs that only run during the build
+  host=$(rustc -vV | sed -n 's/^host: //p')
+  RUSTFLAGS="-C target-feature=+crt-static" CARGO_PROFILE_RELEASE_STRIP=symbols \
+    cargo build --release --locked -p sekimore-gw-zone-client --target "$host"
+  ZONE_BIN=target/$host/release/sekimore
+fi
+elf=$(readelf -dl "$ZONE_BIN")
+if grep -E 'NEEDED|INTERP' <<<"$elf" >&2; then
+  echo "build.sh: $ZONE_BIN is not static" >&2; exit 1
+fi
 arch=${ARCH:-$arch}
 # the newest glibc symbol version the binary needs
 glibc=$(objdump -T "$BIN" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1 || true)
@@ -28,6 +42,7 @@ glibc=${glibc:-2.34}
 stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
 d=$stage/pkg
 install -D -m 0755 "$BIN" "$d/usr/lib/sekimore-gw/$version/sekimore-gw"
+install -D -m 0755 "$ZONE_BIN" "$d/usr/lib/sekimore-gw/$version/zone/sekimore"
 mkdir -p "$d/usr/bin"
 ln -s "../lib/sekimore-gw/$version/sekimore-gw" "$d/usr/bin/sekimore-gw"
 install -D -m 0644 packaging/systemd/sekimore-gw.service "$d/usr/lib/systemd/system/sekimore-gw.service"
