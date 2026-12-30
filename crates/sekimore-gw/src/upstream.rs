@@ -579,7 +579,7 @@ mod tests {
             filter: watch::Sender::new(Arc::new(AddressFilter::new(&[]))),
             upstream_tls: RwLock::new(Arc::new(tls::client(&dir.join("roots")))),
             events: events.clone(),
-            memory: Memory::new(),
+            memory: Memory::for_test(),
         };
         let rt = Runtime::new(t, None, None, Arc::new(shared), records.tenant("a"));
         let hosts = [

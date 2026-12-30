@@ -420,6 +420,15 @@ impl Memory {
         }
     }
 
+    /// For values that are no secrets: who runs the tests may not be allowed to lock memory.
+    #[cfg(test)]
+    pub fn for_test() -> Memory {
+        Memory {
+            core: Ok(()),
+            locked: Mutex::new(Ok(true)),
+        }
+    }
+
     /// To be asked before each use of a value. If there is a swap device by now, all memory is
     /// locked from here on. Not before: the kernel takes no pages back from locked memory, so the
     /// service then keeps what it once needed.
