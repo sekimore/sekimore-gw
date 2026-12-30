@@ -147,6 +147,9 @@ impl Signer {
         self.stream.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Takes a new stream and closes the one before. The host opens one when its own is gone, and the
+    /// end of that may never have come here: some hypervisors pass it on only when something is
+    /// written. Only the owner of the service can connect, so no zone can put one in.
     fn give(&self, c: UnixStream) {
         let mut s = self.slot();
         *s = Slot {
