@@ -438,11 +438,15 @@ def peak():
 c = Checks("api.rules.costly")
 apply("b", "allow_domains: [allowed.example]")
 size = 256 * 1024
-# as many values as are read at all (20000 signs that can divide them), and one with more, refused unread
+# as many values as are read at all (20000 signs that can divide them)
 costly = [WIDE + "\nports: " + "[" * 90 + "a," * 19900 + "]" * 90, WIDE + "\nports:\n" + "- ? \n" * 9900, WIDE + "\nports: [" + "a: b," * 9900 + "]", "ports:\n " + "? " * 19900,
-          WIDE + "\nports:\n" + "".join(" %d.5:\n" % i for i in range(19000)), WIDE + "\nports:\n" + "".join(" ? - %d.5\n" % i for i in range(9900)),
-          WIDE + "\nports: [" + "a," * ((size - 300) // 2) + "]"]
+          WIDE + "\nports:\n" + "".join(" %d.5:\n" % i for i in range(19000)), WIDE + "\nports:\n" + "".join(" ? - %d.5\n" % i for i in range(9900))]
+# the same up to the size of a file: refused unread, or each takes up to 62 MiB
+full = [WIDE + "\nports: " + "[" * 90 + "a," * ((size - 300) // 2) + "]" * 90, WIDE + "\nports:\n" + "- ? \n" * ((size - 100) // 5), WIDE + "\nports: [" + "a: b," * ((size - 100) // 5) + "]",
+        "ports:\n " + "? " * ((size - 20) // 2), WIDE + "\nports:\n" + "".join(" %d.5:\n" % i for i in range(27000)), WIDE + "\nports:\n" + "".join(" ? - %d.5\n" % i for i in range(20000))]
 before_them = peak()
+r = [apply("a", d, caller_keys=["ports"]) for d in full]
+c("the full ones", [(x[0], "too many values" in json.dumps(x[1])) for x in r], [(422, True)] * len(full))
 busy, codes, checks = [True], [], []
 
 
@@ -469,7 +473,7 @@ fork = multiprocessing.get_context("fork")
 go, tell = fork.Event(), fork.Queue()
 b = fork.Process(target=b_alone, args=(go, tell))
 b.start()  # before there are threads
-feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly for z in ("a", "a", "c", "check")]
+feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly + full for z in (("a", "a", "c", "check") if d in costly else ("a", "check"))]
 for t in feeders:
     t.start()
 go.set()
