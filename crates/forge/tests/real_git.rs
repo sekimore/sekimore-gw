@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
+use sekimore_gw_forge::Oid;
 use sekimore_gw_forge::advert::Advertisement;
 use sekimore_gw_forge::git_http::{GitRequest, Step};
-use sekimore_gw_forge::pack::Limits;
+use sekimore_gw_forge::pack::{Kind, Limits};
 use sekimore_gw_forge::push::{PushJudge, Verdict};
 use sekimore_gw_forge::rules::{Denied, Forge, Service};
 
@@ -29,6 +30,8 @@ struct Seen {
     /// The packs that came in, as sent
     packs: Vec<Vec<u8>>,
     questions: usize,
+    /// Objects whose kind was asked for
+    kinds: usize,
 }
 
 impl Drop for World {
@@ -359,7 +362,28 @@ fn answer(
             stdin.write_all(&out).unwrap();
             out.clear();
         }
-        while let Verdict::Ask(q) = judge.finish(&mut out)? {
+        loop {
+            let q = match judge.finish(&mut out)? {
+                Verdict::Allowed => break,
+                Verdict::Ask(q) => q,
+                Verdict::AskKinds(names) => {
+                    log.lock().unwrap().kinds += names.len();
+                    let kind = |o: &Oid| {
+                        let o = git_in(&repo, &["cat-file", "-t", &o.to_string()])
+                            .output()
+                            .unwrap();
+                        match &o.stdout[..] {
+                            b"commit\n" => Some(Kind::Commit),
+                            b"tree\n" => Some(Kind::Tree),
+                            b"blob\n" => Some(Kind::Blob),
+                            b"tag\n" => Some(Kind::Tag),
+                            _ => None,
+                        }
+                    };
+                    judge.answer_kinds(Ok(names.iter().map(kind).collect()));
+                    continue;
+                }
+            };
             log.lock().unwrap().questions += 1;
             let (a, d) = (q.ancestor.to_string(), q.descendant.to_string());
             let o = git_in(&repo, &["merge-base", "--is-ancestor", &a, &d])
@@ -433,7 +457,9 @@ fn a_day_of_work() {
         commit_deltas > 5,
         "the pack has no commits as deltas, so this shows nothing:\n{pack}"
     );
-    assert_eq!(w.questions(), 0, "the usual push asks the forge nothing");
+    assert_eq!(w.questions(), 0, "the usual push asks nothing of history");
+    let kinds = w.seen.lock().unwrap().kinds;
+    assert!((1..10).contains(&kinds), "a thin pack: {kinds} kinds asked");
 
     // the next commit, then main moved on and is merged in
     w.commit("b.txt", "b\n", &[]);

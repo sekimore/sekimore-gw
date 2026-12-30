@@ -218,7 +218,52 @@ fn past_a_limit_commits_are_unread_not_unseen() {
         },
     )
     .unwrap();
-    assert_eq!((c.len(), c.unknown), (1, 1));
+    // what it makes is a commit for certain, and unread
+    assert_eq!((c.len(), c.unknown, c.unread_commits), (1, 0, 1));
+}
+
+#[test]
+fn everything_that_is_kept_counts() {
+    let small = Limits {
+        memory: 4 << 20,
+        ..Limits::default()
+    };
+    let refused = |entries: &[Entry]| {
+        let p = pack(entries);
+        assert!(read_with(&p, 65536, Limits::default()).is_ok());
+        matches!(
+            read_with(&p, 65536, small.clone()),
+            Err(PackError::TooMuch("commits, tags and other objects"))
+        )
+    };
+    let n = |i: u32| format!("{i:07}");
+    let long = "n".repeat(1000);
+    let tags = |k: u32, long: &str| -> Vec<Entry> {
+        (0..k)
+            .map(|i| Entry::Whole(TAG, tag(Oid::ZERO, &(n(i) + long), false)))
+            .collect()
+    };
+    // names of tags alone, with no room taken by their bodies
+    let unkept = Limits {
+        kept: 0,
+        ..small.clone()
+    };
+    assert!(read_with(&pack(&tags(5000, &long)), 65536, unkept.clone()).is_err());
+    assert!(read_with(&pack(&tags(5000, "")), 65536, unkept).is_ok());
+    assert!(refused(&tags(5000, &long)));
+    // names of objects, deltas that wait, and bodies
+    let blobs: Vec<Entry> = (0..60_000)
+        .map(|i| Entry::Whole(BLOB, n(i).into_bytes()))
+        .collect();
+    assert!(refused(&blobs));
+    let thin: Vec<Entry> = (0..30_000)
+        .map(|i| Entry::Ref(Oid::of("blob", n(i).as_bytes()), delta(b"a", b"b")))
+        .collect();
+    assert!(refused(&thin));
+    let commits: Vec<Entry> = (0..2000)
+        .map(|i| Entry::Whole(COMMIT, commit(&[], true, &(n(i) + &long.repeat(3)))))
+        .collect();
+    assert!(refused(&commits));
 }
 
 #[test]
