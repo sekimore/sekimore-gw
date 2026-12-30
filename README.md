@@ -187,6 +187,8 @@ Not prevented:
 - Who can reach the API can stop and delete tenants, or make one on a wrong wire: closed, not open.
 - A signed request that was never applied stays good while its instance and revision are there. Who
   can keep it from arriving can send it later, but not after another one was applied.
+- Two gateways with the same key and the same tenants on the same wires: who sits between them and
+  the program can show it the instance of the other one. Give each gateway a key of its own.
 - If the memory of the running gateway is put back to an earlier state (a snapshot of its VM), what
   was signed after that state is good again. Start the service anew after that.
 
