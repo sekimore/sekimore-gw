@@ -172,6 +172,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
                 filter: watch::Sender::new(Arc::new(address_filter(&config))),
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
+                signer: crate::signing::Signer::start(&config.api_socket),
             }),
             records,
             records_config: config.records.clone(),
@@ -409,6 +410,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                 rt.set_rules(TenantRules {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
+                    git_signing: t.git_signing,
                     applied: None,
                 });
                 TenantState::Up(rt)
@@ -582,12 +584,16 @@ async fn reload(state: &Arc<State>) {
             Some(t) => match st {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
                     let now = rt.rules();
-                    if now.set != t.rule_set() || now.handlers != t.domain_handlers {
+                    if now.set != t.rule_set()
+                        || now.handlers != t.domain_handlers
+                        || now.git_signing != t.git_signing
+                    {
                         file_op(state, "rules", name, None);
                     }
                     rt.set_rules(TenantRules {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
+                        git_signing: t.git_signing,
                         applied: None,
                     });
                 }
