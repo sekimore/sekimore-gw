@@ -14,6 +14,7 @@
 //!   add: ["*.cloud.example", "deploy.example:22"]
 //!   remove: [pypi.org]
 //! secrets: {}                          # see `secrets`
+//! git_signing: true                    # git in the sandbox can have its commits signed
 //! ```
 //!
 //! ```yaml
@@ -24,6 +25,7 @@
 //! projects:
 //!   shop:
 //!     trusted: { add: [status.example], remove: [] }
+//! git_signing: { key: "SHA256:..." }   # with this key of the person's ssh-agent; none: no signatures
 //! ```
 
 use std::collections::BTreeMap;
@@ -31,6 +33,7 @@ use std::sync::Arc;
 
 use sekimore_gw_core::{AllowList, Layer, RuleSet};
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
+use sekimore_gw_signing::Fingerprint;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
@@ -57,6 +60,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
     "forges",
     "secrets",
     "trusted",
+    "git_signing",
 ];
 /// Keys of the format this version cannot enforce. Skipping one could open more than was meant
 /// (or promise what does not happen), so a document with one is refused.
@@ -95,6 +99,8 @@ pub struct Project {
     secrets: Secrets,
     #[serde(default)]
     pub trusted: Diff,
+    #[serde(default)]
+    pub git_signing: bool,
 }
 
 /// A person's gateway settings.
@@ -107,6 +113,14 @@ pub struct Settings {
     pub ceiling: Ceiling,
     #[serde(default)]
     pub projects: BTreeMap<String, OwnProject>,
+    #[serde(default)]
+    git_signing: Option<GitSigning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitSigning {
+    key: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -308,7 +322,15 @@ impl Settings {
             check_project_name(name)?;
             p.trusted.layer(&format!("projects.{name}.trusted"))?;
         }
+        s.signing_key()?;
         Ok(s)
+    }
+
+    pub(crate) fn signing_key(&self) -> Result<Option<Fingerprint>, ConfigError> {
+        let key = self.git_signing.as_ref();
+        key.map(|g| Fingerprint::parse(&g.key))
+            .transpose()
+            .map_err(|e| ConfigError(format!("git_signing.key: {e}")))
     }
 
     pub(crate) fn deny(&self) -> Result<AllowList, ConfigError> {
@@ -345,6 +367,16 @@ pub fn effective(
         }
     }
     Ok(RuleSet::new(layers, s.deny()?))
+}
+
+/// The key git in one tenant of `project` can sign with. Not in the trusted zone: that one asks the
+/// host for signatures itself, not the gateway.
+pub fn git_signing(
+    p: &Project,
+    s: &Settings,
+    trusted: bool,
+) -> Result<Option<Fingerprint>, ConfigError> {
+    Ok(s.signing_key()?.filter(|_| p.git_signing && !trusted))
 }
 
 /// The forges a tenant with these rules reaches: those of which no host is cut away.
@@ -679,5 +711,39 @@ forges:
     #[test]
     fn both_spellings_of_an_entry_are_the_same_entry() {
         assert!(e("trusted: {add: [A.example], remove: [a.example]}\n").contains("both"));
+    }
+
+    #[test]
+    fn git_signing_takes_the_project_and_the_person() {
+        const KEY: &str = "SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k";
+        let key = format!("git_signing: {{ key: \"{KEY}\" }}");
+        let on = |p: &str, s: &str, trusted| {
+            let p = Project::read(p.as_bytes(), &[]).unwrap();
+            let s = Settings::read(s.as_bytes()).unwrap();
+            git_signing(&p, &s, trusted).unwrap().map(|k| k.to_string())
+        };
+        assert_eq!(on("git_signing: true", &key, false).as_deref(), Some(KEY));
+        assert_eq!(on("git_signing: true", &key, true), None);
+        assert_eq!(on("git_signing: true", "{}", false), None);
+        assert_eq!(on("git_signing: false", &key, false), None);
+        assert_eq!(on("{}", &key, false), None);
+
+        for bad in [
+            "git_signing: \"yes\"",
+            "git_signing: 1",
+            "git_signing: { key: x }",
+        ] {
+            assert!(Project::read(bad.as_bytes(), &[]).is_err(), "{bad}");
+        }
+        let callers = ["git_signing".to_string()];
+        assert!(Project::read(b"git_signing: true", &callers).is_err());
+        for bad in [
+            "git_signing: true",
+            "git_signing: {}",
+            "git_signing: { key: \"SHA256:x\" }",
+            "git_signing: { key: \"\" }",
+        ] {
+            assert!(Settings::read(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

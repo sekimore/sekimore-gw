@@ -16,7 +16,7 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   in the file; with `mode: managed` they come through the API (below).
 - Wire guard (nftables and sysctls, in the tenant's namespace, before the interface goes up):
   one peer MAC and one peer IPv4 source, ARP only for that pair, IPv6 off, DHCP dropped, and
-  nothing addressed to the gateway but DNS and ping. It cannot be turned off.
+  nothing addressed to the gateway but DNS, ping and requests for signatures. It cannot be turned off.
 - DNS from the tenant's `allow_domains` and `allow_tcp` hosts; answers pointing at private,
   loopback, link-local or other special addresses, the host's own addresses (read at start,
   on reload and when a tenant is created: list one that comes later in `deny`) or the `deny` ranges are dropped. IPv4 only.
@@ -28,6 +28,7 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   them, when their tenant is removed, and after 10 minutes without traffic.
 - For the names in `domain_handlers`, and no others, TLS is terminated and every request is judged
   (below).
+- Git in a zone can sign commits and tags with a key that stays in an ssh-agent outside of it (below).
 - API on a unix socket (`/run/sekimore-gw/api.sock`, for root and the group
   `sekimore-gw-admin`; with `mode: managed` that group can create, stop and delete tenants).
   The CLI reads from it:
@@ -103,12 +104,15 @@ sekimore-gw ca sandbox                  # the certificate alone
 GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
-           {"path": "gitconfig", "mode": "0444", "content_base64": "..."}],
+           {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
+           {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
  "env": []}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
 would be followed.
+
+`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB.
 
 No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
 approved rules name; they cannot name any yet.
@@ -143,6 +147,26 @@ git config --system --get-all include.path | grep -qxF /opt/sekimore/gateway/git
 - Programs that bring their own list of CAs do not look at the system's: Node.js, and Python packages
   that use `certifi` (`requests`). They cannot reach a name with a handler unless told to use
   `/etc/ssl/certs/ca-certificates.crt`. For Node.js: `NODE_EXTRA_CA_CERTS=/opt/sekimore/gateway/ca.crt`.
+
+## The command in a zone's container
+
+[crates/zone-client](crates/zone-client) is `sekimore`, the command an AI agent or a person uses in
+the container: `sekimore github pr list`. It is **for the evaluation** and only for the sandbox;
+[Issue #18](https://github.com/sekimore/sekimore-gw/issues/18) replaces it.
+
+- It holds no secret and no rule. The gateway judges every request and says why it refuses one.
+- The first word is a service of the gateway, from the bundle's `services.json`. The gateway describes
+  a service's commands, so a new service needs no new client.
+- The commands of `github` have the names, options, output and exit codes of the 0.3 gateway's
+  `sgw-agent github …`: pull requests, issues, CI, milestones and boards. The others, such as releases,
+  are still made of the description and print JSON.
+- Text of others is shown without control characters and without those that hide or turn text.
+- Exit codes: 0 done, 1 refused or failed, 2 a mistake in the command line. A failed or pending check is
+  in the output of `pr status`, not in its exit code.
+
+The package has it as a static program for any container of the same processor, in
+`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle has no `services.json`
+yet: until then the command says that it is missing.
 
 ## Managed mode
 
@@ -212,6 +236,7 @@ GET /v1/tenants
 schema: 1
 allow_domains: [pypi.org, .pythonhosted.org]
 allow_tcp: ["git.example:22"]
+git_signing: true                 # git can sign, with the key the person's settings name
 trusted:                          # what differs for the trusted zone
   add: ["*.cloud.example", "deploy.example:22"]
   remove: [pypi.org]
@@ -226,6 +251,7 @@ ceiling:
 projects:
   shop:
     trusted: { add: [status.example] }
+git_signing: { key: "SHA256:..." }  # as `ssh-add -l` shows it
 ```
 
 - A tenant with `trusted: true` gets the project's `trusted` difference and then the person's.
@@ -347,9 +373,10 @@ POST /v1/requests:check
   anything at all would pass that is refused now, in either zone. `ok` does not say so.
 - `over_ceiling` and `held_back` are about every entry of the document, changed or not. `whole`:
   nothing of the entry is left; otherwise a part of its wildcard is cut.
-- `held_back` are the entries that do nothing, or less than they say, in the trusted zone because
-  the person's own settings remove them there (`by`). They start to work when the person drops
-  that removal, without another approval (but with a new signature): show them to who approves.
+- `held_back` are the entries that do nothing, or less than they say, because of the person's own
+  settings (`by`): those remove them in the trusted zone, or name no key for `git_signing`. They start
+  to work when the person changes that, without another approval (but with a new signature): show them
+  to who approves.
 - `others_keys` are the top-level keys that are not the gateway's. Show `shown`, compare `key`:
   that one is as written and can hold anything. `callers` is whether `caller_keys` has it.
   Everything else in the answer is plain ASCII and safe to show.
@@ -371,16 +398,25 @@ secrets:
 ```
 
 - **A host with a secret gets the handler `read-only`**: the zone can read everything there that the
-  secret can read, and write nothing. The line a person approves says so. The zone needs the tenant's
-  CA for it (see above).
+  secret can read, and send nothing but GET and HEAD. The line a person approves says so. The zone needs
+  the tenant's CA for it (see above). **This does not mean that it cannot get something to write with**: some
+  registries give a token for pushing in the answer to a GET (`/token?scope=…push`). Give it a secret that
+  can only read.
 - The hosts of GitHub are refused here: a token there reads every private repository of its owner, and
   this version has no handler that judges the repository. A forge at a name of its own is not
   recognized: do not put a token for one here.
 - What the zone sends as `Authorization`, or in the header the secret goes into, is dropped. So are `Range` and
   `Accept-Encoding`.
-- **The response is searched for the value**, headers as well: as it is, as in URLs and JSON, and in base64.
-  A compressed response is refused with 502. A server that says it back in another form (hexadecimal,
-  reversed) gives it to the zone: that the host does not do so is part of the approval.
+- **The response is searched for the value**, headers as well: as it is, in base64 and in hexadecimal, also
+  with escapes as in URLs, JSON and HTML (each up to twice), broken by line ends or blanks, in UTF-16, and
+  in capitals. A compressed response is refused with 502.
+- **A server that says it back in another form gives it to the zone**: reversed, in base32, encrypted, base64
+  of base64, or in parts with something else between them. That the host does not do so is part of the
+  approval.
+- **The last part of a response is late.** Until its end the gateway holds back 1 KiB (more for a secret of over
+  about 50 characters: up to 16 times its length), always the same amount, so that a zone cannot measure how much of a
+  guess is right. In a stream that stays open, such as server-sent events, an event arrives when that
+  much more has come. `Content-Length` and trailers are left out.
 
 The gateway cannot connect to the host. The host opens a stream and answers by the id:
 
@@ -402,12 +438,15 @@ POST /v1/events/5f…/answer
 - **No value, no request**: when it is missing, nobody listens, or no good answer comes within 20 seconds,
   nothing is sent and the zone gets 403 with the reason. The first answer closes a question, also a
   wrong one; a late or second one gets 404.
-- A value is 8 to 8192 visible ASCII characters without `%`, `\` and `"`.
-- `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again.
+- After `"missing": true` the gateway says so for 30 seconds before it asks again, or until `forget`.
+- A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`.
+- `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again. An
+  answer to a question from before it is not used.
 - Values are in memory only, and dropped when other rules are applied and when the tenant stops. The
   service writes no core dumps. If the machine has a swap device, it locks all of its memory before it
-  asks for the first secret, and then gives none back; better give it no swap. If it can do neither, it
-  asks for no secret and `GET /v1/status` says why under `secrets`. Memory is overwritten when it
+  asks for the first secret, and then gives none back: up to 1.8 GiB were measured with very large rules.
+  **An image for the gateway must have no swap.** If memory cannot be locked, it asks for no secret, and
+  `sekimore-gw status` and `GET /v1/status` say so from the start. Memory is overwritten when it
   is freed, that of the buffers of TLS and HTTP as well.
 - Logs and records have the name, never the value.
 
@@ -429,6 +468,8 @@ POST /v1/logins
   8 in all (429).
 - Show the person `scopes` and `client_id` before they open the page. They come from the person's own
   settings; a project's `config.yml` cannot set them.
+- Tell them too what the token can do by itself: with these scopes it reaches every repository and project
+  the person can reach. It is the gateway that holds a zone to the approved rules.
 - Store the token, then `POST /v1/secrets/{name}/forget`: it counts from the next request. If it cannot be
   stored, say so and drop it, and revoke it on the forge.
 - `login` is null if the API did not say whose token it is, and `note` says why.
@@ -455,6 +496,61 @@ An organization on github.com can restrict OAuth apps. The sign-in then works, a
 organization's repositories are refused until an owner of the organization approves the app (organization
 settings, Third-party access).
 
+## Signed commits
+
+Git in a zone can sign with a key of a person's ssh-agent. The zone gets signatures, never the key.
+It is off until both name it: the project (`git_signing: true` in the approved `config.yml`) and the
+person (the key's fingerprint, in the settings). With `mode: standalone`:
+
+```yaml
+tenants:
+  - name: sandbox
+    ...
+    git_signing: "SHA256:..."
+```
+
+The gateway then answers the ssh-agent protocol on TCP port 15002 of its address on the wire:
+
+- It shows that one key, whatever else the agent holds, and signs git's commits and tags with it.
+  Refused is everything else: other keys, ssh logins, signatures for other purposes, adding or removing
+  keys.
+- The key is Ed25519, ECDSA P-256 or P-384 (also of a security key), or RSA of 2048 to 8192 bits. The
+  gateway checks each signature before it hands it out, and cannot do so for others, such as P-521.
+- **A signature says that the zone asked, not that a person looked.** Whatever runs in the zone can have
+  anything signed that git calls a commit or a tag, for any repository, also under another name. Use a
+  key for this only, and add it with `ssh-add -c` to be asked each time.
+- A tenant with `trusted: true` does not get the port.
+- `ssh-keygen` wants a unix socket in `SSH_AUTH_SOCK`: something in the zone has to join one with the
+  port. This is not in the package yet.
+
+The agent is reached over a stream that the host opens: a program there connects to
+`/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
+answers it. A new connection replaces the one before and closes it. That program should check the requests too
+(`crates/signing` is the filter). `signing.agent` in `GET /v1/status` is whether a stream is there;
+without one a commit fails at once. If the end of the stream does not come through (a VM's vsock can hold
+it back until something is written), it stays true until the next request, which fails, or the next stream. The gateway closes the stream when an answer is late, does not fit
+its request or came unasked; the program then opens a new one.
+
+Each tenant has
+
+- one request at a time with the agent or waiting for it, in turn with the other tenants. When those are
+  slow it waits, and is not refused
+- 200 requests at once and then 4 a second (a commit is two), and 2,000 signatures in the 24 hours
+  from the first one; all tenants together have 8,000. The counts are in memory: that of a tenant
+  starts anew when it is created again, and all do when the service restarts. A bound that holds has to
+  be in the program on the host
+- after the agent declines or does not answer within 40 seconds: a pause of 2 seconds, doubled each
+  time up to 5 minutes. The other tenants go on
+
+Turning it off closes the port and its connections at once; a signature that comes after that is not
+handed out. Every signature is in the records of the tenant (stream `conn`) and in the log, with the hash
+of what was signed; it is not known whether that was a commit or a tag. **These records are not proof
+that there were no others**: a signature is handed out also when its record cannot be written, and a zone
+with much traffic pushes the oldest records out. The program on the host should keep the strict list.
+
+A client can ask why it was refused, with an extension of the agent protocol named `why@sekimore-gw`:
+the reason is the one in the records, such as that the agent does not show the key.
+
 ## Records
 
 What each tenant did, and what was done to the tenants, as numbered JSON lines under
@@ -463,7 +559,7 @@ What each tenant did, and what was done to the tenants, as numbered JSON lines u
 | Stream | |
 |---|---|
 | `tenant/<name>/dns` | names asked for, the answer and why; `forwarded` if an upstream was asked |
-| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed` |
+| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. `signature` for each one asked for (above) |
 | `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
 | `tenant/<name>/first` | where it went and what it was refused, each once (below) |
 | `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and stops of the service |

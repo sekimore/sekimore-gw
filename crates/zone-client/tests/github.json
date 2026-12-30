@@ -1,0 +1,3027 @@
+{
+  "about": "Pull requests, issues, CI, releases and boards at git.example",
+  "commands": [
+    {
+      "about": "List pull requests",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Open, closed, or both where a list takes all",
+          "kind": "string",
+          "name": "state",
+          "required": false,
+          "values": [
+            "open",
+            "closed",
+            "all"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Only of this branch, as owner:branch",
+          "kind": "string",
+          "name": "head",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only into this branch",
+          "kind": "string",
+          "name": "base",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "What the list is ordered by",
+          "kind": "string",
+          "name": "sort",
+          "required": false,
+          "values": [
+            "created",
+            "updated",
+            "popularity",
+            "long-running"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Ascending or descending",
+          "kind": "string",
+          "name": "direction",
+          "required": false,
+          "values": [
+            "asc",
+            "desc"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "pr list",
+      "permission": "pr:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show a pull request",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        }
+      ],
+      "name": "pr view",
+      "permission": "pr:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the files a pull request changes, with the diffs",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "pr files",
+      "permission": "pr:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the commits of a pull request",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "pr commits",
+      "permission": "pr:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the reviews of a pull request",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "pr reviews",
+      "permission": "pr:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the comments on lines of a pull request",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "pr review_comments",
+      "permission": "pr:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Open a pull request for a branch that is pushed",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The title",
+          "kind": "string",
+          "name": "title",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The branch with the changes. It has to be pushed",
+          "kind": "string",
+          "name": "head",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The branch it goes into",
+          "kind": "string",
+          "name": "base",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Open it as a draft",
+          "kind": "bool",
+          "name": "draft",
+          "required": false
+        }
+      ],
+      "name": "pr create",
+      "permission": "pr:create",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Change the title, text or base of a pull request, close or reopen it",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The title",
+          "kind": "string",
+          "name": "title",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The branch it goes into",
+          "kind": "string",
+          "name": "base",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Open, closed, or both where a list takes all",
+          "kind": "string",
+          "name": "state",
+          "required": false,
+          "values": [
+            "open",
+            "closed"
+          ]
+        }
+      ],
+      "name": "pr update",
+      "or_permissions": [
+        "pr:close"
+      ],
+      "permission": "pr:create",
+      "permission_note": "pr:close for the state, pr:create for the rest",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Merge a pull request at the commit that was looked at",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "How it is merged",
+          "kind": "string",
+          "name": "merge_method",
+          "required": false,
+          "values": [
+            "merge",
+            "squash",
+            "rebase"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "First line of the commit of the merge",
+          "kind": "string",
+          "name": "commit_title",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The rest of the message of that commit",
+          "kind": "string",
+          "name": "commit_message",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Merge only if this is still the last commit of the branch",
+          "kind": "string",
+          "name": "sha",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Delete the branch after the merge",
+          "kind": "bool",
+          "name": "delete_branch",
+          "required": false
+        }
+      ],
+      "name": "pr merge",
+      "permission": "pr:merge",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Review a pull request: approve, ask for changes or comment",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "What the review says",
+          "kind": "string",
+          "name": "event",
+          "required": false,
+          "values": [
+            "APPROVE",
+            "REQUEST_CHANGES",
+            "COMMENT"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "The text; needed unless it approves or has comments",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The commit the review is about; the last one when left out",
+          "kind": "string",
+          "name": "commit_id",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Comments on lines: a list of path, line, body, and side, start_line, start_side",
+          "kind": "json",
+          "name": "comments",
+          "required": false
+        }
+      ],
+      "name": "pr review",
+      "permission": "pr:review",
+      "reply": "json",
+      "requires": [
+        "json"
+      ]
+    },
+    {
+      "about": "Ask people or teams for a review",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Login names",
+          "kind": "list",
+          "name": "reviewers",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Names of teams, without the organization",
+          "kind": "list",
+          "name": "team_reviewers",
+          "required": false
+        }
+      ],
+      "name": "pr request_review",
+      "permission": "pr:request_review",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Answer in a conversation on a line",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the comment, from pr.review_comments",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        }
+      ],
+      "name": "pr reply",
+      "permission": "pr:comment",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Change an own comment on a line",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the comment, from pr.review_comments",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        }
+      ],
+      "name": "pr comment_edit",
+      "permission": "pr:comment_update",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Delete an own comment on a line",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the comment, from pr.review_comments",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "pr comment_delete",
+      "permission": "pr:comment_delete",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List issues; pull requests are among them and have pull_request",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Open, closed, or both where a list takes all",
+          "kind": "string",
+          "name": "state",
+          "required": false,
+          "values": [
+            "open",
+            "closed",
+            "all"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Only with all of these labels, by commas",
+          "kind": "string",
+          "name": "labels",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only assigned to this login; none or * for no one or anyone",
+          "kind": "string",
+          "name": "assignee",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only opened by this login",
+          "kind": "string",
+          "name": "creator",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only where this login is mentioned",
+          "kind": "string",
+          "name": "mentioned",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only of the milestone with this number; none or *",
+          "kind": "string",
+          "name": "milestone",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only what changed at or after this time, as 2026-01-31T00:00:00Z",
+          "kind": "string",
+          "name": "since",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "What the list is ordered by",
+          "kind": "string",
+          "name": "sort",
+          "required": false,
+          "values": [
+            "created",
+            "updated",
+            "comments"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Ascending or descending",
+          "kind": "string",
+          "name": "direction",
+          "required": false,
+          "values": [
+            "asc",
+            "desc"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "issue list",
+      "permission": "issue:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show an issue or a pull request as an issue",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        }
+      ],
+      "name": "issue view",
+      "or_permissions": [
+        "pr:read"
+      ],
+      "permission": "issue:read",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the comments of an issue or pull request",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Only what changed at or after this time, as 2026-01-31T00:00:00Z",
+          "kind": "string",
+          "name": "since",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "issue comments",
+      "or_permissions": [
+        "pr:read"
+      ],
+      "permission": "issue:read",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the sub-issues of an issue",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "issue sub_issues",
+      "permission": "issue:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show the issue this one is a sub-issue of",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        }
+      ],
+      "name": "issue parent",
+      "permission": "issue:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Open an issue",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The title",
+          "kind": "string",
+          "name": "title",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Names of labels",
+          "kind": "list",
+          "name": "labels",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Login names",
+          "kind": "list",
+          "name": "assignees",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the milestone",
+          "kind": "int",
+          "name": "milestone",
+          "required": false
+        }
+      ],
+      "name": "issue create",
+      "permission": "issue:create",
+      "permission_note": "and issue:label, issue:assign, issue:milestone for these fields",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Change an issue or pull request, close or reopen it",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The title",
+          "kind": "string",
+          "name": "title",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Open, closed, or both where a list takes all",
+          "kind": "string",
+          "name": "state",
+          "required": false,
+          "values": [
+            "open",
+            "closed"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Why it is closed or open again",
+          "kind": "string",
+          "name": "state_reason",
+          "required": false,
+          "values": [
+            "completed",
+            "not_planned",
+            "duplicate",
+            "reopened"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "All labels it is to have; others are taken off",
+          "kind": "list",
+          "name": "labels",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "All it is to be assigned to; others are taken off",
+          "kind": "list",
+          "name": "assignees",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the milestone; null for none",
+          "kind": "int",
+          "name": "milestone",
+          "nullable": true,
+          "required": false
+        }
+      ],
+      "name": "issue update",
+      "or_permissions": [
+        "issue:close",
+        "issue:label",
+        "issue:assign",
+        "issue:milestone",
+        "pr:create",
+        "pr:close",
+        "pr:label",
+        "pr:assign",
+        "pr:milestone"
+      ],
+      "permission": "issue:update",
+      "permission_note": "each field needs its own, for an issue or a pull request by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Comment on an issue or pull request",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        }
+      ],
+      "name": "issue comment",
+      "or_permissions": [
+        "pr:comment"
+      ],
+      "permission": "issue:comment",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Change an own comment",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the comment, from issue.comments",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        }
+      ],
+      "name": "issue comment_edit",
+      "or_permissions": [
+        "pr:comment_update"
+      ],
+      "permission": "issue:comment_update",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Delete an own comment",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the comment, from issue.comments",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "issue comment_delete",
+      "or_permissions": [
+        "pr:comment_delete"
+      ],
+      "permission": "issue:comment_delete",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Add labels to an issue or pull request",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Names of labels",
+          "kind": "list",
+          "name": "labels",
+          "required": false
+        }
+      ],
+      "name": "issue label",
+      "or_permissions": [
+        "pr:label"
+      ],
+      "permission": "issue:label",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Take a label off an issue or pull request",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The name of the label",
+          "kind": "string",
+          "name": "label",
+          "required": true
+        }
+      ],
+      "name": "issue unlabel",
+      "or_permissions": [
+        "pr:label"
+      ],
+      "permission": "issue:label",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Assign people to an issue or pull request",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Login names",
+          "kind": "list",
+          "name": "assignees",
+          "required": false
+        }
+      ],
+      "name": "issue assign",
+      "or_permissions": [
+        "pr:assign"
+      ],
+      "permission": "issue:assign",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Take people off an issue or pull request",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Login names",
+          "kind": "list",
+          "name": "assignees",
+          "required": false
+        }
+      ],
+      "name": "issue unassign",
+      "or_permissions": [
+        "pr:assign"
+      ],
+      "permission": "issue:assign",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "List milestones",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Open, closed, or both where a list takes all",
+          "kind": "string",
+          "name": "state",
+          "required": false,
+          "values": [
+            "open",
+            "closed",
+            "all"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "What the list is ordered by",
+          "kind": "string",
+          "name": "sort",
+          "required": false,
+          "values": [
+            "due_on",
+            "completeness"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Ascending or descending",
+          "kind": "string",
+          "name": "direction",
+          "required": false,
+          "values": [
+            "asc",
+            "desc"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "issue milestones",
+      "permission": "issue:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List workflows",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "ci workflows",
+      "permission": "ci:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List workflow runs",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Only of this commit, all 40 digits",
+          "kind": "string",
+          "name": "head_sha",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The runs of the commit this branch, tag or commit is at now",
+          "kind": "string",
+          "name": "ref",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only of this branch, whatever the commit",
+          "kind": "string",
+          "name": "branch",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only started by this, such as push",
+          "kind": "string",
+          "name": "event",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "A status or a conclusion, such as in_progress or failure",
+          "kind": "string",
+          "name": "status",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only started by this login",
+          "kind": "string",
+          "name": "actor",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only of these days, such as >=2026-01-31",
+          "kind": "string",
+          "name": "created",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "ci runs",
+      "permission": "ci:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show a workflow run",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the run, from ci.runs",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "ci run",
+      "permission": "ci:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the jobs of a run and how they ended",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the run, from ci.runs",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "latest: only the last try of each; all: every one",
+          "kind": "string",
+          "name": "filter",
+          "required": false,
+          "values": [
+            "latest",
+            "all"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "ci jobs",
+      "permission": "ci:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show a job and its steps",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the job, from ci.jobs",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "ci job",
+      "permission": "ci:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show the log of a job",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the job, from ci.jobs",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "ci log",
+      "permission": "ci:read",
+      "reply": "text",
+      "requires": []
+    },
+    {
+      "about": "Start a workflow that takes a dispatch",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The file name of the workflow, or its id",
+          "kind": "string",
+          "name": "workflow",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The branch or tag it runs on; the forge wants one",
+          "kind": "string",
+          "name": "ref",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The inputs of the workflow",
+          "kind": "map",
+          "name": "inputs",
+          "required": false
+        }
+      ],
+      "name": "ci dispatch",
+      "permission": "ci:dispatch",
+      "reply": "json",
+      "requires": [
+        "map"
+      ],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Run all jobs of a run again",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the run, from ci.runs",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "ci rerun",
+      "permission": "ci:rerun",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Run the failed jobs of a run again",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the run, from ci.runs",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "ci rerun_failed",
+      "permission": "ci:rerun",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Cancel a run",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the run, from ci.runs",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "ci cancel",
+      "permission": "ci:rerun",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "List the checks of a branch, tag or commit",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "A branch, tag or commit",
+          "kind": "string",
+          "name": "ref",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Only checks with this name",
+          "kind": "string",
+          "name": "check_name",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only checks with this status",
+          "kind": "string",
+          "name": "status",
+          "required": false,
+          "values": [
+            "queued",
+            "in_progress",
+            "completed"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "latest: only the last try of each; all: every one",
+          "kind": "string",
+          "name": "filter",
+          "required": false,
+          "values": [
+            "latest",
+            "all"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "ci checks",
+      "or_permissions": [
+        "pr:read"
+      ],
+      "permission": "ci:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show the commit statuses of a branch, tag or commit",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "A branch, tag or commit",
+          "kind": "string",
+          "name": "ref",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "ci statuses",
+      "or_permissions": [
+        "pr:read"
+      ],
+      "permission": "ci:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List releases, drafts too",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "release list",
+      "permission": "release:read",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Show the latest release",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        }
+      ],
+      "name": "release latest",
+      "permission": "release:read",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Show a release",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the release, from release.list",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        }
+      ],
+      "name": "release view",
+      "permission": "release:read",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Show the release of a tag; drafts are not found",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The tag. It has to be pushed",
+          "kind": "string",
+          "name": "tag",
+          "required": true
+        }
+      ],
+      "name": "release by_tag",
+      "permission": "release:read",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Make a release of a tag that is pushed",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The tag. It has to be pushed",
+          "kind": "string",
+          "name": "tag_name",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The title",
+          "kind": "string",
+          "name": "name",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Nobody else sees it until it is published",
+          "kind": "bool",
+          "name": "draft",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "It is not ready for use, and never the latest",
+          "kind": "bool",
+          "name": "prerelease",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Let the forge write the list of changes",
+          "kind": "bool",
+          "name": "generate_release_notes",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Whether it becomes the latest; true when left out",
+          "kind": "string",
+          "name": "make_latest",
+          "required": false,
+          "values": [
+            "true",
+            "false",
+            "legacy"
+          ]
+        }
+      ],
+      "name": "release create",
+      "permission": "release:create",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Change a release, or publish a draft",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the release, from release.list",
+          "kind": "int",
+          "name": "id",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The title",
+          "kind": "string",
+          "name": "name",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The text, in Markdown",
+          "kind": "string",
+          "name": "body",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "false publishes it",
+          "kind": "bool",
+          "name": "draft",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "It is not ready for use, and never the latest",
+          "kind": "bool",
+          "name": "prerelease",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Whether it becomes the latest; true when left out",
+          "kind": "string",
+          "name": "make_latest",
+          "required": false,
+          "values": [
+            "true",
+            "false",
+            "legacy"
+          ]
+        }
+      ],
+      "name": "release edit",
+      "permission": "release:create",
+      "permission_note": "and release:publish to end a draft or for make_latest",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Show the repository",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        }
+      ],
+      "name": "repo view",
+      "permission": "repo:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List branches",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "repo branches",
+      "permission": "repo:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show a branch and whether it is protected",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The name of the branch",
+          "kind": "string",
+          "name": "branch",
+          "required": true
+        }
+      ],
+      "name": "repo branch",
+      "permission": "repo:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List commits",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Begin at this branch, tag or commit",
+          "kind": "string",
+          "name": "sha",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only commits that change this file or folder",
+          "kind": "string",
+          "name": "path",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only by this login or address",
+          "kind": "string",
+          "name": "author",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only after this time, as 2026-01-31T00:00:00Z",
+          "kind": "string",
+          "name": "since",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only before this time, as 2026-01-31T00:00:00Z",
+          "kind": "string",
+          "name": "until",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "repo commits",
+      "permission": "repo:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Show a commit and what it changes",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "A branch, tag or commit",
+          "kind": "string",
+          "name": "ref",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "repo commit",
+      "permission": "repo:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the labels there are",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "repo labels",
+      "permission": "repo:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List who can be assigned",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "repo assignees",
+      "permission": "repo:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the conversations on lines and whether they are resolved",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 50 when left out",
+          "kind": "int",
+          "name": "first",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "pr threads",
+      "permission": "pr:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Mark a conversation as resolved",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the conversation, from pr.threads",
+          "kind": "string",
+          "name": "thread_id",
+          "required": true
+        }
+      ],
+      "name": "pr resolve",
+      "permission": "pr:resolve",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Mark a conversation as not resolved",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the conversation, from pr.threads",
+          "kind": "string",
+          "name": "thread_id",
+          "required": true
+        }
+      ],
+      "name": "pr unresolve",
+      "permission": "pr:resolve",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit it on no repository"
+    },
+    {
+      "about": "Mark a draft as ready for review",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        }
+      ],
+      "name": "pr ready",
+      "permission": "pr:create",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Turn a pull request into a draft",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        }
+      ],
+      "name": "pr draft",
+      "permission": "pr:create",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the fields of a board with the ids of their options",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The board: orgs/org/projects/3 or users/name/projects/3",
+          "kind": "string",
+          "name": "board",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 50 when left out",
+          "kind": "int",
+          "name": "first",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "project fields",
+      "permission": "project:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the items of a board with their values",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The board: orgs/org/projects/3 or users/name/projects/3",
+          "kind": "string",
+          "name": "board",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 50 when left out",
+          "kind": "int",
+          "name": "first",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "only: the archived items; include: these too",
+          "kind": "string",
+          "name": "archived",
+          "required": false,
+          "values": [
+            "only",
+            "include"
+          ]
+        }
+      ],
+      "name": "project list",
+      "permission": "project:read",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Put an issue or pull request on a board",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The board: orgs/org/projects/3 or users/name/projects/3",
+          "kind": "string",
+          "name": "board",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        }
+      ],
+      "name": "project add_item",
+      "permission": "project:add_item",
+      "permission_note": "and issue:read or pr:read on the repository, by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Set a field of an item, such as its status",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The board: orgs/org/projects/3 or users/name/projects/3",
+          "kind": "string",
+          "name": "board",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the item, from project.list",
+          "kind": "string",
+          "name": "item_id",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the field, from project.fields",
+          "kind": "string",
+          "name": "field_id",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "An object with one of singleSelectOptionId, iterationId, text, date and number",
+          "kind": "json",
+          "name": "value",
+          "required": true
+        }
+      ],
+      "name": "project update_item",
+      "permission": "project:update_item",
+      "reply": "json",
+      "requires": [
+        "json"
+      ]
+    },
+    {
+      "about": "Archive an item of a board",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The board: orgs/org/projects/3 or users/name/projects/3",
+          "kind": "string",
+          "name": "board",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the item, from project.list",
+          "kind": "string",
+          "name": "item_id",
+          "required": true
+        }
+      ],
+      "name": "project archive",
+      "permission": "project:update_item",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Bring an archived item back",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The board: orgs/org/projects/3 or users/name/projects/3",
+          "kind": "string",
+          "name": "board",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The id of the item, from project.list",
+          "kind": "string",
+          "name": "item_id",
+          "required": true
+        }
+      ],
+      "name": "project unarchive",
+      "permission": "project:update_item",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Make an issue a sub-issue of another",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the sub-issue",
+          "kind": "int",
+          "name": "child",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Its repository; the same one when left out",
+          "kind": "string",
+          "name": "child_repo",
+          "required": false
+        }
+      ],
+      "name": "issue sub_issue_add",
+      "permission": "issue:update",
+      "permission_note": "on both repositories",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Take a sub-issue from its parent",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the sub-issue",
+          "kind": "int",
+          "name": "child",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Its repository; the same one when left out",
+          "kind": "string",
+          "name": "child_repo",
+          "required": false
+        }
+      ],
+      "name": "issue sub_issue_remove",
+      "permission": "issue:update",
+      "permission_note": "on both repositories",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "List the task boxes in the text of an issue, pull request or comment",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Of this comment in the conversation, not of the first text",
+          "kind": "int",
+          "name": "comment_id",
+          "required": false
+        }
+      ],
+      "name": "issue tasks",
+      "or_permissions": [
+        "pr:read"
+      ],
+      "permission": "issue:read",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": []
+    },
+    {
+      "about": "Check or uncheck one task box, and change nothing else",
+      "allowed": true,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the issue or pull request",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Of this comment in the conversation, not of the first text",
+          "kind": "int",
+          "name": "comment_id",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "false takes the check away; true when left out",
+          "kind": "bool",
+          "name": "checked",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The box, by its id from issue.tasks",
+          "kind": "string",
+          "name": "task_id",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The box, by a part of its text; exactly one has to fit",
+          "kind": "string",
+          "name": "match",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only boxes under this heading",
+          "kind": "string",
+          "name": "under",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Only boxes nested in the item with this text",
+          "kind": "string",
+          "name": "parent",
+          "required": false
+        }
+      ],
+      "name": "issue check",
+      "or_permissions": [
+        "pr:check"
+      ],
+      "permission": "issue:check",
+      "permission_note": "by what the number is",
+      "reply": "json",
+      "requires": []
+    }
+  ],
+  "features": [],
+  "guide": "Repositories and boards are given in full: repo is org/app, board is orgs/org/projects/3 or\nusers/name/projects/3. `rules` says which ones there are and what is permitted on each.\nA refusal has a message that says what to do; sending the same again does not help. One of the kind\nforge_sign_in or no_credential needs the person. After maybe_done, look before you try again.\n\nLists come in pages: per_page up to 100, then page or after from the Link header. No Link: that was\nthe last page. For project.list, project.fields and pr.threads: first, then after = endCursor.\n\nCI: read all pages of ci.checks and the statuses of ci.statuses. No conclusion is pending; success,\nneutral and skipped are good; all else is a failure. An empty list is no checks yet, also right after\na push. The gateway does not wait: ask again after a minute.\n\nA pull request: push the branch with git, then pr.create. Who may push where is in `rules`.\nCredentials in texts and logs are shown as [redacted by the gateway].\n",
+  "name": "github",
+  "protocol": 1,
+  "requires": [],
+  "resources": [
+    "ci",
+    "issue",
+    "pr",
+    "project",
+    "release",
+    "repo"
+  ],
+  "rules": {
+    "api": "api.example",
+    "boards": [
+      {
+        "name": "orgs/org/projects/3",
+        "permissions": [
+          "project:add_item",
+          "project:read",
+          "project:update_item"
+        ]
+      }
+    ],
+    "host": "git.example",
+    "repos": [
+      {
+        "bases": [
+          "main",
+          "late"
+        ],
+        "delete": false,
+        "delete_merged_branch": true,
+        "force_push": false,
+        "merge_any_head": false,
+        "mode": "read-write",
+        "name": "org/app",
+        "permissions": [
+          "ci:read",
+          "issue:check",
+          "issue:close",
+          "issue:comment",
+          "issue:create",
+          "issue:read",
+          "issue:update",
+          "pr:close",
+          "pr:comment",
+          "pr:comment_delete",
+          "pr:comment_update",
+          "pr:create",
+          "pr:merge",
+          "pr:read",
+          "pr:review",
+          "project:add_item",
+          "project:read",
+          "project:update_item",
+          "repo:read"
+        ],
+        "push": [
+          "me/*",
+          "topic",
+          "late"
+        ],
+        "signed_tags": true,
+        "signing": "required",
+        "tags": []
+      },
+      {
+        "bases": [],
+        "delete": false,
+        "delete_merged_branch": false,
+        "force_push": false,
+        "merge_any_head": false,
+        "mode": "read-only",
+        "name": "org/docs",
+        "permissions": [
+          "ci:read",
+          "issue:read",
+          "pr:read",
+          "project:read",
+          "repo:read"
+        ],
+        "push": [
+          "sekimore/*"
+        ],
+        "signed_tags": true,
+        "signing": "optional",
+        "tags": []
+      }
+    ]
+  },
+  "source": "gateway"
+}
