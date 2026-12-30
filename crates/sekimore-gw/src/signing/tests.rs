@@ -280,7 +280,7 @@ async fn a_pause_after_no_is_the_tenants_own() {
     assert_eq!(ask(&a, &sign(1)).await.unwrap(), REFUSAL);
     let e = ask(&a, &sign(3)).await.unwrap_err();
     assert!(
-        e.contains("pause") && e.ends_with("try again in 2 seconds"),
+        e.contains("a pause of 2 seconds more") && e.ends_with("ask them before you try again"),
         "{e}"
     );
     assert!(ask(&b, &sign(2)).await.is_ok());

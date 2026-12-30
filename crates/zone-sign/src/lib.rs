@@ -15,11 +15,11 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -34,8 +34,11 @@ const LIST: Duration = Duration::from_secs(100);
 /// For a signature: those of other zones may be before it, 40 seconds each at most, or a person at a
 /// dialog. Without a limit a gateway that hangs would hold git for good.
 const SIGN: Duration = Duration::from_secs(300);
+/// For an agent in the container to list its keys.
+const OWN_AGENT: Duration = Duration::from_secs(3);
 /// To learn whether the gateway is there at all.
 const DNS: u16 = 53;
+const LAYER: &str = "/opt/sekimore/libexec";
 /// The longest message of either side has one key.
 const MAX: usize = 64 << 10;
 /// Asks the gateway why the last request was refused or the list was empty.
@@ -69,9 +72,23 @@ fn print_key() -> Result<i32, String> {
     Ok(0)
 }
 
+/// The program that sekimore-vm brings along, where it is there: the container cannot change it, and
+/// an image without OpenSSH has no other. Else the container's own.
+fn openssh(name: &str) -> PathBuf {
+    find(name, Path::new(LAYER))
+}
+
+fn find(name: &str, layer: &Path) -> PathBuf {
+    let brought = layer.join(name);
+    match std::fs::metadata(&brought) {
+        Ok(m) if m.is_file() && m.mode() & 0o111 != 0 => brought,
+        _ => name.into(),
+    }
+}
+
 /// Becomes the container's own; returns only if that fails.
 fn ssh_keygen(args: &[String]) -> String {
-    missing(Command::new("ssh-keygen").args(args).exec())
+    missing(Command::new(openssh("ssh-keygen")).args(args).exec())
 }
 
 fn missing(e: io::Error) -> String {
@@ -129,12 +146,36 @@ fn in_own_agent(key: &[u8]) -> bool {
     if std::env::var_os("SSH_AUTH_SOCK").is_none() {
         return false;
     }
-    let all = Command::new("ssh-add").arg("-L").output();
-    all.is_ok_and(|o| {
-        String::from_utf8_lossy(&o.stdout)
+    let mut c = Command::new(openssh("ssh-add"));
+    c.arg("-L").stdin(Stdio::null()).stderr(Stdio::null());
+    match output(&mut c, OWN_AGENT) {
+        Ok(o) => String::from_utf8_lossy(&o)
             .lines()
-            .any(|l| of_line(l).is_some_and(|k| k == key))
-    })
+            .any(|l| of_line(l).is_some_and(|k| k == key)),
+        Err(e) => {
+            if e.kind() == io::ErrorKind::TimedOut {
+                eprintln!(
+                    "sekimore: the ssh-agent at SSH_AUTH_SOCK in this container does not answer. If it has the key that git names, that key does not sign now: the gateway's does"
+                );
+            }
+            false
+        }
+    }
+}
+
+/// What `c` prints, if it ends within `limit`: a socket may be there and nobody behind it.
+fn output(c: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
+    let mut p = c.stdout(Stdio::piped()).spawn()?;
+    let mut out = p.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let (all, read) = channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = all.send(out.read_to_end(&mut b).map(|_| b));
+    });
+    let b = read.recv_timeout(limit);
+    let _ = p.kill();
+    let _ = p.wait();
+    b.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
 /// The gateway's address, from the bundle this program is in.
@@ -155,7 +196,7 @@ fn connect(to: SocketAddrV4) -> Result<TcpStream, String> {
         if e.kind() != io::ErrorKind::ConnectionRefused {
             format!("the gateway at {} does not answer: {e}", to.ip())
         } else if TcpStream::connect_timeout(&there.into(), CONNECT).is_ok() {
-            "commits are not signed in this zone (any more): git_signing is not in its approved rules, or the person's gateway settings name no key. If that is meant, get the zone's bundle again, or set commit.gpgSign=false".into()
+            "commits are not signed in this zone (any more): git_signing is not in its approved rules, or the person's gateway settings name no key. If that is meant, get the zone's bundle again; until then `git -c commit.gpgSign=false commit`".into()
         } else {
             format!("the gateway at {} does not run now: try again when it does", to.ip())
         }
@@ -298,7 +339,7 @@ fn sign_there(args: &[String], at: usize, g: TcpStream, key: Key) -> Result<i32,
             let _ = reason.send(pass_on(c, g, &key.list, SIGN));
         }
     });
-    let mut c = Command::new("ssh-keygen");
+    let mut c = Command::new(openssh("ssh-keygen"));
     let s = c.args(args).env("SSH_AUTH_SOCK", &path).status();
     drop(left);
     let s = s.map_err(missing)?;
@@ -336,6 +377,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
     use super::*;
 
@@ -390,5 +432,30 @@ mod tests {
         assert_eq!(string(&[0, 0, 0, 3, 7, 8]), None);
         assert_eq!(string(&[255, 255, 255, 255, 7]), None);
         assert_eq!(string(&[0, 0]), None);
+    }
+
+    #[test]
+    fn the_openssh_brought_along_comes_before_the_containers() {
+        let d = Dir::new().unwrap();
+        let f = d.0.join("ssh-keygen");
+        let found = || find("ssh-keygen", &d.0);
+        assert_eq!(found(), Path::new("ssh-keygen"));
+        std::fs::write(&f, "").unwrap();
+        let mode = |m| std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o644);
+        assert_eq!(found(), Path::new("ssh-keygen"), "not a program");
+        mode(0o755);
+        assert_eq!(found(), f);
+    }
+
+    #[test]
+    fn an_agent_in_the_container_that_says_nothing_is_given_up() {
+        let sh = |s: &str, limit| output(Command::new("sh").args(["-c", s]), limit);
+        let long = Duration::from_secs(20);
+        assert_eq!(sh("echo key", long).unwrap(), b"key\n");
+        let t = Instant::now();
+        let e = sh("echo key; exec sleep 20", SHORT).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 }
