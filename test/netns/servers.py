@@ -8,7 +8,8 @@
 - TLS on 198.51.100.10:443 ("good") and 198.51.100.20:443 ("elsewhere"): after the handshake the
   server sends "server <name> sni=<sni>", then echoes each line as "echo <line>"
 - HTTP on the same two addresses, port 80: the body is "server <name> host=<Host>"; the
-  connection stays open for more requests unless the request says "Connection: close"
+  connection stays open for more requests unless the request says "Connection: close"; each
+  request is printed as "http host=<Host>"
 - a banner on 198.51.100.30:22 ("SSH-2.0-git") and 198.51.100.20:22 ("SSH-2.0-elsewhere")
 
 These shapes are what this test needs, not copies of real services.
@@ -111,6 +112,7 @@ def http_server(addr):
                         close = True
                 if not seen:
                     continue
+                print("http host=%s" % host, flush=True)
                 body = ("server %s host=%s\n" % (name, host)).encode()
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                 self.wfile.flush()

@@ -338,6 +338,11 @@ def halves(name):
     return p
 
 
+def upstream_saw(name):
+    return open(OUT + "/servers.log").read().count("http host=%s\n" % name)
+
+
+saw = [upstream_saw(n) for n in ("allowed.example", "later.example")]
 half = halves("allowed.example"), halves("later.example")
 time.sleep(0.3)
 pid0 = api("GET", "/v1/status")[1]["started_unix"]
@@ -346,12 +351,13 @@ time.sleep(0.3)
 closed_line = sum("tenant=a" in l and "name=later.example" in l and "no longer allowed" in l for l in open(LOG))
 half = [int(p.communicate("\n")[0]) for p in half]
 c("half-sent requests", half, lambda g: g[0] > 0 and g[1] == 0)
+c("reached the upstream", [upstream_saw(n) - was for n, was in zip(("allowed.example", "later.example"), saw)], [1, 0])
 ends = keep.end(), drop.end()
 c("ends", ends, lambda g: g[0] == ECHO and refused(g[1]))
 c("closed at once", closed_line, 1)
 c("new", (dns("a", "x.wild.example"), dns("a", "later.example")), (YES, NX))
 c("no restart", api("GET", "/v1/status")[1]["started_unix"], pid0)
-c.done("still allowed: '%s'; no longer allowed: '%s', closed when the rules were applied; a request begun before and finished after: passes only for the name still allowed; no restart" % ends)
+c.done("still allowed: '%s'; no longer allowed: '%s', closed when the rules were applied; a request begun before and finished after: reaches the upstream only for the name still allowed; no restart" % ends)
 
 # --- documents that are refused change nothing
 c = Checks("api.rules.invalid")
