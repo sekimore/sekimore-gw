@@ -208,7 +208,7 @@ impl PushJudge {
             }
             Err(e) => {
                 let d = Denied::new(
-                    "forge_silent",
+                    "upstream_reply",
                     format!(
                         "the forge could not say whether {} is in the history of {}: {}",
                         q.ancestor.short(),
@@ -236,14 +236,14 @@ impl PushJudge {
         let no = |kind, why: String| State::Refused(Denied::new(kind, why));
         self.state = match a {
             Err(e) => no(
-                "forge_silent",
+                "upstream_reply",
                 format!(
                     "the forge could not say what the objects are this push builds on: {}",
                     plain(&e)
                 ),
             ),
             Ok(a) if a.len() != asked.len() => no(
-                "forge_silent",
+                "upstream_reply",
                 "the forge did not say what all the objects are this push builds on".into(),
             ),
             Ok(a) => {
