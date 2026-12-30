@@ -82,6 +82,8 @@ On Debian, put it in the zone as `/usr/local/share/ca-certificates/sekimore-gw.c
   exactly one `Host`, or a path with `.`, `..`, an empty segment, a backslash, or a `/`, `\` or `%`
   written with `%`. So an API that takes `feature%2Fx` in its path does not work through a handler yet.
 - `Authorization` and other headers the client sends go on as they are. They are not recorded.
+- The handler for git and the API of a forge is not wired in yet. What a client sends it is in
+  [crates/forge-http/API.md](crates/forge-http/API.md).
 - A handler is a Rust type in [crates/handler](crates/handler/src/lib.rs): a request in, a refusal or
   the request to send out.
 

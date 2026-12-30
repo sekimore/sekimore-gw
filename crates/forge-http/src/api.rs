@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::{Ask, collect, request, response, status, status_of};
 
 /// What the zone sends in one call.
-const MAX_BODY: usize = 2 << 20;
+const MAX_BODY: usize = 1 << 20;
 /// A reply of the forge or a log. It is searched for credentials as a whole.
 const MAX_REPLY: usize = 64 << 20;
 /// For all steps of one call.
@@ -52,9 +52,12 @@ pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
             "the forge takes too long",
         )
     };
-    tokio::time::timeout(MAX_TIME, call(ask, r))
-        .await
-        .map_err(slow)?
+    // a call holds its request and the forge's reply in memory
+    let one = async {
+        let _turn = ask.turns.calls.acquire().await;
+        call(ask, r).await
+    };
+    tokio::time::timeout(MAX_TIME, one).await.map_err(slow)?
 }
 
 async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
@@ -74,8 +77,8 @@ async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
     let (method, path) = (head.method.as_str(), head.uri.path());
     let rules = &ask.relay.forge;
     let started = if path == OWN && head.method == Method::GET {
-        let names: Vec<&str> = forge::operations().collect();
-        let body = json!({"operations": names}).to_string();
+        let all: Vec<Value> = forge::operations().iter().map(describe).collect();
+        let body = json!({"operations": all}).to_string();
         return Ok(answer("operations", StatusCode::OK, JSON, body.into()));
     } else if let Some(name) = path.strip_prefix(OWN).and_then(|p| p.strip_prefix('/')) {
         if head.method != Method::POST {
@@ -146,6 +149,18 @@ async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
         };
         step = exchange.reply(reply, &redactor).map_err(denied)?;
     }
+}
+
+fn describe(o: &forge::Described) -> Value {
+    let field = |f: &forge::Field| {
+        let mut v = json!({"name": f.name, "type": f.kind, "required": f.required});
+        if !f.values.is_empty() {
+            v["values"] = json!(f.values);
+        }
+        v
+    };
+    let fields: Vec<Value> = o.fields.iter().map(field).collect();
+    json!({"name": o.name, "permission": o.permission, "fields": fields})
 }
 
 fn answer(operation: &'static str, status: StatusCode, kind: &str, body: Bytes) -> Verdict {

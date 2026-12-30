@@ -573,12 +573,100 @@ async fn calls_of_the_api() {
         .call("api.example", "GET", "/sekimore/v1/operations", "")
         .await;
     let v: Value = serde_json::from_slice(r.body()).unwrap();
-    assert!(
-        v["operations"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("project.list"))
-    );
+    assert!(v["operations"].as_array().unwrap().contains(
+        &json!({"name": "pr.ready", "permission": "pr:create", "fields": [
+            {"name": "repo", "type": "text", "required": true},
+            {"name": "number", "type": "number", "required": true},
+        ]})
+    ));
+    let table: String = v["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            let fields: Vec<String> = o["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| {
+                    let star = if f["required"] == true { "*" } else { "" };
+                    let mut kind = match f["type"].as_str().unwrap() {
+                        "text" => String::new(),
+                        k => format!(" ({k})"),
+                    };
+                    if let Some(v) = f["values"].as_array() {
+                        let v: Vec<&str> = v.iter().map(|v| v.as_str().unwrap()).collect();
+                        kind = format!(" ({})", v.join("/"));
+                    }
+                    format!("{}{star}{kind}", f["name"].as_str().unwrap())
+                })
+                .collect();
+            format!(
+                "| `{}` | {} | {} |\n",
+                o["name"].as_str().unwrap(),
+                o["permission"].as_str().unwrap(),
+                fields.join(", ")
+            )
+        })
+        .collect();
+    let doc = include_str!("../API.md");
+    assert!(doc.contains(&table), "the table in API.md is not:\n{table}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_stalls_keeps_no_other_call_waiting() {
+    let w = World::new(|_, _| (200, vec![], "[]".into())).await;
+    let target = "/org/app.git/git-receive-pack";
+    let push = || {
+        // a body that never comes
+        let r = Request::post(target).header("host", "git.example");
+        let r = r.header("content-type", "application/x-git-receive-pack-request");
+        let r = r.body(Never.boxed_unsync()).unwrap();
+        let (h, up) = (w.handler.clone(), Arc::new(Up(w.forge.clone())));
+        tokio::spawn(async move { done(h.judge(r, up).await).0.status() })
+    };
+    let begun = |n: usize| {
+        let forge = w.forge.clone();
+        async move {
+            for _ in 0..500 {
+                if forge.log.lock().unwrap().len() >= n {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            forge.log().len()
+        }
+    };
+    let (first, second) = (push(), push());
+    assert_eq!(begun(2).await, 2);
+    let third = push();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // two are being judged, so the third has not begun
+    assert_eq!(w.forge.log().len(), 0);
+    let (r, _) = w
+        .call("api.example", "GET", "/repos/org/app/pulls", "")
+        .await;
+    assert_eq!(r.status(), 200);
+    w.clone().await;
+    // gone with its client, a push leaves its turn to the next
+    w.forge.log();
+    first.abort();
+    assert_eq!(begun(1).await, 1);
+    second.abort();
+    third.abort();
+}
+
+struct Never;
+
+impl http_body::Body for Never {
+    type Data = Bytes;
+    type Error = sekimore_gw_handler::BoxError;
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
 }
 
 impl Drop for World {

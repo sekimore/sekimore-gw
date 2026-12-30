@@ -177,6 +177,8 @@ enum Fed {
 }
 
 async fn push(ask: &Ask, git: &GitRequest, body: Body) -> Result<Response<Body>, Refusal> {
+    // judging one takes up to the limits of the judge in memory
+    let _turn = ask.turns.pushes.acquire().await;
     let refs = advertisement(ask, git).await?;
     let judge = PushJudge::new(&git.auth, refs, Limits::default()).map_err(|d| refuse(&d))?;
     let (tx, mut rx) = mpsc::channel(1);

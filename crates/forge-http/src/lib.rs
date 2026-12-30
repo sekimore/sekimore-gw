@@ -8,8 +8,10 @@
 //! On the API host the gateway has a path of its own, for operations that are no single request
 //! of the forge's REST API:
 //!
-//! - `GET /sekimore/v1/operations`: the names of all operations
+//! - `GET /sekimore/v1/operations`: all operations and their fields
 //! - `POST /sekimore/v1/operations/<name>`: does one; its fields are a JSON object
+//!
+//! `API.md` beside this crate describes both for whoever writes a client.
 
 mod api;
 mod git;
@@ -25,14 +27,34 @@ use sekimore_gw_forge::relay::Relay;
 use sekimore_gw_handler::{
     Auth, Body, Handler, Judging, Outgoing, Refusal, SendError, Upstream, Verdict,
 };
+use tokio::sync::Semaphore;
 
+/// Pushes judged at once.
+const PUSHES: usize = 2;
+/// Calls of the API at once.
+const CALLS: usize = 8;
+
+/// One for each tenant: a tenant that uses up its turns waits for itself and nobody else.
 pub struct ForgeHandler {
     relay: Arc<Relay>,
+    turns: Arc<Turns>,
+}
+
+struct Turns {
+    pushes: Semaphore,
+    calls: Semaphore,
 }
 
 impl ForgeHandler {
     pub fn new(relay: Arc<Relay>) -> Self {
-        ForgeHandler { relay }
+        let turns = Turns {
+            pushes: Semaphore::new(PUSHES),
+            calls: Semaphore::new(CALLS),
+        };
+        ForgeHandler {
+            relay,
+            turns: Arc::new(turns),
+        }
     }
 }
 
@@ -44,6 +66,7 @@ impl Handler for ForgeHandler {
         let is_api = host.strip_suffix(":443").unwrap_or(&host) == self.relay.api;
         let ask = Ask {
             relay: self.relay.clone(),
+            turns: self.turns.clone(),
             up,
         };
         Box::pin(async move {
@@ -65,6 +88,7 @@ impl Handler for ForgeHandler {
 #[derive(Clone)]
 struct Ask {
     relay: Arc<Relay>,
+    turns: Arc<Turns>,
     up: Arc<dyn Upstream>,
 }
 
