@@ -56,10 +56,8 @@ impl Zone {
         let dir = std::env::temp_dir().join(format!("zone-sign-{ip}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         fs::create_dir(dir.join("tmp")).unwrap();
-        // cargo builds the examples next to the tests
-        let me = std::env::current_exe().unwrap();
-        let example = me.parent().unwrap().with_file_name("examples/zone-sign");
-        fs::copy(example, dir.join("sekimore")).unwrap();
+        let program = env!("CARGO_BIN_EXE_sekimore");
+        fs::copy(program, dir.join("sekimore")).unwrap();
         let services = format!(r#"{{"format": 1, "gateway": "{ip}", "services": []}}"#);
         fs::write(dir.join("services.json"), services).unwrap();
         let agent = Command::new("ssh-agent")

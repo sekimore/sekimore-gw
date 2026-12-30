@@ -26,6 +26,7 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 sekimore-gw-egress.workspace = true
 
 [lints]
