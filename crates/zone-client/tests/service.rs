@@ -488,6 +488,9 @@ async fn releases() {
         git(&repo, &["tag", tag, "main"]);
     }
     let url = "https://forge.example/releases";
+    let blank = w.dir.join("blank.md");
+    std::fs::write(&blank, " \n\n").unwrap();
+    let blank = blank.display();
     check(
         &w,
         &[
@@ -541,6 +544,17 @@ async fn releases() {
                 "sekimore: release edit needs…",
             ),
             (
+                &format!("github release edit --tag v2 --notes-file {blank} R"),
+                2,
+                "sekimore: the notes are empty",
+            ),
+            (
+                &format!("github release create --tag v2 --notes-file {blank} R"),
+                2,
+                "sekimore: the notes are empty",
+            ),
+            ("guide x", 2, "sekimore: unexpected argument \"x\""),
+            (
                 "github release edit --tag v2 --draft no R",
                 2,
                 "sekimore: --draft is true or false, not \"no\"",
@@ -559,6 +573,10 @@ async fn releases() {
         (&v[0]["name"], &v[1]["name"]),
         (&json!("Two"), &json!("One"))
     );
+    // without a title the release has the tag's name
+    let made = |c: &Value| c[0] == "POST /releases" && c[1]["tag_name"] == "v2";
+    let sent = w.changes().into_iter().find(made).unwrap();
+    assert_eq!(sent[1]["name"], "v2");
     // it is read before anything works, so it needs nothing
     let guide = w.sh("guide").await;
     assert!(guide.0 == 0 && guide.1.contains("sekimore github pr create"));

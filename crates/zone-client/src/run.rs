@@ -53,6 +53,9 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
         return out.say(USAGE_TEXT);
     }
     if first == "guide" {
+        if let Some(w) = words.first() {
+            return fail(USAGE, format!("unexpected argument {w:?}"));
+        }
         args.end()?;
         return out.say(include_str!("guide.md").trim_end());
     }

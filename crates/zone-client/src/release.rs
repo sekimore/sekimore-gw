@@ -14,12 +14,12 @@ pub const COMMANDS: [(&str, &str, &str); 4] = [
     (
         "release create",
         "--tag <TAG> [--title <TEXT>] [--notes <TEXT>|--notes-file <FILE>] [--generate-notes] [--draft] [--prerelease]",
-        "Make a release of a tag that is pushed. Without notes the forge writes them",
+        "Make a release of a tag that is pushed. Without notes the forge writes them; without a title it is the tag",
     ),
     (
         "release edit",
         "--tag <TAG> [--title <TEXT>] [--notes <TEXT>|--notes-file <FILE>] [--draft true|false] [--prerelease true|false]",
-        "Change a release; --draft false publishes a draft",
+        "Change a release; --draft false publishes a draft. It looks the release up, so it needs release:read too",
     ),
     ("release view", "--tag <TAG>", "Show the release of a tag"),
     (
@@ -41,13 +41,21 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
 }
 
 fn notes(args: &mut Args) -> Result<Option<String>, Fail> {
-    match (args.text("notes")?, args.text("notes-file")?) {
-        (Some(_), Some(_)) => fail(USAGE, "pass either --notes or --notes-file, not both"),
-        (n, None) => Ok(n),
-        (None, Some(f)) => std::fs::read_to_string(&f)
-            .map(Some)
-            .or_else(|e| fail(FAILED, format!("reading {f}: {e}"))),
+    let notes = match (args.text("notes")?, args.text("notes-file")?) {
+        (Some(_), Some(_)) => {
+            return fail(USAGE, "pass either --notes or --notes-file, not both");
+        }
+        (n, None) => n,
+        (None, Some(f)) => match std::fs::read_to_string(&f) {
+            Ok(n) => Some(n),
+            Err(e) => return fail(FAILED, format!("reading {f}: {e}")),
+        },
+    };
+    // sent, it would delete the text of a release that is out
+    if notes.as_ref().is_some_and(|n| n.trim().is_empty()) {
+        return fail(USAGE, "the notes are empty");
     }
+    Ok(notes)
 }
 
 fn truth(args: &mut Args, name: &str) -> Result<Option<bool>, Fail> {
@@ -65,10 +73,9 @@ fn named(v: &Value) -> String {
 }
 
 async fn create(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
-    let mut fields = json!({"tag_name": needed_text(args, "tag")?});
-    if let Some(t) = args.text("title")? {
-        fields["name"] = t.into();
-    }
+    let tag = needed_text(args, "tag")?;
+    let title = args.text("title")?.unwrap_or_else(|| tag.clone());
+    let mut fields = json!({"tag_name": tag, "name": title});
     let notes = notes(args)?;
     // a release without a word on what is in it helps nobody
     if args.flag("generate-notes")? || notes.is_none() {
