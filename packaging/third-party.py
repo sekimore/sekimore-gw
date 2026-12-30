@@ -56,7 +56,9 @@ def gpl_only(expr):
 
 def notice_files(p):
     d = pathlib.Path(p["manifest_path"]).parent
-    files = sorted(f for f in d.iterdir() if f.is_file() and NOTICE_FILE.match(f.name))
+    # below src too: tables made from other people's data have their own (regex-syntax)
+    files = [*d.iterdir(), *(d / "src").rglob("*")]
+    files = sorted(f for f in files if f.is_file() and NOTICE_FILE.match(f.name) and f.suffix != ".rs")
     if not files and p.get("license_file"):
         f = d / p["license_file"]
         if f.is_file():

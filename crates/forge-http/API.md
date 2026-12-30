@@ -48,6 +48,9 @@ for a password.
 The status and the JSON of the forge, with credentials masked as `[redacted]`. `ci.log` is
 `text/plain`. An operation the forge has no words for has an empty body (204, 202).
 
+A new release becomes the latest one unless it is a draft, a prerelease, or sent with
+`make_latest: "false"`. Send that for a release of an older line.
+
 ### Paging
 
 Lists of REST: `per_page` (up to 100) and `page` or `after`. If there is more, the answer has

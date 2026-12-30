@@ -2,7 +2,9 @@
 //! whether their signatures count.
 //!
 //! Every object is inflated, because a pack does not say how long an object's compressed form is
-//! and the next one can only be found that way. Trees and blobs are then dropped. Commits and
+//! and the next one can only be found that way. Trees and blobs are then dropped, or kept for a
+//! while: a client that names its bases (libgit2) may name one that is a delta itself, and only
+//! applying that one tells its name. Commits and
 //! tags are read, and kept for a while: git sends one commit as a difference to another whenever
 //! they look alike (any `pack.window` but 0), and such a delta is applied here to learn what it
 //! really is. A delta may come before its base; it waits.
@@ -41,6 +43,9 @@ pub struct Limits {
     /// Bytes of commits and tags kept as possible bases, with what keeping each costs. Past it a
     /// delta on one that was not kept is unread
     pub kept: usize,
+    /// Bytes of trees and blobs kept to learn the names of what deltas by name make of them.
+    /// Only for a check of the commits; past it such a delta makes something without a name here
+    pub plain: usize,
     /// Bytes of deltas waiting for a base, with what keeping each costs. Past it only the delta's
     /// place is kept: what it makes is known by its kind, and unread
     pub waiting: usize,
@@ -65,6 +70,7 @@ impl Default for Limits {
             objects: 1_000_000,
             object: 1 << 20,
             kept: 96 << 20,
+            plain: 64 << 20,
             waiting: 64 << 20,
             delta_output: 512 << 20,
             parents: 4_000_000,
@@ -305,6 +311,10 @@ pub struct PackReader {
     slots: Vec<Entry>,
     bodies: HashMap<Oid, Vec<u8>>,
     kept: usize,
+    /// Trees and blobs
+    plain: HashMap<Oid, Vec<u8>>,
+    plain_kept: usize,
+    plain_output: u64,
     waiting: usize,
     /// The first of the deltas that wait for a name
     wait_name: HashMap<Oid, u32>,
@@ -330,6 +340,9 @@ impl PackReader {
             slots: Vec::new(),
             bodies: HashMap::new(),
             kept: 0,
+            plain: HashMap::new(),
+            plain_kept: 0,
+            plain_output: 0,
             waiting: 0,
             wait_name: HashMap::new(),
             deltas: HashMap::new(),
@@ -485,9 +498,10 @@ impl PackReader {
         let want = match header {
             Header::Whole(Kind::Commit) => whole.unwrap_or(HEAD.min(self.limits.object)),
             Header::Whole(Kind::Tag) => whole.unwrap_or(0),
-            Header::Whole(_) => 0,
+            Header::Whole(_) => whole.filter(|s| self.has_plain_room(*s)).unwrap_or(0),
             // a delta on a tree or a blob makes another one, whatever it says
             Header::Delta(base) => match self.base_slot(base)? {
+                Some((Slot::Plain, _)) if self.plain_base(base).is_some() => whole.unwrap_or(0),
                 Some((Slot::Plain | Slot::Unread, _)) => 0,
                 _ => whole.unwrap_or(0),
             },
@@ -570,6 +584,11 @@ impl PackReader {
         self.next_object();
         self.end(cur)?;
         if self.memory() > self.limits.memory {
+            // these are a help and no more
+            self.plain = HashMap::new();
+            self.plain_kept = self.limits.plain;
+        }
+        if self.memory() > self.limits.memory {
             return Err(PackError::TooMuch("commits, tags and other objects"));
         }
         Ok(true)
@@ -592,6 +611,7 @@ impl PackReader {
             + list(&self.out.parents)
             + list(&self.out.tag_names)
             + self.kept
+            + self.plain.values().next().map_or(0, |_| self.plain_kept)
             + self.waiting
     }
 
@@ -605,6 +625,9 @@ impl PackReader {
                 self.settle(slot, state, Some(oid))
             }
             (Header::Delta(base), _) => {
+                if let Some(oid) = self.apply_plain(base, whole.then_some(&cur.body))? {
+                    return self.settle(slot, Slot::Plain, Some(oid));
+                }
                 let (state, oid) = match self.base_slot(base)? {
                     Some((Slot::Waiting, i)) => return self.wait(slot, base, i, cur.body, whole),
                     None => return self.wait(slot, base, None, cur.body, whole),
@@ -709,6 +732,52 @@ impl PackReader {
         Ok((self.record(oid, kind, body, true)?, Some(oid)))
     }
 
+    fn has_plain_room(&self, size: usize) -> bool {
+        self.check.commits && self.plain_kept + size + EACH <= self.limits.plain
+    }
+
+    fn plain_base(&self, base: Base) -> Option<&Vec<u8>> {
+        match base {
+            Base::Named(oid) => self.plain.get(&oid),
+            Base::At(_) => None,
+        }
+    }
+
+    fn keep_plain(&mut self, oid: Oid, mut body: Vec<u8>) {
+        if self.has_plain_room(body.len()) && !self.plain.contains_key(&oid) {
+            self.plain_kept += body.len() + EACH;
+            body.shrink_to_fit();
+            self.plain.insert(oid, body);
+        }
+    }
+
+    /// The name of what a delta makes of a tree or blob that it names, if that one was kept.
+    fn apply_plain(
+        &mut self,
+        base: Base,
+        delta: Option<&Vec<u8>>,
+    ) -> Result<Option<Oid>, PackError> {
+        let (Base::Named(name), Some(body), Some(delta)) = (base, self.plain_base(base), delta)
+        else {
+            return Ok(None);
+        };
+        let Some(Found::Other(kind)) = self.out.names.get(&name).copied() else {
+            return Ok(None);
+        };
+        // over this the rest stays without a name, as everything did before
+        if self.plain_output > self.limits.delta_output {
+            return Ok(None);
+        }
+        let Some(made) = patch(body, delta, self.limits.object)? else {
+            return Ok(None);
+        };
+        self.plain_output += made.len() as u64;
+        let oid = Oid::of(kind.as_str(), &made);
+        self.out.names.entry(oid).or_insert(Found::Other(kind));
+        self.keep_plain(oid, made);
+        Ok(Some(oid))
+    }
+
     /// Reads one object and remembers what it says. `body` is all of it when `whole`.
     fn record(
         &mut self,
@@ -768,7 +837,12 @@ impl PackReader {
         self.out.names.insert(oid, found);
         Ok(match found {
             Found::Other(k) if k.is_read() => Slot::Unread,
-            Found::Other(_) => Slot::Plain,
+            Found::Other(_) => {
+                if whole {
+                    self.keep_plain(oid, body);
+                }
+                Slot::Plain
+            }
             _ => {
                 let cost = body.len() + EACH;
                 if whole && self.kept + cost <= self.limits.kept {

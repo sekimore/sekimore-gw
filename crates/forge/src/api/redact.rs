@@ -37,7 +37,7 @@ struct Rule {
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     type Row = (&'static str, usize, bool, fn(&str) -> bool);
-    let all: [Row; 13] = [
+    let all: [Row; 14] = [
         // to its END line, or to the end of the text when that is in another part
         (
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|\z)",
@@ -68,11 +68,15 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         (r"(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]{10,}", 0, true, any),
         (
-            r"(?:glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{36,}|sk-ant-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})",
+            r"(?:glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{36,}|pypi-[A-Za-z0-9_-]{50,}|AIza[0-9A-Za-z_-]{35})",
             0,
             true,
             any,
         ),
+        // with a digit: `sk-` can begin a word of many parts too
+        (r"sk-[A-Za-z0-9_-]{20,}", 0, true, |v| {
+            v.contains(|c: char| c.is_ascii_digit())
+        }),
         (
             r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
             0,
@@ -135,12 +139,40 @@ fn any(_: &str) -> bool {
 /// Not something that stands for a value: `<password>`, `${TOKEN}`, `$TOKEN`, `****`.
 fn is_value(v: &str) -> bool {
     let first = v.chars().next().unwrap_or('*');
-    let wrapped = ["<>", "{}", "%%", "$)", "$}"]
+    let wrapped = [("<", ">"), ("{", "}"), ("%", "%"), ("$(", ")"), ("${", "}")]
         .iter()
-        .any(|w| v.len() > 1 && v.starts_with(&w[..1]) && v.ends_with(&w[1..]));
+        .any(|(a, b)| v.len() > 1 && v.starts_with(a) && v.ends_with(b));
+    let variable = v.strip_prefix('$').is_some_and(|n| {
+        n.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+            && n.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    });
     let same = "*xX.•●-_#?".contains(first) && v.chars().all(|c| c == first);
-    !(wrapped || same || first == '$' || v.starts_with("[redacted"))
+    !(wrapped || same || variable || v.starts_with("[redacted"))
 }
+
+/// What a build prints of its settings, by the name: `DB_PASSWORD=…`, `api_key: …`.
+#[allow(clippy::unwrap_used)]
+static IN_LOG: LazyLock<Rule> = LazyLock::new(|| Rule {
+    re: Regex::new(
+        r#"(?i)(?:password|secret|token|api_?key)["']?\s*[:=]\s*("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
+    )
+    .unwrap(),
+    group: 1,
+    bounded: false,
+    check: |v| {
+        let v = v.trim_matches(['"', '\'']);
+        let has = |f: fn(char) -> bool| v.contains(f);
+        // letters with digits or signs among them, or long; no path and no number
+        v.len() >= 8
+            && has(|c| c.is_ascii_alphabetic())
+            && (has(|c| c.is_ascii_digit() || "!#$%^&*+=~?@".contains(c)) || v.len() >= 24)
+            && !v.starts_with(['/', '.'])
+            && !v.contains("://")
+            && is_value(v)
+            && !is_code(v)
+    },
+});
 
 /// Not a word of a sentence.
 fn like_token(v: &str) -> bool {
@@ -206,6 +238,12 @@ impl Redactor {
             out = r.mask(out);
         }
         out
+    }
+
+    /// A log, where the name before a value counts too. In the texts and sources of a forge such
+    /// names are everywhere.
+    pub fn log(&self, s: &str) -> String {
+        IN_LOG.mask(self.text(s))
     }
 
     pub fn json(&self, v: &mut Value) {
@@ -308,6 +346,14 @@ mod tests {
                 format!("/x?sig={MASK}&a=b&access_token={MASK}"),
             ),
             (
+                "https://me:$ecret123@h.example/".into(),
+                format!("https://me:{MASK}@h.example/"),
+            ),
+            (
+                format!("sk-proj-{a36} pypi-{a36}{a36}"),
+                format!("{MASK} {MASK}"),
+            ),
+            (
                 "Server=db;Password=Hunter22x;".into(),
                 format!("Server=db;Password={MASK};"),
             ),
@@ -345,6 +391,11 @@ mod tests {
             "::://",
             "",
             "Authorization: Bearer $TOKEN",
+            "https://me:$PASSWORD@h.example/",
+            "https://me:${password}@h.example/",
+            "https://me:$(pass show it)@h.example/",
+            "sk-toggleable-content-label-of-a-form",
+            "DB_PASSWORD=Hunter22x!",
             "the bearer authentication scheme",
             "/x?token=<token>&sig=***",
             "password = config.password",
@@ -352,6 +403,45 @@ mod tests {
             "commit 6dcb09b5b57875f334f61aebed695e2e4193db5e",
         ] {
             assert_eq!(t(s), s);
+        }
+    }
+
+    #[test]
+    fn a_log_is_searched_by_names_too() {
+        let log = |s: &str| Redactor::default().log(s);
+        for (s, want) in [
+            ("DB_PASSWORD=Hunter22x!", format!("DB_PASSWORD={MASK}")),
+            (
+                "2026-01-01T00:00:00Z   apiKey: 'a1b2c3d4e5'",
+                format!("2026-01-01T00:00:00Z   apiKey: {MASK}"),
+            ),
+            (
+                "{\"client_secret\": \"a1b2c3d4\", \"x\": 1}",
+                format!("{{\"client_secret\": {MASK}, \"x\": 1}}"),
+            ),
+            (
+                "X_TOKEN = correct-horse-battery-staple",
+                format!("X_TOKEN = {MASK}"),
+            ),
+            ("API_KEY=abcd1234 NEXT=1", format!("API_KEY={MASK} NEXT=1")),
+        ] {
+            assert_eq!(log(s), want);
+        }
+        for s in [
+            "MAX_TOKEN=4096",
+            "tokens: 123456789",
+            "TOKEN=${TOKEN}",
+            "TOKEN: ***",
+            "PASSWORD=$DB_PASSWORD",
+            "secret: inherit",
+            "TOKEN_FILE=/run/a1b2c3d4",
+            "token=os.environ['X1234']",
+            "SECRET=/run/secrets/a1",
+            "token: https://example.com/a1b2c3d4",
+            "error: unexpected token: identifier",
+            "PASSWORD=",
+        ] {
+            assert_eq!(log(s), s);
         }
     }
 

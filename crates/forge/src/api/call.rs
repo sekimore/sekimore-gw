@@ -60,11 +60,13 @@ fn segment(name: &str, s: &str) -> Result<String, Denied> {
         };
     }
     // `main%2Fprotection` would be the protection of main to a forge that undoes the escape first
-    let below =
-        matches!(name, "ref" | "branch") && s.split('/').skip(1).any(|p| BELOW.contains(&p));
+    let below = matches!(name, "ref" | "branch")
+        && s.split(['/', '\\'])
+            .skip(1)
+            .any(|p| BELOW.iter().any(|b| b.eq_ignore_ascii_case(p)));
     if below {
         return Err(bad(format!(
-            "{name}: {} could be read as something below a {name}, not as its name",
+            "{name}: {} could be read as something below a {name}, not as its name. Name the commit by its SHA instead",
             plain(s)
         )));
     }
@@ -486,6 +488,8 @@ mod tests {
             ("GET", "/repos/org/app/releases/tags/a%0Ab", ""),
             ("GET", "/repos/org/app/commits/main%2Fcheck-runs", ""),
             ("GET", "/repos/org/app/commits/me%2Fmain%2Fpulls", ""),
+            ("GET", "/repos/org/app/commits/main%2FCheck-Runs", ""),
+            ("GET", "/repos/org/app/commits/main%5Cstatus", ""),
             ("GET", "/repos/org/app/branches/main%2Fprotection", ""),
             ("GET", "/repos/org/app/branches/main%2Fprotection%2Fx", ""),
             ("POST", "/repos/org/app/issues", "[]"),

@@ -11,7 +11,7 @@
 //!     match judge.finish(&mut out)? {
 //!         Verdict::Allowed => break,     // send `out`, the last bytes, and end the request
 //!         Verdict::Ask(q) => judge.answer(q, ask the forge),
-//!         Verdict::AskKinds(names) => judge.answer_kinds(ask the forge for each),
+//!         Verdict::AskKinds(names) => judge.answer_kinds(&names, ask the forge for each),
 //!     }
 //! }
 //! ```
@@ -214,13 +214,17 @@ impl PushJudge {
     }
 
     /// The forge's answer to [`Verdict::AskKinds`], one for each name in its order; `None` for an
-    /// object the forge does not have.
-    pub fn answer_kinds(&mut self, a: Result<Vec<Option<Kind>>, String>) {
+    /// object the forge does not have. An answer to anything but the present question is not
+    /// taken, and the question stands.
+    pub fn answer_kinds(&mut self, names: &[Oid], a: Result<Vec<Option<Kind>>, String>) {
         let State::Judging(j) = &mut self.state else {
             return;
         };
         let (pack, progress) = &mut **j;
         let asked = kinds_question(pack, progress);
+        if asked != names || asked.is_empty() {
+            return;
+        }
         let no = |kind, why: String| State::Refused(Denied::new(kind, why));
         self.state = match a {
             Err(e) => no(
@@ -250,7 +254,7 @@ impl PushJudge {
                         oid.short()
                     ),
                     None => format!(
-                        "an object came as a difference to {}, which neither the push nor the forge has",
+                        "an object came as a difference to {}, which the forge does not have and the gateway cannot find in the push",
                         oid.short()
                     ),
                 };

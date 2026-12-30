@@ -299,7 +299,7 @@ async fn feed(
                 let a = question(ask, api::kinds_request(&git.auth, &names), |r| {
                     api::kinds_answer(r, names.len())
                 });
-                judge.answer_kinds(a.await);
+                judge.answer_kinds(&names, a.await);
             }
         }
     }
