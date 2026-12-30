@@ -1,0 +1,28 @@
+[package]
+name = "sekimore-gw-forge-http"
+description = "Forge relay of sekimore-gw: the handler for a forge's git and API hosts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sekimore-gw-forge.workspace = true
+sekimore-gw-handler.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+hyper.workspace = true
+hyper-util.workspace = true
+serde_yaml_ng.workspace = true
+tokio = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true

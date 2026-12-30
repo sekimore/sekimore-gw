@@ -14,8 +14,9 @@ fn bad(why: &str) -> Refusal {
     Refusal::new(StatusCode::BAD_REQUEST, why)
 }
 
-/// `name`: the server name of the TLS connection, normalized.
-pub fn check<B>(r: &Request<B>, name: &str) -> Result<(), Refusal> {
+/// `name`: the server name of the TLS connection, normalized. `escaped_slashes`: what
+/// `Handler::reads_escaped_slashes` says.
+pub fn check<B>(r: &Request<B>, name: &str, escaped_slashes: bool) -> Result<(), Refusal> {
     if [Method::CONNECT, Method::TRACE].contains(r.method()) {
         return Err(bad("this method is not supported"));
     }
@@ -35,12 +36,13 @@ pub fn check<B>(r: &Request<B>, name: &str) -> Result<(), Refusal> {
             "the Host is not the server name of the connection",
         ));
     }
-    path(r.uri().path()).map_err(bad)
+    path(r.uri().path(), escaped_slashes).map_err(bad)
 }
 
 /// Refuses what one reader could take for another path than the next: `.` and `..`, empty
-/// segments, backslashes, and all of these, `/` and control bytes written with `%`.
-fn path(p: &str) -> Result<(), &'static str> {
+/// segments, backslashes, and all of these, `/` and control bytes written with `%`. Where an
+/// encoded `/` may pass, the path is held to the rest also as if it were a plain one.
+fn path(p: &str, escaped_slashes: bool) -> Result<(), &'static str> {
     // `OPTIONS *`, which is about the server as a whole
     let Some(rest) = p.strip_prefix('/') else {
         return Err("the path does not begin with /");
@@ -54,6 +56,7 @@ fn path(p: &str) -> Result<(), &'static str> {
                 return Err("bad % in the path");
             };
             match (h * 16 + l) as u8 {
+                b'/' if escaped_slashes => b'/',
                 b'/' | b'\\' | b'%' => return Err("an encoded /, \\ or % in the path"),
                 c => c,
             }
@@ -89,7 +92,7 @@ mod tests {
             "/a/.github/..b/c...",
             "/a%20b/%E3%81%82",
         ] {
-            assert_eq!(path(p), Ok(()), "{p}");
+            assert_eq!(path(p, false), Ok(()), "{p}");
         }
         for p in [
             "*",
@@ -114,7 +117,18 @@ mod tests {
             "/a%0d%0a",
             "/%7f",
         ] {
-            assert!(path(p).is_err(), "{p}");
+            assert!(path(p, false).is_err(), "{p}");
+        }
+        assert_eq!(path("/a%2Fb/c", true), Ok(()));
+        for p in [
+            "/a%2f..%2Fb",
+            "/a/%2e%2e%2fb",
+            "/a%2F/b",
+            "/%2Fa",
+            "/a%5cb",
+            "/a%252Fb",
+        ] {
+            assert!(path(p, true).is_err(), "{p}");
         }
     }
 
@@ -123,7 +137,7 @@ mod tests {
         for h in hosts {
             r = r.header(HOST, *h);
         }
-        check(&r.body(()).unwrap(), "api.example")
+        check(&r.body(()).unwrap(), "api.example", false)
             .map_or_else(|e| e.response.status().as_u16(), |()| 200)
     }
 
@@ -155,7 +169,7 @@ mod tests {
                 .method(m)
                 .uri("/")
                 .header(HOST, "api.example");
-            assert!(check(&r.body(()).unwrap(), "api.example").is_err());
+            assert!(check(&r.body(()).unwrap(), "api.example", false).is_err());
         }
     }
 }

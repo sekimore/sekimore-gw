@@ -25,6 +25,7 @@ pub mod pack;
 pub mod permission;
 pub mod pktline;
 pub mod push;
+pub mod relay;
 pub mod rules;
 pub mod sshsig;
 

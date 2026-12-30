@@ -380,7 +380,7 @@ fn answer(
                             _ => None,
                         }
                     };
-                    judge.answer_kinds(Ok(names.iter().map(kind).collect()));
+                    judge.answer_kinds(&names, Ok(names.iter().map(kind).collect()));
                     continue;
                 }
             };
