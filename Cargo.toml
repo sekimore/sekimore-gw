@@ -5,6 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.5.0-dev"
 edition = "2024"
+# Debian 13 (trixie) ships rustc 1.85: the gateway VM image builds the package with it
+rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/sekimore/sekimore-gw"
 publish = false

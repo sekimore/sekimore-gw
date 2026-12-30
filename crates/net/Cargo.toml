@@ -3,6 +3,7 @@ name = "sekimore-gw-net"
 description = "Network namespaces, wire interfaces and the built-in wire guard of sekimore-gw"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true

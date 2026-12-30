@@ -253,10 +253,10 @@ fn ensure_parked() -> io::Result<()> {
         return Ok(());
     }
     // tenants are torn down in parallel: another may have just made it
-    if let Err(e) = ip(&["netns", "add", PARKED])
-        && !netns_exists(PARKED)
-    {
-        return Err(e);
+    if let Err(e) = ip(&["netns", "add", PARKED]) {
+        if !netns_exists(PARKED) {
+            return Err(e);
+        }
     }
     in_netns(PARKED, || {
         for k in ["all", "default"] {
