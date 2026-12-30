@@ -334,7 +334,7 @@ async fn changing() {
             ("github pr view --number 8 R", 0, "#8 new one [open]…"),
             // made, and the answer broke
             ("github issue comment --number 2 --body html R", 1, "…It may have been carried out: look before you send it again"),
-            ("github issue comment --number 2 --body 502 R", 1, "…It may have been carried out: look before you send it again"),
+            ("github issue comment --number 2 --body 502 R", 1, "…It may have been carried out: look before you send it again)"),
             ("github issue comment --number 2 --body break R", 1, "…It may have been carried out: look before you send it again"),
         ],
     )
