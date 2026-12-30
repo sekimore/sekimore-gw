@@ -18,15 +18,20 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use sekimore_gw_config::secrets::{As, Binding};
 use zeroize::Zeroizing;
 
-use crate::events::{Events, Question};
+use crate::events::{Events, No, Question};
 use crate::log::info;
+use crate::scan::Scan;
 
 /// After no answer: this long the same is said again without asking.
 const ASK_PAUSE: Duration = Duration::from_secs(2);
+/// After the host said that there is none. `forget` ends it.
+const NONE_PAUSE: Duration = Duration::from_secs(30);
+/// How often one request asks again because it was told to forget meanwhile.
+const ASKS: usize = 3;
 /// A server can say 401 to any value: this long after the last time, it is not a reason to ask.
 const REJECT_PAUSE: Duration = Duration::from_secs(30);
 /// Shorter than that, it would be found in texts that have nothing to do with it.
-const MIN_LEN: usize = 8;
+const MIN_LEN: usize = crate::scan::MIN_FORM;
 const MAX_LEN: usize = 8192;
 /// What the handler of a forge has for the user of git.
 const FORGE_USER: &str = "x-access-token";
@@ -44,10 +49,10 @@ impl fmt::Debug for Secret {
 impl Secret {
     pub fn new(v: Vec<u8>) -> Result<Secret, &'static str> {
         let v = Zeroizing::new(v);
-        // `%`, `\` and `"` are how other bytes are written in URLs and JSON (see `matches`)
-        let ok = |b: &u8| b.is_ascii_graphic() && !matches!(b, b'%' | b'\\' | b'"');
+        // these are how other bytes are written in URLs, JSON and HTML (see `scan`)
+        let ok = |b: &u8| b.is_ascii_graphic() && !matches!(b, b'%' | b'\\' | b'"' | b'&');
         if !(MIN_LEN..=MAX_LEN).contains(&v.len()) || !v.iter().all(ok) {
-            return Err("a secret is 8 to 8192 visible ASCII characters without % \\ \"");
+            return Err("a secret is 12 to 8192 visible ASCII characters without % \\ \" &");
         }
         Ok(Secret(v))
     }
@@ -60,54 +65,13 @@ impl Secret {
 /// A value, and what must not come back of it.
 pub struct Known {
     secret: Secret,
-    /// The value and its base64 wherever it stands in what is encoded; the longest first
-    forms: Vec<Zeroizing<Vec<u8>>>,
-    /// What one of them can begin with
-    first: [bool; 256],
+    scan: Scan,
 }
 
 impl fmt::Debug for Known {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.secret.fmt(f)
     }
-}
-
-enum Match {
-    No,
-    /// All of `text` fits, and there is more to come
-    Begins,
-    Len(usize),
-}
-
-fn hex(b: Option<&u8>) -> Option<u8> {
-    let d = char::from(*b?).to_digit(16)?;
-    u8::try_from(d).ok()
-}
-
-/// Whether `text` begins with `form`, where each character can also be written as in a URL (`%2F`)
-/// or in a JSON text (`\/`, `/`).
-fn matches(form: &[u8], text: &[u8]) -> Match {
-    let mut at = 0;
-    for want in form {
-        let rest = text.get(at..).unwrap_or_default();
-        let two = |i: usize| Some(hex(rest.get(i))? * 16 + hex(rest.get(i + 1))?);
-        // how long one is that begins like this
-        let (len, fits) = match rest {
-            [] => return Match::Begins,
-            [b'%', ..] => (3, two(1) == Some(*want)),
-            [b'\\', b'u', ..] => (6, rest.get(2..4) == Some(b"00") && two(4) == Some(*want)),
-            [b'\\', ..] => (2, rest.get(1) == Some(want)),
-            [b, ..] => (1, b == want),
-        };
-        if rest.len() < len {
-            return Match::Begins;
-        }
-        if !fits {
-            return Match::No;
-        }
-        at += len;
-    }
-    Match::Len(at)
 }
 
 impl Known {
@@ -122,6 +86,9 @@ impl Known {
                 As::Bearer | As::Header(_) => {}
             }
         }
+        add(&Zeroizing::new(
+            v.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        ));
         for before in 0..3 {
             // what stands before shifts the letters; the first and the last ones depend on what
             // is around it, and the rest is the same wherever it is
@@ -135,46 +102,16 @@ impl Known {
                 add(e.get(from..to).unwrap_or_default());
             }
         }
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        forms.dedup();
-        let mut first = [false; 256];
-        for b in forms.iter().filter_map(|f| f.first()).chain(b"%\\") {
-            if let Some(f) = first.get_mut(usize::from(*b)) {
-                *f = true;
-            }
-        }
         Known {
+            scan: Scan::new(forms),
             secret,
-            forms,
-            first,
         }
     }
 
-    /// Moves `text` to the result, masked. What can be the beginning of a value stays until there
-    /// is more, or `end`.
+    /// Moves `text` to the result, masked. Until the `end`, as much as the longest form can take
+    /// stays, whatever it says: see `scan`.
     pub fn clean(&self, text: &mut Vec<u8>, end: bool) -> Vec<u8> {
-        let mut out = Vec::with_capacity(text.len());
-        let mut at = 0;
-        'text: while let Some(b) = text.get(at) {
-            if self.first.get(usize::from(*b)) == Some(&true) {
-                let rest = text.get(at..).unwrap_or_default();
-                for f in &self.forms {
-                    match matches(f, rest) {
-                        Match::Len(n) => {
-                            out.extend_from_slice(MASK);
-                            at += n;
-                            continue 'text;
-                        }
-                        Match::Begins if !end => break 'text,
-                        _ => {}
-                    }
-                }
-            }
-            out.push(*b);
-            at += 1;
-        }
-        text.drain(..at);
-        out
+        self.scan.clean(text, end, MASK)
     }
 
     /// Masks it in the headers of a response, also in the names.
@@ -245,7 +182,7 @@ struct Slot {
 #[derive(Default)]
 struct SlotState {
     kept: Option<Arc<Known>>,
-    /// When there was no answer, and why
+    /// Until when not to ask again, and why there is none
     failed: Option<(Instant, String)>,
     /// The last time a 401 made the gateway let go of a value
     rejected: Option<Instant>,
@@ -265,8 +202,8 @@ impl Slot {
         if let Some(k) = &s.kept {
             return Some(Ok(k.clone()));
         }
-        let (at, why) = s.failed.as_ref()?;
-        (at.elapsed() < ASK_PAUSE).then(|| Err(why.clone()))
+        let (until, why) = s.failed.as_ref()?;
+        (Instant::now() < *until).then(|| Err(why.clone()))
     }
 }
 
@@ -332,32 +269,46 @@ impl Secrets {
             if let Some(k) = slot.known() {
                 return k;
             }
-            let (forgotten, rejected) = {
-                let s = slot.lock();
-                (s.forgotten, s.say_rejected)
-            };
-            let q = Question { rejected, ..q };
-            let got = tokio::select! {
-                biased;
-                () = withdrawn => Err("the rules changed meanwhile".to_string()),
-                v = events.ask(&q) => v,
-            };
-            let what = got.as_ref().map_or_else(|why| why.as_str(), |_| "answered");
-            info!("secret tenant={} name={}: {what}", q.tenant, q.name);
-            let got = got.map(|v| Arc::new(Known::new(v, &how.iter().collect::<Vec<_>>())));
-            let mut s = slot.lock();
-            // told to forget it in between: this may be the old one
-            if s.forgotten == forgotten {
-                match &got {
-                    Ok(k) => {
+            tokio::pin!(withdrawn);
+            for _ in 0..ASKS {
+                let (forgotten, rejected) = {
+                    let s = slot.lock();
+                    (s.forgotten, s.say_rejected)
+                };
+                let q = Question {
+                    rejected,
+                    ..q.clone()
+                };
+                let got = tokio::select! {
+                    biased;
+                    () = &mut withdrawn => Err(No::from("the rules changed meanwhile".to_string())),
+                    v = events.ask(&q) => v,
+                };
+                let what = got
+                    .as_ref()
+                    .map_or_else(|no| no.why.as_str(), |_| "answered");
+                info!("secret tenant={} name={}: {what}", q.tenant, q.name);
+                let mut s = slot.lock();
+                // told to forget it in between: this may be the old one
+                if s.forgotten != forgotten {
+                    continue;
+                }
+                return match got {
+                    Ok(v) => {
+                        let k = Arc::new(Known::new(v, &how.iter().collect::<Vec<_>>()));
                         s.kept = Some(k.clone());
                         s.failed = None;
                         s.say_rejected = false;
+                        Ok(k)
                     }
-                    Err(why) => s.failed = Some((Instant::now(), why.clone())),
-                }
+                    Err(no) => {
+                        let pause = if no.said { NONE_PAUSE } else { ASK_PAUSE };
+                        s.failed = Some((Instant::now() + pause, no.why.clone()));
+                        Err(no.why)
+                    }
+                };
             }
-            got
+            Err("it changes on the host all the time".into())
         };
         let done = tokio::spawn(asking).await;
         done.unwrap_or_else(|_| Err("asking the host failed".into()))
@@ -400,7 +351,8 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// Switches core dumps off. To be called before there are values.
+    /// Switches core dumps off, and looks whether memory could be locked now if it has to be. To
+    /// be called before there are values.
     pub fn new() -> Memory {
         let none = libc::rlimit {
             rlim_cur: 0,
@@ -416,7 +368,10 @@ impl Memory {
                 true => Ok(()),
                 false => Err(failed("core dumps cannot be switched off")),
             },
-            locked: Mutex::new(Ok(false)),
+            locked: Mutex::new(match has_swap() {
+                true => may_lock().map(|()| false),
+                false => Ok(false),
+            }),
         }
     }
 
@@ -438,11 +393,9 @@ impl Memory {
         if *locked == Ok(true) {
             return Ok(());
         }
-        // what cannot be read counts as swap
-        let swap = std::fs::read_to_string("/proc/swaps");
-        *locked = match swap.is_ok_and(|s| s.lines().count() == 1) {
-            true => Ok(false),
-            false => lock_all().map(|()| true),
+        *locked = match has_swap() {
+            true => may_lock().and_then(|()| lock_all()).map(|()| true),
+            false => Ok(false),
         };
         locked.clone().map(|_| ())
     }
@@ -454,38 +407,46 @@ impl Memory {
     }
 }
 
+/// What cannot be read counts as swap.
+fn has_swap() -> bool {
+    let all = std::fs::read_to_string("/proc/swaps");
+    !all.is_ok_and(|s| s.lines().count() == 1)
+}
+
+const NO_LOCK: &str = "there is a swap device, and memory cannot be locked: turn swap off, or start the service by its systemd unit (LimitMEMLOCK=infinity)";
+
 fn failed(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
 }
 
-/// Also what is allocated later.
-fn lock_all() -> Result<(), String> {
+/// With a limit, locking all of it would later make memory run out.
+fn may_lock() -> Result<(), String> {
     let all = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
         rlim_max: libc::RLIM_INFINITY,
     };
     let mut now = all;
-    // with a limit, locking all of it would later make memory run out
     // SAFETY: valid structs for the time of the calls.
     let unlimited = unsafe {
         libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut now) == 0
             && (now.rlim_cur == libc::RLIM_INFINITY
                 || libc::setrlimit(libc::RLIMIT_MEMLOCK, &all) == 0)
     };
-    if !unlimited {
-        return Err(failed(
-            "there is a swap device, and the limit for locked memory (LimitMEMLOCK) is not infinity",
-        ));
+    match unlimited {
+        true => Ok(()),
+        false => Err(NO_LOCK.into()),
     }
+}
+
+/// Also what is allocated later.
+fn lock_all() -> Result<(), String> {
     // ONFAULT: only pages that are used count, not all that is mapped
     let how = libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT;
     // SAFETY: takes no pointers.
-    if unsafe { libc::mlockall(how) } != 0 {
-        return Err(failed(
-            "there is a swap device, and memory cannot be locked",
-        ));
+    match unsafe { libc::mlockall(how) } {
+        0 => Ok(()),
+        _ => Err(failed(NO_LOCK)),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -539,13 +500,122 @@ mod tests {
         }
         for other in [
             "tok_A/b+c-9~z?>",
-            "tok_a/b+c-9~z?>x",
+            "tok_A/b+c-9~y?>x",
             "%",
             "\\u00",
             "100% of \\d+",
         ] {
             assert_eq!(cleaned(&k, other), other);
         }
+    }
+
+    #[test]
+    fn it_is_found_in_what_a_reader_would_undo() {
+        let k = known(&As::Bearer);
+        let mask = std::str::from_utf8(MASK).unwrap();
+        let b64 = STANDARD.encode(V);
+        let (b1, b2) = b64.split_at(9);
+        let hex: String = V.bytes().map(|b| format!("{b:02X}")).collect();
+        let each = |f: &dyn Fn(u8) -> String| V.bytes().map(f).collect::<String>();
+        for echo in [
+            V.to_uppercase(),
+            hex,
+            each(&|b| format!("%25{b:02X}")),
+            each(&|b| format!("\\\\u{b:04x}")),
+            V.replace('/', "\\\\/"),
+            V.replace('/', "\\x2f"),
+            V.replace('/', "&#x2F;").replace('>', "&gt;"),
+            each(&|b| format!("&#{b};")),
+            V.replace('>', "&amp;gt;"),
+            each(&|b| format!("{}\0", char::from(b))),
+            // an escape cut off right before it takes some of it in
+            format!("%4{V}"),
+            format!("\\u00{V}"),
+        ] {
+            let out = cleaned(&k, &format!("<{echo}>"));
+            assert!(
+                out.contains(mask) && out.len() <= mask.len() + 6,
+                "{echo}: {out}"
+            );
+        }
+        for broken in [format!("{b1}\r\n{b2}"), format!("{b1}\\n{b2}")] {
+            let out = cleaned(&k, &broken);
+            assert!(out.contains(mask) && out.len() < mask.len() + 6, "{out}");
+        }
+        assert_eq!(cleaned(&k, &format!("a  {V} b")), format!("a  {mask} b"));
+    }
+
+    /// What a zone can see of a text that has something it wrote itself: the lengths of the pieces.
+    #[test]
+    fn a_guess_tells_nothing_until_it_is_all_of_it() {
+        let k = known(&As::Basic("me".into()));
+        let pieces = |text: &[&str]| -> Vec<usize> {
+            let (mut held, mut out) = (Vec::new(), Vec::new());
+            for t in text {
+                held.extend_from_slice(t.as_bytes());
+                out.push(k.clean(&mut held, false).len());
+            }
+            out.push(k.clean(&mut held, true).len());
+            out
+        };
+        let escaped = |f: &str| f.bytes().map(|b| format!("%{b:02x}")).collect::<String>();
+        let filler = "x".repeat(3000);
+        let forms = [
+            V.to_string(),
+            STANDARD.encode(V),
+            STANDARD.encode(format!("a{V}")),
+            STANDARD.encode(format!("ab{V}")),
+            basic("me", V.as_bytes()).to_string(),
+            V.bytes().map(|b| format!("{b:02x}")).collect(),
+            escaped(V),
+        ];
+        for form in forms {
+            for n in 1..form.len() {
+                let right = &form[..n];
+                // whatever is left of the last escape is as long
+                let wrong = format!(
+                    "{}{}",
+                    &form[..n - 1],
+                    if right.ends_with('0') { '1' } else { '0' }
+                );
+                if cleaned(&k, right).contains("redacted") {
+                    // all that is known of this form, but for its padding
+                    break;
+                }
+                for before in ["", "not found: ", filler.as_str()] {
+                    let (r, w) = ([before, right], [before, wrong.as_str()]);
+                    assert_eq!(pieces(&r), pieces(&w), "{right}");
+                    let (r, w) = (
+                        [r[0], r[1], ".", filler.as_str(), "."],
+                        [w[0], w[1], ".", filler.as_str(), "."],
+                    );
+                    assert_eq!(pieces(&r), pieces(&w), "{right}");
+                }
+            }
+        }
+        // and so whatever stands there
+        assert_eq!(
+            pieces(&[&filler, "abc", "d"]),
+            pieces(&[&filler, "tok", "_"])
+        );
+    }
+
+    #[test]
+    fn the_held_back_part_does_not_tell_the_length() {
+        let held = |n: usize| {
+            let k = Known::new(Secret::new(vec![b'a'; n]).unwrap(), &[&As::Bearer]);
+            let mut t = vec![b'x'; 10_000];
+            10_000 - k.clean(&mut t, false).len()
+        };
+        assert_eq!((held(12), held(40)), (1024, 1024));
+    }
+
+    #[test]
+    fn no_core_dump() {
+        let m = Memory::new();
+        // SAFETY: takes no pointers.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        assert!(m.core.is_ok());
     }
 
     #[test]
@@ -626,15 +696,27 @@ mod tests {
     }
 
     #[test]
+    fn a_header_named_like_it_is_dropped() {
+        let k = Known::new(Secret::new(b"Tok-1234567890".to_vec()).unwrap(), &[]);
+        let mut h = HeaderMap::new();
+        h.insert("x-tok-1234567890", "1".parse().unwrap());
+        h.insert("x-tok-1234567891", "1".parse().unwrap());
+        k.clean_headers(&mut h);
+        let names: Vec<_> = h.keys().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["x-tok-1234567891"]);
+    }
+
+    #[test]
     fn what_cannot_be_a_secret() {
         for v in [
             "",
-            "1234567",
-            "with space",
-            "line\r\nend",
-            "per%cent",
-            "back\\slash",
-            "ünicode-1",
+            "elevenchars",
+            "with space 1",
+            "line\r\nend-1234",
+            "per%cent-1234",
+            "back\\slash-1",
+            "amper&sand-1",
+            "ünicode-12345",
         ] {
             assert!(Secret::new(v.into()).is_err(), "{v}");
         }

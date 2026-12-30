@@ -12,6 +12,7 @@ publish.workspace = true
 sekimore-gw-approval.workspace = true
 sekimore-gw-core.workspace = true
 sekimore-gw-forge.workspace = true
+sekimore-gw-signing.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
 

@@ -175,6 +175,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
                 events: Arc::default(),
                 memory,
+                signer: crate::signing::Signer::start(&config.api_socket),
             }),
             records,
             records_config: config.records.clone(),
@@ -414,6 +415,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                     handlers: t.domain_handlers.clone(),
                     secrets: Default::default(),
                     forges: t.forges.clone(),
+                    git_signing: t.git_signing,
                     applied: None,
                 });
                 TenantState::Up(rt)
@@ -590,6 +592,7 @@ async fn reload(state: &Arc<State>) {
                     if now.set != t.rule_set()
                         || now.handlers != t.domain_handlers
                         || now.forges != t.forges
+                        || now.git_signing != t.git_signing
                     {
                         file_op(state, "rules", name, None);
                     }
@@ -598,6 +601,7 @@ async fn reload(state: &Arc<State>) {
                         handlers: t.domain_handlers.clone(),
                         secrets: Default::default(),
                         forges: t.forges.clone(),
+                        git_signing: t.git_signing,
                         applied: None,
                     });
                 }

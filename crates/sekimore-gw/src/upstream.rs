@@ -294,7 +294,8 @@ impl Own {
             }
         };
         end_to_end(response.headers_mut());
-        if !head {
+        // with a secret it would tell how long one is that the server says back
+        if !head || secret.is_some() {
             response.headers_mut().remove(header::CONTENT_LENGTH);
         }
         Ok(response.map(|(b, conn)| {
@@ -485,6 +486,7 @@ mod tests {
             set,
             handlers: BTreeMap::from([("git.example".into(), HandlerKind::Forward)]),
             secrets: Secrets::new(p.secrets(false).unwrap()),
+            git_signing: None,
             applied: None,
         }
     }
@@ -498,10 +500,25 @@ mod tests {
                 "302 Found",
                 format!("Location: https://x.logs.example/?t={auth}\r\n"),
             ),
+            "/101" => ("101 Switching", String::new()),
+            "/named" => (
+                "200 gho_Test0123456789",
+                "X-Gho_Test0123456789: 1\r\nX-Other: 1\r\n".into(),
+            ),
             _ => ("200 OK", String::new()),
         };
-        let body = format!("you sent {auth}.");
-        let cut = body.len() - 6;
+        let (body, cut) = match path.strip_prefix("/say/") {
+            // what the zone wrote is at the end of a piece
+            Some(said) => (
+                format!("not found: {said}{}", "x".repeat(3000)),
+                11 + said.len(),
+            ),
+            None => {
+                let body = format!("you sent {auth}.");
+                let cut = body.len() - 6;
+                (body, cut)
+            }
+        };
         let head = format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{more}\r\n",
             body.len()
@@ -580,6 +597,7 @@ mod tests {
             upstream_tls: RwLock::new(Arc::new(tls::client(&dir.join("roots")))),
             events: events.clone(),
             memory: Memory::for_test(),
+            signer: Arc::default(),
         };
         let rt = Runtime::new(t, None, None, Arc::new(shared), records.tenant("a"));
         let hosts = [
@@ -746,6 +764,46 @@ mod tests {
             ]
         );
         assert!(r[1]["down"].as_u64().unwrap() > 20 && r[1]["operation"] == "pr:read");
+    }
+
+    #[tokio::test]
+    async fn a_guess_at_the_token_tells_nothing() {
+        let s = stage("guess", RULES, &[Some(TOKEN)]).await;
+        let own = s.own();
+        let mut seen = Vec::new();
+        // of the same length, and right to the 10th, the 14th and no letter
+        for guess in ["gho_Test01____", "gho_Test012345", "______________"] {
+            let path = format!("/say/{guess}");
+            let r = own.send(out("git.example", GIT, &path, empty())).await;
+            let mut body = r.unwrap().into_body();
+            let (mut lens, mut all) = (Vec::new(), String::new());
+            while let Some(f) = body.frame().await {
+                let b = f.unwrap().into_data().unwrap();
+                lens.push(b.len());
+                all += std::str::from_utf8(&b).unwrap();
+            }
+            assert!(all.contains(guess));
+            seen.push(lens);
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[0], seen[2]);
+    }
+
+    #[tokio::test]
+    async fn no_token_in_the_status_the_names_of_headers_or_a_length() {
+        let s = stage("named", RULES, &[Some(TOKEN)]).await;
+        let own = s.own();
+        let mut o = out("git.example", GIT, "/named", empty());
+        *o.request.method_mut() = Method::HEAD;
+        let r = own.send(o).await.unwrap();
+        assert_eq!((r.status().as_u16(), r.extensions().len()), (200, 0));
+        let names: Vec<_> = r.headers().keys().map(|n| n.as_str()).collect();
+        assert_eq!(names, ["x-other"]);
+        let r = own.send(out("git.example", GIT, "/101", empty())).await;
+        let SendError::Failed(why) = r.unwrap_err() else {
+            panic!("another error");
+        };
+        assert!(why.contains("changed the protocol"), "{why}");
     }
 
     #[tokio::test]

@@ -338,7 +338,8 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             }
         };
         end_to_end(response.headers_mut());
-        if !head {
+        // with a secret it would tell how long one is that the server says back
+        if !head || secret.is_some() {
             response.headers_mut().remove(header::CONTENT_LENGTH);
         }
         Ok(response.map(|(body, conn)| {
@@ -895,6 +896,22 @@ mod tests {
         };
         let got = got.collect().await.unwrap().to_bytes();
         assert_eq!(got, "a [redacted by the gateway] b tok-1");
+    }
+
+    #[tokio::test]
+    async fn trailers_of_a_response_with_a_secret_are_dropped() {
+        let secret = crate::secrets::Secret::new(b"tok-12345678".to_vec()).unwrap();
+        let trailers = HeaderMap::from_iter([("x-t".parse().unwrap(), "1".parse().unwrap())]);
+        let body = full(Bytes::from("a")).with_trailers(std::future::ready(Some(Ok(trailers))));
+        let got = Cleaned {
+            body: body.boxed_unsync(),
+            value: Arc::new(Known::new(secret, &[])),
+            held: Vec::new(),
+            done: false,
+        };
+        let got = got.collect().await.unwrap();
+        assert!(got.trailers().is_none());
+        assert_eq!(got.to_bytes(), "a");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! The wire has exactly one peer. Before `lan0` goes up the guard makes sure the gateway hears
 //! that peer only: one source MAC, one source IPv4 address, ARP only for that pair, no DHCP, no
-//! IPv6 at all, and nothing addressed to the gateway itself but DNS and redirected egress. There
+//! IPv6 at all, and nothing addressed to the gateway itself but DNS, redirected egress and requests for signatures. There
 //! is no setting that turns it off.
 
 use sekimore_gw_config::Tenant;
@@ -11,6 +11,8 @@ pub const TABLE: &str = "sekimore_guard";
 /// Where redirected egress TCP arrives, on the tenant's own address.
 pub const EGRESS_PORT: u16 = 15001;
 pub const DNS_PORT: u16 = 53;
+/// Where git in the zone has its commits signed. Closed unless the tenant's rules turn it on.
+pub const SIGNING_PORT: u16 = 15002;
 
 /// The counters of the netdev table, in the order the ingress rules use them.
 pub const INGRESS_COUNTERS: &[&str] = &[
@@ -91,6 +93,7 @@ table inet {TABLE} {{
     iifname "lan0" ip saddr {peer} ip daddr {me} udp dport {DNS_PORT} accept
     iifname "lan0" ip saddr {peer} ip daddr {me} tcp dport {DNS_PORT} accept
     iifname "lan0" ip saddr {peer} ip daddr {me} tcp dport {EGRESS_PORT} ct status dnat accept
+    iifname "lan0" ip saddr {peer} ip daddr {me} tcp dport {SIGNING_PORT} accept
     iifname "lan0" ip saddr {peer} ip daddr {me} icmp type echo-request accept
     counter name in_drop drop
   }}
@@ -161,7 +164,7 @@ tenants:
         assert!(r.contains("udp sport { 67, 68 }"));
         assert!(r.contains("ip daddr != 10.100.1.1 meta l4proto tcp redirect to :15001"));
         assert!(r.contains("oifname \"lan0\" ip saddr 10.100.1.1 ip daddr 10.100.1.2 accept"));
-        // the input chain accepts DNS, redirected egress and ping, nothing else
+        // the input chain accepts DNS, redirected egress, signatures and ping, nothing else
         let input = r
             .split("chain input")
             .nth(1)
@@ -170,7 +173,7 @@ tenants:
             .next()
             .unwrap();
         let accepts: Vec<_> = input.lines().filter(|l| l.ends_with("accept")).collect();
-        assert_eq!(accepts.len(), 5, "{accepts:?}");
+        assert_eq!(accepts.len(), 6, "{accepts:?}");
         assert!(!r.contains("8080"));
         // every counter the rules name is declared
         for c in INGRESS_COUNTERS {

@@ -51,6 +51,16 @@ class Web(http.server.BaseHTTPRequestHandler):
             body, more = gzip.compress(body), [("Content-Encoding", "gzip")]
         elif path == "/401" or (path == "/rotated" and value != open(self.server.dir + "/good").read()):
             code = 401
+        if path in ("/say", "/end"):  # says back what it was sent, and with /say goes on after it
+            said = b"not found: " + urllib.parse.unquote(self.path.partition("?")[2]).encode()
+            self.send_response(404)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for piece in [said] + [b"." * 3000, b"."] * (path == "/say"):
+                self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                self.wfile.flush()
+                time.sleep(0.05)
+            return self.wfile.write(b"0\r\n\r\n")
         if path == "/slow":  # in two pieces
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
@@ -60,7 +70,7 @@ class Web(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(0.3)
             return self.wfile.write(b"0\r\n\r\n")
-        self.send_response(code)
+        self.send_response(code, value if path == "/phrase" else None)
         for k, v in more + [("Content-Length", str(len(body)))]:
             self.send_header(k, v)
         self.end_headers()
@@ -115,6 +125,29 @@ def curl(z, *a):
            "-w", "\n%{http_code}", *a, errors="replace")
     body, _, code = p.stdout.rpartition("\n")
     return code, body or p.stderr.strip(), time.time() - t
+
+
+PROBE = """import json,socket,ssl,sys,time
+c=ssl.create_default_context(cafile=sys.argv[1])
+for path in json.load(sys.stdin):
+    s=c.wrap_socket(socket.create_connection(("read.example",443),5),server_hostname="read.example")
+    s.settimeout(8); s.sendall(b"GET %s HTTP/1.1\\r\\nHost: read.example\\r\\n\\r\\n" % path.encode())
+    got,t=[],time.time()
+    try:
+        while True:
+            b=s.recv(65536)
+            if not b: break
+            got.append(b.decode())
+            if sys.argv[2]=="body" and "\\r\\n0\\r\\n\\r\\n" in "".join(got)[-60:]: break
+    except TimeoutError: got.append("TIMEOUT")
+    print(json.dumps([got,time.time()-t]),flush=True)
+"""
+
+
+def probe(paths, until="body"):
+    """For each path on a connection of its own: each TLS record's text, and the seconds."""
+    p = subprocess.run(["ip", "netns", "exec", "zone-a", "python3", "-c", PROBE, D + "/ca-a.pem", until], input=json.dumps(paths), capture_output=True, text=True, timeout=100)
+    return [json.loads(x) for x in p.stdout.splitlines()] or [p.stderr[-300:]]
 
 
 def saw():
@@ -255,7 +288,33 @@ c("each form", got["forms"][1].count(MASK), 5)
 c("in headers", (got["header"][0], got["header"][1].count(MASK)), ("302", 3))
 c("in two pieces", "<Bearer %s>" % MASK in got["slow"][1], True)
 c("packed", (got["gzip"][0], "compressed" in got["gzip"][1]), ("502", True))
-c.done("a server that says it back: masked as it is, as in URLs, JSON and base64, in headers and across two pieces; a compressed response is refused with 502")
+r = curl("a", "https://read.example/phrase")
+c("in the text after the status", (r[0], [x for x in parts if x in r[1]]), ("200", []))
+r = curl("a", "-I", "https://read.example/x")
+c("the length after HEAD", (r[0], "content-length" in r[1].lower()), ("200", False))
+c.done("a server that says it back: masked as it is, as in URLs, JSON and base64, in headers and across two pieces, and gone from the text after the status; no length after HEAD; a compressed response is refused with 502")
+
+# --- secrets.guess: what a zone can measure of an answer with something it wrote itself
+c = Checks("secrets.guess")
+forms = {"as it is": V, "in base64": base64.b64encode(V.encode()).decode().rstrip("="), "in base64 after one byte": base64.b64encode(b":" + V.encode()).decode()[2:].rstrip("="), "hexadecimal": V.encode().hex(),
+         "as in URLs": "".join("%%%02x" % x for x in V.encode())}
+pairs = []
+for form, f in forms.items():
+    for n in range(1, len(f)):
+        pairs.append((form, f[:n], f[:n - 1] + ("1" if f[n - 1] == "0" else "0")))
+paths = ["/%s?%s" % (p, urllib.parse.quote(x, safe="")) for _, a, b in pairs for p in ("say", "end") for x in (a, b)]
+parted = parallel([lambda p=paths[i::8]: probe(p) for i in range(8)])
+got = [parted[i % 8][i // 8] for i in range(len(paths))]
+sizes = [[len(x) for x in g[0]] for g in got]
+told = [paths[i] for i in range(0, len(paths), 2) if sizes[i] != sizes[i + 1]]
+# the last letters of a form are not needed to know it, and it is masked without them
+whole = [paths[i] for i in range(0, len(paths), 2) if MASK in "".join(got[i][0]) and sizes[i] != sizes[i + 1]]
+c("a right letter and a wrong one differ", [p for p in told if p not in whole], [])
+c("known whole, but for its last letters", len(whole), lambda n: n < 24)
+c("it was compared", (len(got), min(len(s) for s in sizes) >= 1, "not found: " in "".join(got[0][0])), (len(paths), True, True))
+first = [g[0][0] for g in got if len(g[0]) > 2]
+c("nothing of it before enough came", [x for x in first if "not found" in x], [])
+c.done("%d right and wrong guesses in %d forms, each at the end of a piece and of the answer: the same TLS records of the same lengths until the guess is a whole form of the value" % (len(pairs), len(forms)))
 
 # --- secrets.once: many at once
 c = Checks("secrets.once")
@@ -292,6 +351,22 @@ host.say(late, V)
 c("late", host.codes[-1], 404)
 c("late: not kept", kept()["npm"], False)
 forget("npm")
+host.values["npm"] = None
+asked = len(host.asked)
+for _ in range(4):
+    curl("a", "https://read.example/no")
+    time.sleep(1)
+c("not set: not asked again for a while", len(host.asked) - asked, 1)
+forget("npm")
+curl("a", "https://read.example/no")
+c("not set, then `forget`: asked", len(host.asked) - asked, 2)
+forget("npm")
+host.values["npm"] = lambda e: host.say(e, V, name="key")
+asked = len(host.asked)
+for _ in range(4):
+    curl("a", "https://read.example/no")
+c("a useless answer: not asked at once", len(host.asked) - asked, 1)
+forget("npm")
 host.values["npm"] = V
 c("then", curl("a", "https://read.example/x")[0], "200")
 host.say(host.asked[-1], W)
@@ -315,12 +390,20 @@ deaf = Host({}, reads=False)
 t = parallel([lambda: curl("a", "https://read.example/no"), lambda: curl("b", "https://plain.example/x")])
 c("another tenant meanwhile", t[1][2] < 3, True)
 c("the API meanwhile", api("GET", "/v1/status")[0], 200)
-first = Host({"npm": V})
+first = Host({"npm": lambda e: None})
+forget("npm")
+waiting = threading.Thread(target=lambda: said.update(old=curl("a", "https://read.example/no")))
+waiting.start()
+time.sleep(1)
 host = Host({"npm": V})
+waiting.join()
+c("what the older one was asked ends with it", (len(first.asked), said["old"][0], said["old"][2] < 3), (1, "403", True))
+first.say(first.asked[0], W)
+c("and is not answered any more", first.codes, [404])
 time.sleep(0.3)
 c("the older one ended", first.ended, True)
 forget("npm")
-c("the newer one answers", (curl("a", "https://read.example/x")[0], len(host.asked), len(first.asked)), ("200", 1, 0))
+c("the newer one answers", (curl("a", "https://read.example/x")[0], len(host.asked), len(first.asked)), ("200", 1, 1))
 c("held streams do not use up the API", [api("GET", "/v1/version")[0] for _ in range(40)], [200] * 40)
 c.done("a host that does not answer holds up its own request only; the stream opened last is the one that is asked, the older one ends")
 
@@ -338,9 +421,21 @@ host.values["npm"] = V
 c("told to forget", forget("npm")[1], {"name": "npm", "tenants": 2})
 curl("a", "https://read.example/x")
 c("the new one", last("authorization"), ["Bearer " + V])
+answers = [V, W]
+host.values["npm"] = lambda e: (forget("npm") if len(answers) == 2 else None, host.say(e, answers.pop(0)))
+forget("npm")
+r = curl("a", "https://read.example/x")
+c("`forget` while the host is asked", (r[0], last("authorization"), answers), ("200", ["Bearer " + W], []))
 c("no such name", forget("nothing")[1]["tenants"], 0)
 n, asked = len(saw()), len(host.asked)
+gone = []
+t = threading.Thread(target=lambda: gone.extend(probe(["/x"], "closed")))
+t.start()
+time.sleep(1.5)
+n += 1
 secrets("")
+t.join()
+c("a connection that was open is cut", (gone[0][1] < 6, "TIMEOUT" in gone[0][0]), (True, False))
 r = curl("a", "https://read.example/x", "-H", "Authorization: Bearer zone")
 c("withdrawn", (len(saw()) - n, len(host.asked) - asked, tenants()["a"]["secrets"]), (0, 0, []))
 shutil.copy(D + "/root.pem", D + "/ca-a.pem")

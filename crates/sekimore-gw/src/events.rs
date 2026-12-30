@@ -62,6 +62,21 @@ struct Inner {
 #[derive(Default)]
 pub struct Events(Mutex<Inner>);
 
+/// There is no value.
+#[derive(Debug)]
+pub struct No {
+    /// For the zone and the records
+    pub why: String,
+    /// The host said so itself: it needs a person to change that
+    pub said: bool,
+}
+
+impl From<String> for No {
+    fn from(why: String) -> No {
+        No { why, said: false }
+    }
+}
+
 /// Closes the question when nobody waits for its answer any more.
 struct Asked<'a>(&'a Events, Arc<str>);
 
@@ -107,8 +122,8 @@ impl Events {
         self.lock().listener.is_some()
     }
 
-    /// Asks and waits for the answer. The error is for the zone and the records.
-    pub async fn ask(&self, q: &Question) -> Result<Secret, String> {
+    /// Asks and waits for the answer.
+    pub async fn ask(&self, q: &Question) -> Result<Secret, No> {
         let nobody = "nobody on the host answers for secrets now";
         let id = random().map_err(|e| format!("no random numbers: {e}"))?;
         let line = json!({
@@ -125,10 +140,10 @@ impl Events {
         let _asked = {
             let mut g = self.lock();
             let Some(l) = &g.listener else {
-                return Err(nobody.into());
+                return Err(nobody.to_string().into());
             };
             if l.try_send(format!("{line}\n")).is_err() {
-                return Err("the host does not read what it is asked".into());
+                return Err("the host does not read what it is asked".to_string().into());
             }
             let open = Open {
                 stream: g.streams,
@@ -141,12 +156,15 @@ impl Events {
         };
         match timeout(ANSWER_TIME, rx).await {
             Ok(Ok(Some(v))) => Ok(v),
-            Ok(Ok(None)) => Err("not set on the host".into()),
-            Ok(Err(_)) => Err("the host gave no usable answer".into()),
-            Err(_) => Err(format!(
-                "no answer from the host within {} seconds",
-                ANSWER_TIME.as_secs()
-            )),
+            Ok(Ok(None)) => Err(No {
+                why: "not set on the host".into(),
+                said: true,
+            }),
+            Ok(Err(_)) => Err("the host gave no usable answer".to_string().into()),
+            Err(_) => {
+                let secs = ANSWER_TIME.as_secs();
+                Err(format!("no answer from the host within {secs} seconds").into())
+            }
         }
     }
 
@@ -277,10 +295,10 @@ mod tests {
     }
 
     fn good() -> Value {
-        json!({"tenant": "a", "name": "npm", "value_base64": "c2VjcmV0LTEyMw=="})
+        json!({"tenant": "a", "name": "npm", "value_base64": "c2VjcmV0LTEyMzQ1"})
     }
 
-    fn ask(ev: &Arc<Events>) -> tokio::task::JoinHandle<Result<Secret, String>> {
+    fn ask(ev: &Arc<Events>) -> tokio::task::JoinHandle<Result<Secret, No>> {
         let ev = ev.clone();
         tokio::spawn(async move { ev.ask(&q("npm")).await })
     }
@@ -296,20 +314,20 @@ mod tests {
             (&json!("a"), &json!("npm"), &json!("needed"))
         );
         assert_eq!(answer(&ev, &e["id"], good()), 200);
-        assert_eq!(waiting.await.unwrap().unwrap().bytes(), b"secret-123");
+        assert_eq!(waiting.await.unwrap().unwrap().bytes(), b"secret-12345");
         assert_eq!(answer(&ev, &e["id"], good()), 404);
         for (body, code) in [
             (
-                json!({"tenant": "b", "name": "npm", "value_base64": "c2VjcmV0LTEyMw=="}),
+                json!({"tenant": "b", "name": "npm", "value_base64": "c2VjcmV0LTEyMzQ1"}),
                 409,
             ),
             (
-                json!({"tenant": "a", "name": "other", "value_base64": "c2VjcmV0LTEyMw=="}),
+                json!({"tenant": "a", "name": "other", "value_base64": "c2VjcmV0LTEyMzQ1"}),
                 409,
             ),
             (json!({"tenant": "a", "name": "npm"}), 400),
             (
-                json!({"tenant": "a", "name": "npm", "missing": true, "value_base64": "c2VjcmV0LTEyMw=="}),
+                json!({"tenant": "a", "name": "npm", "missing": true, "value_base64": "c2VjcmV0LTEyMzQ1"}),
                 400,
             ),
             (
@@ -347,13 +365,14 @@ mod tests {
             ),
             200
         );
-        assert_eq!(waiting.await.unwrap().unwrap_err(), "not set on the host");
+        let no = waiting.await.unwrap().unwrap_err();
+        assert_eq!((no.why.as_str(), no.said), ("not set on the host", true));
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_an_answer_it_ends() {
         let ev = Arc::new(Events::default());
-        assert!(ev.ask(&q("npm")).await.unwrap_err().contains("nobody"));
+        assert!(ev.ask(&q("npm")).await.unwrap_err().why.contains("nobody"));
         let mut l = listener(&ev).await;
         let waiting = ask(&ev);
         let late = asked(&mut l).await;
@@ -362,6 +381,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_err()
+                .why
                 .contains("within 20 seconds")
         );
         assert_eq!(answer(&ev, &late["id"], good()), 404);

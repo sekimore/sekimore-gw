@@ -2,8 +2,9 @@
 //! one fixed folder, and environment variables. Whoever starts the container puts them there
 //! without reading them.
 //!
-//! There is no private key and no secret in it, and nothing that is run by itself. It is of one
-//! making of the tenant and of the rules in force then.
+//! There is no private key and no secret in it, and nothing that is run by itself: the one program
+//! is run by whoever works in the container. It is of one making of the tenant and of the rules in
+//! force then.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -19,21 +20,39 @@ use serde_json::{Value, json};
 pub const FOLDER: &str = "/opt/sekimore/gateway";
 const FORMAT: u64 = 1;
 const CA: &str = "ca.crt";
+const PROGRAM: &str = "sekimore";
+
+/// The command for the zone, which the package has next to this program.
+pub fn program() -> Result<Vec<u8>, String> {
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize());
+    let mut path = exe.map_err(|e| e.to_string())?;
+    path.set_file_name("zone");
+    path.push(PROGRAM);
+    std::fs::read(&path).map_err(|e| {
+        let path = path.display();
+        format!("{path}: {e}. The package has it: packaging/deb/build.sh")
+    })
+}
 
 pub fn of(
     name: &str,
     instance: Option<&str>,
     ca_pem: &str,
+    program: &[u8],
     rules: &RuleSet,
     handlers: &BTreeMap<String, HandlerKind>,
 ) -> Value {
-    let file = |path: &str, text: &str| json!({"path": path, "mode": "0444", "content_base64": BASE64_STANDARD.encode(text)});
+    let file = |path: &str, mode: &str, content: &[u8]| json!({"path": path, "mode": mode, "content_base64": BASE64_STANDARD.encode(content)});
     json!({
         "format": FORMAT,
         "name": name,
         "instance": instance,
         "folder": FOLDER,
-        "files": [file(CA, ca_pem), file("gitconfig", &gitconfig(rules, handlers))],
+        "files": [
+            file(CA, "0444", ca_pem.as_bytes()),
+            file("gitconfig", "0444", gitconfig(rules, handlers).as_bytes()),
+            file(PROGRAM, "0555", program),
+        ],
         // only what the approved rules name, and they have no key for that yet
         "env": [],
     })
@@ -108,7 +127,14 @@ mod tests {
         let handlers = handlers
             .iter()
             .map(|h| (h.to_string(), HandlerKind::ReadOnly));
-        of("a", Some("5f"), "PEM\n", &rules, &handlers.collect())
+        of(
+            "a",
+            Some("5f"),
+            "PEM\n",
+            b"\x7fELF\0\xff",
+            &rules,
+            &handlers.collect(),
+        )
     }
 
     fn text(b: &Value, path: &str) -> String {
@@ -143,6 +169,10 @@ mod tests {
             std::fs::read_to_string(dir.join("ca.crt")).unwrap(),
             "PEM\n"
         );
+        let program = dir.join("sekimore");
+        assert_eq!(std::fs::read(&program).unwrap(), b"\x7fELF\0\xff");
+        let mode = program.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o555);
         assert!(write(&b, &dir).unwrap_err().ends_with("not empty"));
         for path in ["../x", "/x", "a/../../x"] {
             let to = dir.join("sub");
