@@ -54,13 +54,17 @@ A new release becomes the latest one unless it is a draft, a prerelease, or sent
 Some answers have parts of the gateway's own:
 
 - `issue.sub_issues`: an issue of a repository this zone may not read is `{"hidden": true}`.
+- An issue whose parent is in a repository this zone may not read has `"parent_hidden": true` in
+  place of `parent_issue_url`.
 - `issue.tasks`: `{"tasks": [{"id", "checked", "text", "heading", "parent"}]}`, the boxes in the text
   of an issue or pull request, or with `comment_id` of a comment in its conversation.
 - `issue.check`: `{"changed", "task"}`. `match` is a part of the item's text and has to fit exactly
   one; `under` (its heading) and `parent` (the item it is nested in) narrow it; or `task_id` from
   `issue.tasks`. Only the box changes.
 - `pr.merge` with `delete_branch`: the forge's answer and `branch_deleted`, and `branch_message` when
-  it is false. The merge is made then all the same.
+  it is false (somebody pushed to it, or the forge protects it). The merge is made then all the same.
+  The default branch and those the rules name in `bases` are not deleted: with one of them the call
+  is refused and nothing is merged.
 
 ### Paging
 

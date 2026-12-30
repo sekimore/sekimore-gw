@@ -6,8 +6,12 @@
 //! character, and checks that the one character is all that changed before anything is written.
 //!
 //! An item is what GitHub renders as a box: a list marker (`-`, `*`, `+`, or `1.` / `1)`) at the
-//! start of a line after indentation, then `[ ]` or `[x]`, outside a code fence. A `[ ]` in a
-//! sentence or a code block is not an item.
+//! start of a line after indentation, then `[ ]` or `[x]`, outside a code block and an HTML comment.
+//! A `[ ]` in a sentence is not an item. Code that is indented inside a list item is not told from
+//! a nested item.
+//!
+//! What an item says is passed through `clean` first, which takes secrets out: the zone picks by
+//! what it is shown, and a pick on the text itself would let it guess a secret letter by letter.
 //!
 //! An item is picked by its text, which has to name exactly one, narrowed by the section it sits
 //! in (the nearest heading above it) and the item it is nested in. The last resort is an id
@@ -90,10 +94,19 @@ fn short_id(heading: &str, parent: &str, text: &str, nth: usize) -> String {
         .collect()
 }
 
+/// The mark and length of the fence a line begins with, and what comes after it.
+fn fence_of(line: &str) -> Option<(char, usize, &str)> {
+    let c = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = line.trim_start_matches(c);
+    let n = line.len() - rest.len();
+    (n >= 3).then_some((c, n, rest))
+}
+
 /// Every box in `text`, in order.
-pub fn tasks(text: &str) -> Vec<Task> {
+pub fn tasks(text: &str, clean: impl Fn(&str) -> String) -> Vec<Task> {
     let mut out: Vec<Task> = Vec::new();
-    let mut fence: Option<char> = None;
+    let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
     let mut heading = String::new();
     // Open list items: (indent, text), so a nested item knows its parent
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -101,14 +114,24 @@ pub fn tasks(text: &str) -> Vec<Task> {
     for (i, raw) in text.split('\n').enumerate() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let trimmed = line.trim_start();
-        if let Some(f) = fence {
-            if trimmed.starts_with(&f.to_string().repeat(3)) {
+        if let Some((mark, long)) = fence {
+            if fence_of(trimmed)
+                .is_some_and(|(c, n, rest)| c == mark && n >= long && rest.trim().is_empty())
+            {
                 fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = trimmed.chars().next();
+        if comment || (trimmed.starts_with("<!--") && !is_code(line, &stack)) {
+            comment = !trimmed.contains("-->");
+            continue;
+        }
+        if is_code(line, &stack) {
+            continue;
+        }
+        // "```x```" is code in a sentence
+        if let Some((c, n, _)) = fence_of(trimmed).filter(|f| f.0 == '~' || !f.2.contains('`')) {
+            fence = Some((c, n));
             continue;
         }
         if let Some(h) = trimmed.strip_prefix('#') {
@@ -116,7 +139,7 @@ pub fn tasks(text: &str) -> Vec<Task> {
             if trimmed.len() - level_rest.len() <= 6
                 && (level_rest.is_empty() || level_rest.starts_with(' '))
             {
-                heading = level_rest.trim().trim_end_matches('#').trim().to_string();
+                heading = clean(level_rest.trim().trim_end_matches('#').trim());
                 stack.clear();
                 continue;
             }
@@ -138,25 +161,31 @@ pub fn tasks(text: &str) -> Vec<Task> {
         let rest = &line[body_at..];
         let item_text = match task_box(rest) {
             Some((checked, mark, t)) => {
-                let key = (heading.clone(), parent.clone(), t.to_string());
+                let t = clean(t);
+                let key = (heading.clone(), parent.clone(), t.clone());
                 let nth = seen.entry(key).or_insert(0);
                 out.push(Task {
-                    id: short_id(&heading, &parent, t, *nth),
+                    id: short_id(&heading, &parent, &t, *nth),
                     checked,
-                    text: t.to_string(),
+                    text: t.clone(),
                     heading: heading.clone(),
                     parent: parent.clone(),
                     line: i,
                     mark: body_at + mark,
                 });
                 *nth += 1;
-                t.to_string()
+                t
             }
-            None => rest.trim().to_string(),
+            None => clean(rest.trim()),
         };
         stack.push((indent, item_text));
     }
     out
+}
+
+/// Four spaces are code where no list is open.
+fn is_code(line: &str, stack: &[(usize, String)]) -> bool {
+    stack.is_empty() && (line.starts_with("    ") || line.starts_with('\t'))
 }
 
 /// How an item is picked.
@@ -245,6 +274,27 @@ mod tests {
     use super::*;
 
     const DOC: &str = "Intro with a [ ] in a sentence.\n\n## Deploy\n\n- [ ] build\n- [x] push image\n- Staging\n  - [ ] smoke test\n- Production\n  - [ ] smoke test\n\n```\n- [ ] not a box\n```\n\n## Docs\n\n1. [ ] update README\n* [X] changelog\n";
+
+    fn tasks(text: &str) -> Vec<Task> {
+        super::tasks(text, str::to_string)
+    }
+
+    #[test]
+    fn code_and_comments_have_no_items() {
+        for hidden in [
+            "````\n```\n- [ ] no\n```\n- [ ] no\n````",
+            "~~~\n```\n- [ ] no\n~~~",
+            "```sh\n- [ ] no\n``` x\n- [ ] no\n```",
+            "text\n\n    - [ ] no\n\t- [ ] no",
+            "<!--\n- [ ] no\n-->",
+            "<!-- one line -->",
+            "```x``` begins a sentence",
+        ] {
+            let all = tasks(&format!("{hidden}\n\n- [ ] yes\n    - [ ] nested\n"));
+            let texts: Vec<&str> = all.iter().map(|t| t.text.as_str()).collect();
+            assert_eq!(texts, ["yes", "nested"], "{hidden}");
+        }
+    }
 
     #[test]
     fn only_rendered_boxes_are_items() {

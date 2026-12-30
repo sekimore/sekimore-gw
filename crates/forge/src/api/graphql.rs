@@ -56,7 +56,8 @@ pub const PARTS: &str = "query($item:ID!,$field:ID!){ item: node(id:$item){ ... 
 pub const PART: &str =
     "query($item:ID!){ item: node(id:$item){ ... on ProjectV2Item { project{ id } } } }";
 
-const THREADS: &str = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ number reviewThreads(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved isOutdated path line comments(first:100){ totalCount nodes{ databaseId author{ login } body createdAt url } } } } } } }";
+// without the last argument it is served under an old name too, which REST answers with a redirect
+const THREADS: &str = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String){ repository(owner:$owner,name:$name,followRenames:false){ pullRequest(number:$number){ number reviewThreads(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved isOutdated path line comments(first:100){ totalCount nodes{ databaseId author{ login } body createdAt url } } } } } } }";
 const RESOLVE: &str = "mutation($thread:ID!){ resolveReviewThread(input:{threadId:$thread}){ thread{ id isResolved } } }";
 const UNRESOLVE: &str = "mutation($thread:ID!){ unresolveReviewThread(input:{threadId:$thread}){ thread{ id isResolved } } }";
 /// Which pull request a conversation is on: its id alone names it anywhere at the forge.

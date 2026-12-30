@@ -341,6 +341,38 @@ fn what_a_sender_can_make_large_is_bounded() {
     );
 }
 
+/// Trees and blobs are kept as a help to learn names: a limit ends the help, not the reading.
+#[test]
+fn what_is_kept_of_trees_and_blobs_has_limits_of_its_own() {
+    let blob = |i: u32| [format!("{i:07}").as_bytes(), &[b'x'; 20_000]].concat();
+    // a hundred of them, a hundred more as deltas on the first, and a delta on the last of these
+    let all: Vec<Vec<u8>> = (0..200).map(blob).collect();
+    let named = |base: &[u8], to: &[u8]| Entry::Ref(Oid::of("blob", base), delta(base, to));
+    let mut entries: Vec<Entry> = (0..100)
+        .map(|i| Entry::Whole(BLOB, all[i].clone()))
+        .collect();
+    entries.extend((100..200).map(|i| named(&all[0], &all[i])));
+    entries.push(named(&all[199], b"end"));
+    let p = pack(&entries);
+    let unknown = |l: Limits| read_with(&p, 65536, l).unwrap().unknown;
+    assert_eq!(unknown(Limits::default()), 0);
+    let memory = Limits {
+        memory: 1 << 20,
+        ..Limits::default()
+    };
+    let plain = Limits {
+        plain: 1 << 20,
+        ..Limits::default()
+    };
+    let delta_output = Limits {
+        delta_output: 1 << 20,
+        ..Limits::default()
+    };
+    for l in [memory, plain, delta_output] {
+        assert_eq!(unknown(l.clone()), 1, "{l:?}");
+    }
+}
+
 #[test]
 fn malformed_packs_are_errors() {
     let a = commit(&[], true, "one");

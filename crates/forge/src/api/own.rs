@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::ops::Kind::{self, *};
 use super::tasks::{self, Pick, PickError, Task};
-use super::{Answer, Request, bad, get, perm};
+use super::{Answer, Redactor, Request, bad, get, perm};
 use crate::rules::{Denied, Forge, Repo, plain};
 
 pub struct OwnOp {
@@ -202,7 +202,7 @@ impl Own {
     }
 
     /// Goes on from a good reply.
-    pub fn next(&mut self, forge: &Forge, v: &Value) -> Result<Next, Denied> {
+    pub fn next(&mut self, forge: &Forge, v: &Value, redactor: &Redactor) -> Result<Next, Denied> {
         let unread = |what: &str| {
             let why = format!("the forge's reply does not say {what}");
             Err(Denied::new("forge_reply", why))
@@ -278,7 +278,7 @@ impl Own {
                 let action = if change.is_some() { "check" } else { "read" };
                 forge.authorize(&repo.name, perm(&format!("{kind}:{action}"))?)?;
                 match comment {
-                    None => self.tasks(v),
+                    None => self.tasks(v, redactor),
                     Some(id) => {
                         self.at = At::Comment;
                         let target = format!("/repos/{}/issues/comments/{id}", repo.name);
@@ -290,7 +290,7 @@ impl Own {
                 let on = v.get("issue_url").and_then(Value::as_str);
                 let on = on.and_then(|u| u.rsplit('/').next()?.parse::<u64>().ok());
                 match on {
-                    Some(n) if n == number => self.tasks(v),
+                    Some(n) if n == number => self.tasks(v, redactor),
                     Some(_) => Err(bad(format!("the comment is not on #{number}"))),
                     None => unread("where the comment is"),
                 }
@@ -302,7 +302,7 @@ impl Own {
     }
 
     /// The boxes in the text of `v`, or one of them changed.
-    fn tasks(&mut self, v: &Value) -> Result<Next, Denied> {
+    fn tasks(&mut self, v: &Value, redactor: &Redactor) -> Result<Next, Denied> {
         let Work::Tasks {
             comment,
             change,
@@ -312,7 +312,7 @@ impl Own {
             return Ok(Next::Reply);
         };
         let text = v.get("body").and_then(Value::as_str).unwrap_or_default();
-        let all = tasks::tasks(text);
+        let all = tasks::tasks(text, |t| redactor.text(t));
         let Some((pick, checked)) = change.as_deref() else {
             return Ok(Next::Answer(json!({"tasks": all})));
         };

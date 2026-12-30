@@ -652,7 +652,7 @@ impl Exchange {
                     ));
                 }
             };
-            return Ok(match own.next(&self.forge, &v)? {
+            return Ok(match own.next(&self.forge, &v, redactor)? {
                 own::Next::Send(q) => Step::Send(q),
                 own::Next::Answer(mut v) => {
                     redactor.json(&mut v);
@@ -692,7 +692,7 @@ impl Exchange {
             };
             let step = ask(
                 repo.owner(),
-                format!("/repos/{}/git/ref/heads/{}", repo.name, path_of(branch)),
+                format!("/repos/{}/branches/{}", repo.name, escape(branch)),
             );
             self.wait = Wait::Merged(answer);
             return Ok(step);
@@ -776,6 +776,20 @@ impl Exchange {
                                 "{} is not a branch of {} a push may write, so it is not deleted; nothing was merged",
                                 plain(branch),
                                 repo.name
+                            ),
+                        ));
+                    }
+                    // stricter than the 0.3 gateway: other pull requests may go into these
+                    let default = text("/base/repo/default_branch");
+                    if default.is_empty() {
+                        return Err(unread("which branch is the default one"));
+                    }
+                    if branch == default || repo.is_named_base(branch) {
+                        return Err(Denied::new(
+                            "head_not_allowed",
+                            format!(
+                                "{} is the default branch or one that pull requests go into (bases), so it is not deleted; nothing was merged",
+                                plain(branch)
                             ),
                         ));
                     }
@@ -1022,6 +1036,32 @@ impl Exchange {
             .into_bytes();
             return Ok(out);
         };
+        let readable = |i: &Value| {
+            let url = i
+                .get("repository_url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = url.rsplit_once("/repos/").map_or("", |u| u.1);
+            let read = perm("issue:read").and_then(|p| self.forge.authorize(name, p));
+            read.is_ok()
+        };
+        // where an issue's parent is, is a word about that repository too
+        let parent = |i: &mut Value| {
+            let Some(url) = i.get("parent_issue_url").and_then(Value::as_str) else {
+                return;
+            };
+            let repo = url.rsplit_once("/issues/").map_or("", |u| u.0);
+            if !readable(&json!({"repository_url": repo})) {
+                if let Some(o) = i.as_object_mut() {
+                    o.remove("parent_issue_url");
+                    o.insert("parent_hidden".into(), true.into());
+                }
+            }
+        };
+        match &mut v {
+            Value::Array(list) => list.iter_mut().for_each(parent),
+            one => parent(one),
+        }
         match &self.what {
             What::Rest { call, repo } if good => {
                 if call.op.extra == Extra::IssueList
@@ -1032,15 +1072,6 @@ impl Exchange {
                     })?;
                     list.retain(|i| i.get("pull_request").is_none_or(Value::is_null));
                 }
-                let readable = |i: &Value| {
-                    let url = i
-                        .get("repository_url")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let name = url.rsplit_once("/repos/").map_or("", |u| u.1);
-                    let read = perm("issue:read").and_then(|p| self.forge.authorize(name, p));
-                    read.is_ok()
-                };
                 match call.op.extra {
                     Extra::SubIssues => {
                         let list = v.as_array_mut().ok_or_else(|| {
@@ -1062,13 +1093,23 @@ impl Exchange {
                 out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
             }
             // GraphQL says 200 to everything
-            What::Graph { .. }
-                if r.status == 200
-                    && v.get("errors")
-                        .and_then(Value::as_array)
-                        .is_some_and(|e| !e.is_empty()) =>
-            {
-                out.status = 422;
+            What::Graph { op, number, .. } if r.status == 200 => {
+                let failed = v.get("errors").and_then(Value::as_array);
+                let failed = failed.is_some_and(|e| !e.is_empty());
+                let pull = v
+                    .pointer("/data/repository/pullRequest")
+                    .filter(|p| !p.is_null());
+                let other =
+                    pull.and_then(|p| p.get("number")).and_then(Value::as_u64) != Some(*number);
+                if op.about == About::PullByName && other && (pull.is_some() || !failed) {
+                    return Err(Denied::new(
+                        "forge_reply",
+                        "the forge's reply does not say which pull request it is",
+                    ));
+                }
+                if failed {
+                    out.status = 422;
+                }
             }
             _ => {}
         }
@@ -1087,11 +1128,14 @@ impl Exchange {
             return Ok(deleted(answer, Ok(())));
         }
         let v = serde_json::from_slice::<Value>(r.body).unwrap_or_default();
-        let at = v.pointer("/object/sha").and_then(Value::as_str);
-        let named = v.get("ref").and_then(Value::as_str) == Some(&format!("refs/heads/{branch}"));
+        let at = v.pointer("/commit/sha").and_then(Value::as_str);
+        let named = v.get("name").and_then(Value::as_str) == Some(branch);
         if r.status != 200 || !named || at != Some(sha) {
             let why = "the forge does not say that it still is at the commit that was merged";
             return Ok(deleted(answer, Err(why.into())));
+        }
+        if v.get("protected").and_then(Value::as_bool) != Some(false) {
+            return Ok(deleted(answer, Err("the forge protects it".into())));
         }
         // in one piece, as the 0.3 gateway has always sent it
         let target = format!("/repos/{}/git/refs/heads/{}", repo.name, escape(branch));
