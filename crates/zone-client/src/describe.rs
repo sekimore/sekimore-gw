@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::api::{FAILED, Fail, USAGE, fail};
+use crate::api::{self, FAILED, Fail, Place, Service, USAGE, Way, fail};
 use crate::args::{Args, number, pair};
 use crate::show::at;
 use crate::text::line;
@@ -33,6 +33,8 @@ pub struct Command {
     target: bool,
     /// `json`, `text` or `message`
     pub reply: String,
+    /// Seconds, when it can take long
+    takes: Option<u64>,
     /// Why this client cannot do it
     pub hidden: Option<String>,
     /// Why this zone may not, as the gateway says
@@ -62,17 +64,42 @@ fn unknown(v: &Value) -> Option<String> {
         .find(|r| !KNOWN.contains(&r.as_str()))
 }
 
+/// `theirs`: what the gateway speaks.
+pub fn other_version(service: &str, theirs: &str) -> String {
+    format!(
+        "{service}: this program ({}) speaks protocol {PROTOCOL} and {theirs}. The container has the files of another version of the gateway: a person has to start it anew",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 impl Description {
+    /// Asks the service what it offers.
+    pub async fn of(place: &Place, service: &Service) -> Result<Description, Fail> {
+        match api::describe(place, service).await {
+            Ok(v) => Description::read(&service.name, &v),
+            Err(mut e) if e.other_version => {
+                e.why = other_version(
+                    &service.name,
+                    &format!("the gateway another one ({})", e.why),
+                );
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn read(service: &str, v: &Value) -> Result<Description, Fail> {
         if v["protocol"] != PROTOCOL {
-            let theirs = v["protocol"]
-                .as_u64()
-                .map_or("none".into(), |p| p.to_string());
+            let theirs = v["protocol"].as_u64();
+            let theirs = theirs.map_or("no protocol this program knows".into(), |p| {
+                format!("protocol {p}")
+            });
+            let version = v["version"]
+                .as_str()
+                .map_or(String::new(), |v| format!(" ({})", line(v)));
             return fail(
                 FAILED,
-                format!(
-                    "{service}: this program speaks protocol {PROTOCOL} and the gateway {theirs}. The container has the files of another version of the gateway: a person has to start it anew"
-                ),
+                other_version(service, &format!("the gateway{version} {theirs}")),
             );
         }
         let Some(all) = v["commands"].as_array() else {
@@ -143,6 +170,7 @@ fn command(c: &Value, whole: &Option<String>) -> Option<Command> {
         args,
         target: c["target"] == true,
         reply: reply.into(),
+        takes: c["timeout_s"].as_u64(),
         hidden,
         refused: (c["allowed"] == false).then(|| at(c, "/why")),
     })
@@ -154,8 +182,21 @@ impl Command {
         self.name.replace(' ', ".")
     }
 
+    pub fn way(&self) -> Way {
+        Way {
+            writes: !self.reads,
+            takes: self.takes,
+        }
+    }
+
     pub fn has(&self, arg: &str) -> bool {
         self.args.iter().any(|a| a.name == arg)
+    }
+
+    /// ` [not allowed: …]`, or nothing.
+    pub fn not_allowed(&self) -> String {
+        let why = self.refused.as_ref();
+        why.map_or(String::new(), |w| format!(" [not allowed: {w}]"))
     }
 
     /// The line of a list of commands.
@@ -164,8 +205,7 @@ impl Command {
             (Some(w), _) => {
                 format!(" [not available: needs {w}, which this program does not know]")
             }
-            (_, Some(w)) => format!(" [not allowed: {w}]"),
-            _ => String::new(),
+            _ => self.not_allowed(),
         };
         format!("  {service} {}  {}{why}", self.name, self.about)
     }
@@ -189,18 +229,22 @@ impl Command {
             if a.required {
                 usage += &format!(" {flag}");
             }
-            let mut help = a.help.clone();
+            // null has no other way to a command line
+            let mut help = a.help.replace("null for none", "none clears it");
             if matches!(a.kind.as_str(), "map" | "list") {
                 help += " (repeat for more)";
             }
-            if a.nullable {
+            if a.nullable && !help.contains("none clears it") {
                 help += " (none clears it)";
             }
             options += &format!("\n      {flag:<28} {help}");
         }
         format!(
-            "{}\n\n{usage} [OPTIONS]\n\nOptions:{options}\n      --json{:<23} Print the answer as JSON\n\nPermission: {}",
-            self.about, "", self.permission
+            "{}{}\n\n{usage} [OPTIONS]\n\nOptions:{options}\n      --json{:<23} Print the answer as JSON\n\nPermission: {}",
+            self.about,
+            self.not_allowed(),
+            "",
+            self.permission
         )
     }
 
@@ -406,12 +450,12 @@ mod tests {
         assert!(
             read(json!({"protocol": 2, "commands": []}))
                 .unwrap()
-                .contains("and the gateway 2")
+                .contains("and the gateway protocol 2")
         );
         assert!(
             read(json!({"operations": []}))
                 .unwrap()
-                .contains("and the gateway none")
+                .contains("and the gateway no protocol this program knows")
         );
         assert!(read(json!({"protocol": 1})).is_some());
         let all = json!({"protocol": 1, "requires": ["new"], "commands": [{"name": "a", "permission": "x:read"}]});

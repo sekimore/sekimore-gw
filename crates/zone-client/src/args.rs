@@ -76,8 +76,25 @@ impl Args {
         Ok(all.pop())
     }
 
+    /// Where no value means a default: an empty one is a variable that was not set, and taking the
+    /// default for it would do something nobody asked for.
+    pub fn filled(&mut self, name: &str) -> Result<Option<String>, Fail> {
+        match self.text(name)? {
+            Some(t) if t.trim().is_empty() => fail(
+                USAGE,
+                format!("--{name} is empty: give it a value or leave it out"),
+            ),
+            t => Ok(t),
+        }
+    }
+
     pub fn number(&mut self, name: &str) -> Result<Option<u64>, Fail> {
-        self.text(name)?.map(|t| number(name, &t)).transpose()
+        let n = self.text(name)?.map(|t| number(name, &t)).transpose()?;
+        let of_a_thing = name == "number" || name.ends_with("-id");
+        if of_a_thing && n == Some(0) {
+            return fail(USAGE, format!("--{name}: there is no 0"));
+        }
+        Ok(n)
     }
 
     /// `--json`, and `--json=false`.

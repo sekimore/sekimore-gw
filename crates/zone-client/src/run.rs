@@ -86,7 +86,7 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     if is_github && github::GONE.contains(&words.split(' ').next().unwrap_or_default()) {
         return fail(FAILED, format!("this gateway has no `github {words}`"));
     }
-    let d = Description::read(&service.name, &api::describe(place, service).await?)?;
+    let d = Description::of(place, service).await?;
     let own = github::all().find(|c| is_github && c.0 == words);
     let found = d.find(&words);
     if own.is_none() && found.is_none() {
@@ -95,16 +95,29 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     if help {
         return out.say(match (own, found) {
             (Some((name, options, about)), _) => {
-                format!("{about}\n\nUsage: sekimore github {name} {options} [--repo <ORG/REPO>]")
+                let not = d
+                    .op(github::op_of(name))
+                    .map_or(String::new(), Command::not_allowed);
+                format!(
+                    "{about}{not}\n\nUsage: sekimore github {name} {options} [--repo <ORG/REPO>]"
+                )
             }
             (_, Some(c)) => c.help(&service.name),
             _ => String::new(),
         });
     }
     let mut repo = String::new();
-    if is_github && (own.is_some() || found.is_some_and(|c| c.has("repo"))) {
-        let env = std::env::var("SEKIMORE_REPO").ok();
-        repo = the_repo(&d.rules, args.text("repo")?, env, origin)?;
+    let of_board = words.starts_with("project ") && words != "project add-item";
+    if is_github && of_board {
+        // 0.3 took it here as well; a board has none
+        args.text("repo")?;
+    } else if is_github && (own.is_some() || found.is_some_and(|c| c.has("repo"))) {
+        repo = the_repo(
+            &d.rules,
+            args.filled("repo")?,
+            std::env::var("SEKIMORE_REPO").ok(),
+            origin,
+        )?;
     }
     let mut go = Go {
         place,
@@ -144,7 +157,7 @@ fn no_such_command(
     let name = &service.name;
     let begins = |c: &str| words.is_empty() || c.starts_with(&format!("{words} "));
     // what 0.3 had is shown in its own words; what cannot be done here only when asked for
-    let own = |c: &str| name == "github" && github::all().any(|o| o.0 == c);
+    let own = |c: &str| name == "github" && github::has_own(c);
     let shown = |c: &&Command| {
         begins(&c.name)
             && !own(&c.name)
@@ -160,7 +173,15 @@ fn no_such_command(
         all.extend(
             github::all()
                 .filter(|o| begins(o.0))
-                .map(|(n, _, about)| format!("  github {n}  {about}")),
+                .map(|o| {
+                    (
+                        o,
+                        d.op(github::op_of(o.0))
+                            .map_or(String::new(), Command::not_allowed),
+                    )
+                })
+                .filter(|(_, not)| unavailable || not.is_empty())
+                .map(|((n, _, about), not)| format!("  github {n}  {about}{not}")),
         );
     }
     all.sort();
@@ -203,7 +224,7 @@ async fn described(go: &mut Go<'_, '_>, c: &Command, args: &mut Args) -> Result<
         go.place,
         go.service,
         &c.op(),
-        !c.reads,
+        c.way(),
         &fields,
         target.as_deref(),
     )
@@ -288,7 +309,7 @@ async fn whoami(
 ) -> Result<(), Fail> {
     let mut all = Map::new();
     for s in services {
-        let d = Description::read(&s.name, &api::describe(place, s).await?)?;
+        let d = Description::of(place, s).await?;
         if json {
             all.insert(s.name.clone(), d.rules);
         } else if s.name == "github" {
@@ -385,7 +406,7 @@ fn rules_text(rules: &Value) -> String {
         out += &format!("\n    signing {}", at(r, "/signing"));
     }
     if !boards.is_empty() {
-        out += "\nboards (--board <number>; a line's - removes):";
+        out += "\nboards (--board <number>, or the whole name; a line's - removes):";
     }
     for b in boards {
         out += &format!(
@@ -457,7 +478,7 @@ mod tests {
             "permissions (every repo; a repo line's - removes; a read-only repo has none of the writes): pr:merge pr:read project:read\nrepos:\
              \n  o/app (read-write)\n    push   me/*\n    bases  main\n    tags   v* (annotated and signed)\n    delete branches and tags may be deleted, and an existing tag moved\n    signing required\
              \n  o/lib (read-write) -pr:merge\n    push   (none)\n    bases  any\n    signing off\
-             \n  o/doc (read-only)\nboards (--board <number>; a line's - removes):\n  orgs/o/projects/3\n  orgs/o/projects/4 -project:read"
+             \n  o/doc (read-only)\nboards (--board <number>, or the whole name; a line's - removes):\n  orgs/o/projects/3\n  orgs/o/projects/4 -project:read"
         );
         rules_text(&json!(null));
     }
