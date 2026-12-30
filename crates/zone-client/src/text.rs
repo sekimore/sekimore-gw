@@ -7,15 +7,25 @@ use serde_json::Value;
 /// are its neighbours: a joiner or an emoji sign is kept where a script or an emoji has it, and
 /// nowhere else, since a row of them can carry a message only a program sees.
 fn is_hidden(before: Option<char>, c: char, after: Option<char>) -> bool {
-    let joins = |c: Option<char>| {
-        matches!(c, Some('\u{600}'..='\u{1cff}' | '\u{2190}'..='\u{27ff}' | '\u{2900}'..='\u{2bff}' | '\u{a840}'..='\u{abff}'
-            | '\u{fe0f}' | '\u{1f000}'..='\u{1faff}') if !c.is_some_and(is_blank))
+    let script = |c: Option<char>| {
+        c.is_some_and(|c| {
+            matches!(c, '\u{600}'..='\u{1cff}' | '\u{a840}'..='\u{abff}') && !is_blank(c)
+        })
+    };
+    let sign = |c: Option<char>| {
+        c.is_some_and(|c| {
+            matches!(c, '\u{203c}'..='\u{27ff}' | '\u{2900}'..='\u{2bff}' | '\u{3030}' | '\u{303d}' | '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
+                && !is_blank(c)
+        })
     };
     match c {
-        '\u{200c}' | '\u{200d}' => !(joins(before) && joins(after)),
+        '\u{200c}' => !(script(before) && script(after)),
+        '\u{200d}' => {
+            let emoji = (sign(before) || before == Some('\u{fe0f}')) && sign(after);
+            !(emoji || (script(before) && script(after)))
+        }
         '\u{fe0e}' | '\u{fe0f}' => {
-            !matches!(before, Some('0'..='9' | '#' | '*' | '\u{a9}' | '\u{ae}' | '\u{203c}'..='\u{27ff}'
-            | '\u{2900}'..='\u{3299}' | '\u{1f000}'..='\u{1faff}') if !before.is_some_and(is_blank))
+            !(sign(before) || matches!(before, Some('0'..='9' | '#' | '*' | '\u{a9}' | '\u{ae}')))
         }
         c => is_blank(c),
     }
@@ -152,6 +162,7 @@ mod tests {
             block("a\u{fe0f}b\u{200c}c\u{200d}"),
             "a\\u{fe0f}b\\u{200c}c\\u{200d}"
         );
+        assert_eq!(block("か\u{fe0f}🙂\u{200c}🙂"), "か\\u{fe0f}🙂\\u{200c}🙂");
         assert_eq!(
             block("🙂\u{fe0f}\u{fe0f}\u{200d}\u{200d}🙂"),
             "🙂\u{fe0f}\\u{fe0f}\\u{200d}\\u{200d}🙂"
