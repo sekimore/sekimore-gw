@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::api::{FAILED, Fail, USAGE, fail};
+use crate::api::{FAILED, Fail, MAYBE_DONE, USAGE, fail};
 use crate::args::{Args, commas};
 use crate::github::{needed, needed_text};
 use crate::go::Go;
@@ -116,8 +116,11 @@ async fn update(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     let value = needed_text(args, "value")?;
     args.end()?;
     let value = match serde_json::from_str(&value) {
-        Ok(Value::Object(o)) => Value::Object(o),
-        _ => json!({"text": value}),
+        // the forge takes an object and no bare number
+        Ok(Value::Number(n)) => json!({"number": n}),
+        Ok(v) => v,
+        // what is no JSON is a text, as in 0.3
+        Err(_) => json!({"text": value}),
     };
     go.send(
         "project.update_item",
@@ -157,7 +160,7 @@ async fn add(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         Some(id) => go.out.say(format!("item: {id}")),
         None => fail(
             FAILED,
-            "project.add_item: the answer cannot be read. It may have been carried out: look at the board",
+            format!("project.add_item: the answer cannot be read{MAYBE_DONE}"),
         ),
     }
 }
@@ -532,6 +535,20 @@ fn today() -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_board_is_meant_by_its_whole_number() {
+        let rules = json!({"boards": [{"name": "orgs/o/projects/13"}, {"name": "orgs/o/projects/3"}, {"name": "users/u/projects/4"}, {"name": "orgs/o/projects/4"}]});
+        let of = |a: &str| {
+            let argv = ["x".to_string(), format!("--board={a}")];
+            super::board(&rules, &mut Args::read(&argv).unwrap().1).map_err(|e| e.code)
+        };
+        assert_eq!(of("3").unwrap(), "orgs/o/projects/3");
+        assert_eq!(of("orgs/o/projects/4").unwrap(), "orgs/o/projects/4");
+        for not_one in ["4", "1", "33", "projects/3", ""] {
+            assert_eq!(of(not_one), Err(USAGE), "{not_one}");
+        }
+    }
 
     #[test]
     fn dates() {
