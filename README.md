@@ -444,6 +444,8 @@ POST /v1/events/5f…/answer
 - **No value, no request**: when it is missing, nobody listens, or no good answer comes within 20 seconds,
   nothing is sent and the zone gets 403 with the reason. The first answer closes a question, also a
   wrong one; a late or second one gets 404.
+- `"hint": "…"` next to `"missing": true` is what the person can do (up to 200 printable ASCII characters).
+  The zone reads it with the 403.
 - After `"missing": true` the gateway says so for 30 seconds before it asks again, or until `forget`.
 - A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`.
 - `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again. An
