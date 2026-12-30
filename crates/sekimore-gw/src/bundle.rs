@@ -27,23 +27,49 @@ const PROGRAM: &str = "sekimore";
 const SIGNING: &str = "gitconfig-signing";
 const SIGNERS: &str = "allowed_signers";
 
-/// The command for the zone, which the package has next to this program.
-pub fn program() -> Result<Vec<u8>, String> {
+const LICENSES: &str = "sekimore.licenses.txt";
+
+/// The command for the zone and its licences.
+pub struct Program {
+    pub code: Vec<u8>,
+    pub licenses: Vec<u8>,
+}
+
+/// As the package has them, next to this program.
+pub fn program() -> Result<Program, String> {
     let exe = std::env::current_exe().and_then(|p| p.canonicalize());
     let mut path = exe.map_err(|e| e.to_string())?;
     path.set_file_name("zone");
-    path.push(PROGRAM);
-    std::fs::read(&path).map_err(|e| {
-        let path = path.display();
-        format!("{path}: {e}. The package has it: packaging/deb/build.sh")
+    let read = |name: &str| {
+        let path = path.join(name);
+        std::fs::read(&path).map_err(|e| {
+            let path = path.display();
+            format!("{path}: {e}. The package has it: packaging/deb/build.sh")
+        })
+    };
+    Ok(Program {
+        code: read(PROGRAM)?,
+        licenses: read(LICENSES)?,
     })
+}
+
+/// The processor a program is for, by its own header, in Debian's words.
+fn arch(elf: &[u8]) -> Option<&'static str> {
+    if !elf.starts_with(b"\x7fELF") {
+        return None;
+    }
+    match elf.get(18..20)? {
+        [62, 0] => Some("amd64"),
+        [183, 0] => Some("arm64"),
+        _ => None,
+    }
 }
 
 pub fn of(
     name: &str,
     instance: Option<&str>,
     ca_pem: &str,
-    program: &[u8],
+    program: &Program,
     gateway: Ipv4Addr,
     rules: &TenantRules,
 ) -> Value {
@@ -61,8 +87,11 @@ pub fn of(
             file(SIGNERS, "0444", NO_SIGNERS.as_bytes()),
             // for the program
             file("services.json", "0444", services.to_string().as_bytes()),
-            file(PROGRAM, "0555", program),
+            file(PROGRAM, "0555", &program.code),
+            file(LICENSES, "0444", &program.licenses),
         ],
+        // for who puts it into a container: with another processor it does not run there
+        "program": {"path": PROGRAM, "arch": arch(&program.code), "version": crate::VERSION},
         // The same for all rules, as the environment of a container stays what it was at its start.
         // Git reads this file after all others. One that is not there or empty changes nothing
         "env": [
@@ -176,12 +205,14 @@ mod tests {
             git_signing: key,
             ..TenantRules::default()
         };
-        let program = b"\x7fELF\0\xff";
         of(
             "a",
             Some("5f"),
             "PEM\n",
-            program,
+            &Program {
+                code: b"\x7fELF\0\xff".to_vec(),
+                licenses: b"L\n".to_vec(),
+            },
             [10, 0, 0, 1].into(),
             &rules,
         )
@@ -230,6 +261,21 @@ mod tests {
         assert_eq!(
             s,
             json!({"format": 1, "gateway": "10.0.0.1", "services": []})
+        );
+    }
+
+    #[test]
+    fn the_processor_is_the_programs_own() {
+        let elf = |machine: u8| [b"\x7fELF\x02\x01".as_slice(), &[0; 12], &[machine, 0]].concat();
+        assert_eq!(arch(&elf(62)), Some("amd64"));
+        assert_eq!(arch(&elf(183)), Some("arm64"));
+        assert_eq!(
+            (
+                arch(&elf(8)),
+                arch(b"\x7fELF"),
+                arch(b"#!/bin/sh and more text")
+            ),
+            (None, None, None)
         );
     }
 

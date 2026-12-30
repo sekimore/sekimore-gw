@@ -108,14 +108,18 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
            {"path": "gitconfig-signing", "mode": "0444", "content_base64": "..."},
            {"path": "allowed_signers", "mode": "0444", "content_base64": "..."},
            {"path": "services.json", "mode": "0444", "content_base64": "..."},
-           {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
+           {"path": "sekimore", "mode": "0555", "content_base64": "..."},
+           {"path": "sekimore.licenses.txt", "mode": "0444", "content_base64": "..."}],
+ "program": {"path": "sekimore", "arch": "arm64", "version": "0.5.0"},
  "env": [{"name": "GIT_CONFIG_COUNT", "value": "1"}, ...]}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
 would be followed.
 
-`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB.
+`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB,
+and `program` says for which processor (`amd64` or `arm64`) and of which version. In a container with
+another processor it does not run; the other files are of use there too.
 
 No private key and no secret is in it, and nothing in it runs by itself. `env` is
 for the container's environment, for every program and shell in it. It is the same for all rules. Its
