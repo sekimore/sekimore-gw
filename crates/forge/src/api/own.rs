@@ -322,18 +322,19 @@ impl Own {
         };
         let task = tasks::pick(&all, pick).map_err(|e| match e {
             PickError::Several(some) => {
+                let count = some.len();
                 let some: Vec<String> = some
                     .iter()
                     .take(10)
                     .map(|t| format!("{} {}", t.id, plain(&t.text)))
                     .collect();
                 bad(format!(
-                    "{} items match; name one by task_id, under or parent: {}",
-                    some.len(),
-                    some.join("; ")
+                    "{count} items match. Name one by its id, its heading or the item it is nested in: {}{}",
+                    some.join("; "),
+                    if count > some.len() { "; …" } else { "" }
                 ))
             }
-            _ => bad("no item of a task list matches; issue.tasks lists them"),
+            _ => bad("no item of a task list matches. List the tasks to see them"),
         })?;
         if task.checked == *checked {
             return Ok(Next::Answer(json!({"changed": false, "task": task})));

@@ -158,7 +158,7 @@ fn is_value(v: &str) -> bool {
 static IN_LOG: LazyLock<Rule> = LazyLock::new(|| {
     Rule {
     re: Regex::new(
-        r#"(?i)(?:(?:passwords?|passwd|pwd|passphrase|secrets?|token|credentials?|(?:api|access|private|secret)[_ -]?keys?(?:_base)?|[a-z0-9][_.-]pass)["']?\s*[:=]|\bpass["']?\s*=)\s*("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
+        r#"(?i)(?:(?:passwords?|passwd|pwd|passphrase|secrets?|token|credentials?|(?:api|access|private|secret)[_ -]?keys?(?:_base)?|[a-z0-9][_.-]pass|(?-i:[a-z0-9]Pass)|(?:\b|_)pw|認証情報|認証キー|パスワード|シークレット|トークン|アクセスキー|秘密鍵|ログイン情報|接続情報)["']?\s*(?:[(（][^)）\n]{0,40}[)）]\s*)?[:：=]|\bpass["']?\s*=)\s*("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
     )
     .unwrap(),
     group: 1,
@@ -176,6 +176,15 @@ static IN_LOG: LazyLock<Rule> = LazyLock::new(|| {
             && !is_code(v)
     },
 }
+});
+
+/// `pin: 482913`. Shorter numbers than any other secret, so the name has to stand alone.
+static PIN: LazyLock<Rule> = LazyLock::new(|| Rule {
+    re: Regex::new(r#"(?i)(?:\bpin(?:[_ -]?code)?|暗証番号)["']?\s*[:：=]\s*["']?([0-9]{4,12})\b"#)
+        .unwrap(),
+    group: 1,
+    bounded: false,
+    check: |_| true,
 });
 
 /// Not a word of a sentence.
@@ -247,7 +256,7 @@ impl Redactor {
     /// A log, where the name before a value counts too. In the texts and sources of a forge such
     /// names are everywhere.
     pub fn log(&self, s: &str) -> String {
-        IN_LOG.mask(self.text(s))
+        PIN.mask(IN_LOG.mask(self.text(s)))
     }
 
     pub fn json(&self, v: &mut Value) {
@@ -400,6 +409,10 @@ mod tests {
             "https://me:$(pass show it)@h.example/",
             "sk-toggleable-content-label-of-a-form",
             "DB_PASSWORD=Hunter22x!",
+            "dbPass: Hunter22x!",
+            "admin_pw=Hunter22x!",
+            "管理者パスワード（仮）：Hunter22x!",
+            "PIN: 482913",
             "the bearer authentication scheme",
             "/x?token=<token>&sig=***",
             "password = config.password",
