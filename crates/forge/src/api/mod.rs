@@ -1039,8 +1039,13 @@ impl Exchange {
             }
             // GraphQL says 200 to everything
             What::Graph { op, number, .. } if r.status == 200 => {
-                let failed = v.get("errors").and_then(Value::as_array);
-                let failed = failed.is_some_and(|e| !e.is_empty());
+                let failed = match v.get("errors") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Array(e)) => !e.is_empty(),
+                    Some(_) => true,
+                };
+                // a change of which nothing came is not made, also where no error says so
+                let failed = failed || self.changed && !has_data(&v);
                 let pull = v
                     .pointer("/data/repository/pullRequest")
                     .filter(|p| !p.is_null());
@@ -1191,7 +1196,11 @@ fn fault(r: Reply<'_>, v: Value, changed: bool, redactor: &Redactor) -> Result<A
     }
     if v.get("message").is_none_or(|m| !m.is_string()) {
         let first = v.pointer("/errors/0/message").and_then(Value::as_str);
-        v["message"] = first.unwrap_or("the forge refuses this").into();
+        let none = match changed && status >= 500 {
+            true => "the forge does not say what became of it",
+            false => "the forge refuses this",
+        };
+        v["message"] = first.unwrap_or(none).into();
     }
     if changed && (status >= 500 || status == 408) {
         (status, kind) = (status.max(500), "maybe_done");
@@ -1212,6 +1221,11 @@ fn fault(r: Reply<'_>, v: Value, changed: bool, redactor: &Redactor) -> Result<A
     })
 }
 
+fn has_data(v: &Value) -> bool {
+    let data = v.get("data").and_then(Value::as_object);
+    data.is_some_and(|d| d.values().any(|v| !v.is_null()))
+}
+
 /// Whether GraphQL says that it did not do what it was asked for: nothing came of it, and each
 /// error is of a kind that means a refusal. Anything else, such as a timeout, leaves it open.
 fn is_refusal(v: &Value) -> bool {
@@ -1222,14 +1236,12 @@ fn is_refusal(v: &Value) -> bool {
         "RATE_LIMITED",
         "UNPROCESSABLE",
     ];
-    let done = v.get("data").and_then(Value::as_object);
-    let done = done.is_some_and(|d| d.values().any(|v| !v.is_null()));
     let refused = |e: &Value| {
         let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default();
         KINDS.contains(&text("type")) || text("message").to_ascii_lowercase().contains("rate limit")
     };
     let all = v.get("errors").and_then(Value::as_array);
-    !done && all.is_some_and(|a| a.iter().all(refused))
+    !has_data(v) && all.is_some_and(|a| a.iter().all(refused))
 }
 
 /// What only an owner of the organization can change.

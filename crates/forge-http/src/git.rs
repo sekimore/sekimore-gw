@@ -33,6 +33,8 @@ const COPIES: usize = 4;
 const MAX_ANSWER: usize = 4 << 20;
 /// What a push or a list of refs begins with, for small work.
 const START: usize = 2 << 20;
+/// How much of a push is judged at a time: inflated it is a thousand times as much at most.
+const PIECE: usize = 1 << 10;
 /// For the refs, or for the answer to a question.
 const SOON: Duration = Duration::from_secs(60);
 
@@ -306,6 +308,11 @@ async fn judged(ask: &Ask, git: &GitRequest, body: &mut Push) -> Result<Response
     }
 }
 
+/// What a push needs with what is kept of it, and half as much again for the verdict.
+fn needs_of(base: usize, judge: &PushJudge) -> usize {
+    base + judge.memory() / 2 * 3
+}
+
 /// Reads the push, judges it, and hands on what may go. The bytes that complete it go last, and
 /// only when it is allowed.
 async fn feed(
@@ -341,9 +348,15 @@ async fn feed(
             }
         };
         // inflating and hashing are work for the processor
+        let mut more = held.clone();
         let fed = held.work(0, move || {
             let mut out = Vec::new();
-            let r = judge.feed(&data, &mut out);
+            // a few bytes can become a thousand times as many: what one piece adds is less than
+            // what each push has to begin with, and is counted before the next
+            let r = data.chunks(PIECE).try_for_each(|piece| {
+                judge.feed(piece, &mut out)?;
+                more.grow(needs_of(base, &judge))
+            });
             (judge, out, r)
         });
         let Ok((back, out, r)) = fed.await else {
@@ -353,11 +366,7 @@ async fn feed(
         if let Err(d) = r {
             return denied(&judge, &d);
         }
-        // half as much again for the verdict
-        needs = base + judge.memory() / 2 * 3;
-        if let Err(d) = held.grow(needs) {
-            return denied(&judge, &d);
-        }
+        needs = needs_of(base, &judge);
         if !out.is_empty() {
             match timeout(IDLE, tx.send(Piece::Data(out.into()))).await {
                 Ok(Ok(())) => {}
