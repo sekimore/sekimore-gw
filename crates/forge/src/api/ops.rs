@@ -18,6 +18,8 @@ pub enum Kind {
     IntOrNull,
     /// Names with a text, number or flag each
     Inputs,
+    /// What a review says of lines
+    Notes,
 }
 
 /// What permits an operation.
@@ -45,6 +47,11 @@ pub enum Extra {
     Merge,
     /// The comment is the person's own, which is what the zone writes as
     OwnComment,
+    /// The comment is one of a line of this pull request. The forge takes no reply to a reply, so
+    /// the answer goes to the one that opened the conversation
+    Reply,
+    /// The runs of a commit that `ref` names
+    Runs,
     /// The tag of a new release exists: the forge would make one, past the rules for tags
     NewRelease,
     /// Taking a draft out of draft needs `release:publish`, and so does moving `latest` to a
@@ -205,6 +212,7 @@ pub const OPS: &[Op] = &[
             ("event", OneOf(&["APPROVE", "REQUEST_CHANGES", "COMMENT"])),
             ("body", Text),
             ("commit_id", Text),
+            ("comments", Notes),
         ],
     ),
     send(
@@ -220,8 +228,24 @@ pub const OPS: &[Op] = &[
         "POST",
         "/pulls/{number}/comments/{id}/replies",
         Any(&["pr:comment"]),
-        Nothing,
+        Reply,
         &[("body", Text)],
+    ),
+    send(
+        "pr.comment_edit",
+        "PATCH",
+        "/pulls/comments/{id}",
+        Any(&["pr:comment_update"]),
+        OwnComment,
+        &[("body", Text)],
+    ),
+    send(
+        "pr.comment_delete",
+        "DELETE",
+        "/pulls/comments/{id}",
+        Any(&["pr:comment_delete"]),
+        OwnComment,
+        NONE,
     ),
     // issues, and what the forge serves for pull requests under the same paths
     Op {
@@ -376,12 +400,16 @@ pub const OPS: &[Op] = &[
     // CI. A dispatch takes any branch and any inputs: with `ci:dispatch` a zone can start what
     // the workflows of the repository do, deployments included
     get("ci.workflows", "/actions/workflows", CI_READ, PAGED),
-    get(
-        "ci.runs",
-        "/actions/runs",
-        CI_READ,
-        &[
+    Op {
+        name: "ci.runs",
+        method: "GET",
+        path: "/actions/runs",
+        needs: CI_READ,
+        extra: Runs,
+        query: &[
             ("head_sha", Text),
+            // the gateway's own: a branch, tag or commit, which becomes head_sha
+            ("ref", Text),
             ("branch", Text),
             ("event", Text),
             ("status", Text),
@@ -391,7 +419,8 @@ pub const OPS: &[Op] = &[
             PAGE,
             AFTER,
         ],
-    ),
+        body: NONE,
+    },
     get("ci.run", "/actions/runs/{id}", CI_READ, NONE),
     get(
         "ci.jobs",

@@ -224,10 +224,7 @@ pub async fn send(
     q: forge::Request,
 ) -> Result<Response<Body>, SendError> {
     let version = HeaderName::from_static("x-github-api-version");
-    let mut h = vec![
-        (ACCEPT, "application/vnd.github+json"),
-        (version, "2022-11-28"),
-    ];
+    let mut h = vec![(ACCEPT, q.accept), (version, "2022-11-28")];
     let body = q.body.map(|b| b.to_string());
     h.extend(body.iter().map(|_| (CONTENT_TYPE, JSON)));
     let method = Method::from_bytes(q.method.as_bytes());

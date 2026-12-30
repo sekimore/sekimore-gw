@@ -49,6 +49,8 @@ pub struct Request {
     /// Path and query
     pub target: String,
     pub body: Option<Value>,
+    /// The form of the reply that is asked for
+    pub accept: &'static str,
     /// Whose repository or board it is about, as the rules have it. A person can have a
     /// credential for each owner
     pub owner: String,
@@ -94,6 +96,10 @@ pub enum Step {
     Answer(Answer),
 }
 
+const JSON: &str = "application/vnd.github+json";
+/// The commit's name alone. As JSON it has all its files and what changed in them.
+const NAME_ONLY: &str = "application/vnd.github.sha";
+
 /// Redirects followed after the forge's own.
 const MAX_HOPS: u8 = 3;
 
@@ -105,6 +111,10 @@ enum Wait {
     Numbered,
     Pull,
     Comment,
+    /// The comment to answer
+    Answered,
+    /// The commit that a branch or tag is at
+    Commit,
     /// The person; the comment's author and number
     Viewer(String, u64),
     Release,
@@ -169,7 +179,8 @@ pub struct Described {
 pub struct Field {
     pub name: &'static str,
     /// `text`, `int`, `flag`, `one_of` (of `values`), `texts` (a list), `int_or_null`, `inputs`
-    /// (names with a text, number or flag each) or `value` (of a field of a board)
+    /// (names with a text, number or flag each), `notes` (of a review) or `value` (of a field of a
+    /// board)
     pub kind: &'static str,
     /// All that a `one_of` can be
     pub values: &'static [&'static str],
@@ -182,6 +193,7 @@ fn plain_kind(k: ops::Kind) -> &'static str {
     match k {
         ops::Kind::Int => "int",
         ops::Kind::Flag => "flag",
+        ops::Kind::Notes => "notes",
         _ => "text",
     }
 }
@@ -219,6 +231,7 @@ pub fn operations() -> Vec<Described> {
                 K::Texts => ("texts", &[]),
                 K::IntOrNull => ("int_or_null", &[]),
                 K::Inputs => ("inputs", &[]),
+                K::Notes => ("notes", &[]),
             };
             Field { name: n, kind, values, required: must.contains(n) }
         });
@@ -241,6 +254,10 @@ pub fn operations() -> Vec<Described> {
         let own = o.fields.iter().map(|(n, _)| match *n {
             "first" => field(n, "int", false),
             "after" => field(n, "text", false),
+            "archived" => Field {
+                values: &["only", "include"],
+                ..field(n, "one_of", false)
+            },
             "value" => field(n, "value", true),
             n => field(n, "text", true),
         });
@@ -337,7 +354,7 @@ impl Exchange {
         for (k, var) in op.fields {
             if *k == "first" {
                 variables.entry(*var).or_insert(json!(50));
-            } else if *k != "after" && !variables.contains_key(*var) {
+            } else if !matches!(*k, "after" | "archived") && !variables.contains_key(*var) {
                 return Err(bad(format!("{name} needs {k}")));
             }
         }
@@ -438,10 +455,28 @@ impl Exchange {
             delete = Some(Default::default());
         }
         let first = match call.op.extra {
-            Extra::OwnComment => Some((
-                Wait::Comment,
-                at(format!("/issues/comments/{}", call.path_field("id"))),
+            // the comment is where it is changed
+            Extra::OwnComment => Some((Wait::Comment, ask(repo.owner(), call.target()))),
+            Extra::Reply => Some((
+                Wait::Answered,
+                at(format!("/pulls/comments/{}", call.path_field("id"))),
             )),
+            Extra::Runs => match call.take_query("ref") {
+                None => None,
+                Some(_) if call.has_query("head_sha") => {
+                    return Err(bad("ci.runs takes ref or head_sha, not both"));
+                }
+                Some(name) if Oid::from_hex(name.as_bytes()).is_some() => {
+                    call.set_query("head_sha", name);
+                    None
+                }
+                Some(name) => {
+                    let name = escape(&call::segment("ref", &name)?);
+                    let mut q = get(repo.owner(), format!("/repos/{}/commits/{name}", repo.name));
+                    q.accept = NAME_ONLY;
+                    Some((Wait::Commit, Step::Send(q)))
+                }
+            },
             Extra::Merge => Some((
                 Wait::Pull,
                 at(format!("/pulls/{}", call.path_field("number"))),
@@ -665,8 +700,27 @@ impl Exchange {
         if matches!(wait, Wait::Main) || !ok {
             return Ok(Step::Answer(self.answer(r, redactor)?));
         }
+        if let (Wait::Commit, What::Rest { call, .. }) = (&wait, &mut self.what) {
+            let sha = Oid::from_hex(r.body.trim_ascii()).ok_or_else(|| {
+                Denied::new("forge_reply", "the forge's reply does not name a commit")
+            })?;
+            call.set_query("head_sha", sha.to_string());
+            return Ok(Step::Send(main(call)));
+        }
         let v: Value = serde_json::from_slice(r.body)
             .map_err(|_| Denied::new("forge_reply", "the forge's reply cannot be read"))?;
+        // an id of nothing is for the question to judge; a limit or a missing right is not
+        let failed = v.get("errors").and_then(Value::as_array).is_some_and(|e| {
+            e.iter()
+                .any(|e| e.get("type").and_then(Value::as_str) != Some("NOT_FOUND"))
+        });
+        if failed && matches!(self.what, What::Graph { .. }) {
+            let answer = self.answer(r, redactor)?;
+            return Ok(Step::Answer(match wait {
+                Wait::BoardId(b) if !b.org => hinted(answer, BOARD_HINT),
+                _ => answer,
+            }));
+        }
         self.decide(wait, &v, redactor)
     }
 
@@ -731,7 +785,11 @@ impl Exchange {
                 call.body.insert("sha".into(), sha.into());
             }
             (What::Rest { repo, .. }, Wait::Comment) => {
-                let number = text("/issue_url")
+                let on = match text("/issue_url") {
+                    "" => text("/pull_request_url"),
+                    url => url,
+                };
+                let number = on
                     .rsplit('/')
                     .next()
                     .and_then(|n| n.parse().ok())
@@ -752,7 +810,10 @@ impl Exchange {
                     ));
                 }
                 let (a, b) = (numbered_needs(call, false), numbered_needs(call, true));
-                if all(&self.forge, &call.repo, &a).is_err()
+                // a line's comment is on a pull request, and was permitted at the start
+                let either = matches!(call.op.needs, Needs::Numbered(_));
+                if !either {
+                } else if all(&self.forge, &call.repo, &a).is_err()
                     || all(&self.forge, &call.repo, &b).is_err()
                 {
                     // one of the two is enough only for its own kind
@@ -763,6 +824,22 @@ impl Exchange {
                     call.set_path_number(number);
                     self.wait = Wait::Numbered;
                     return Ok(step);
+                }
+            }
+            (What::Rest { call, repo }, Wait::Answered) => {
+                let number = call.path_field("number");
+                let on = text("/pull_request_url").rsplit_once("/pulls/");
+                if on.map(|u| u.1) != Some(number) {
+                    return Err(Denied::new(
+                        "not_on_pull",
+                        format!(
+                            "the comment is not one of a line of #{number} of {} (pr.review_comments lists them)",
+                            repo.name
+                        ),
+                    ));
+                }
+                if let Some(first) = v.get("in_reply_to_id").and_then(Value::as_u64) {
+                    call.set_path_field("id", first.to_string());
                 }
             }
             (What::Rest { call, repo }, Wait::Release) => {
@@ -896,7 +973,13 @@ impl Exchange {
                 variables,
                 owner,
                 ..
-            } => graph(owner, op.query, Value::Object(variables.clone())),
+            } => {
+                let query = match variables.contains_key("archived") {
+                    true => &graphql::archived_items(),
+                    false => op.query,
+                };
+                graph(owner, query, Value::Object(variables.clone()))
+            }
             What::Own(_) => return Err(unread("anything that was asked")),
         }))
     }
@@ -1010,12 +1093,14 @@ impl Exchange {
             let why = "the forge does not say that it still is at the commit that was merged";
             return Ok(deleted(answer, Err(why.into())));
         }
-        let target = format!("/repos/{}/git/refs/heads/{}", repo.name, path_of(branch));
+        // in one piece, as the 0.3 gateway has always sent it
+        let target = format!("/repos/{}/git/refs/heads/{}", repo.name, escape(branch));
         self.wait = Wait::Deleted(answer);
         Ok(Step::Send(Request {
             method: "DELETE",
             target,
             body: None,
+            accept: JSON,
             owner: repo.owner().into(),
         }))
     }
@@ -1073,6 +1158,7 @@ fn get(owner: &str, target: String) -> Request {
         method: "GET",
         target,
         body: None,
+        accept: JSON,
         owner: owner.into(),
     }
 }
@@ -1134,6 +1220,7 @@ fn graph(owner: &str, query: &str, variables: Value) -> Request {
         method: "POST",
         target: "/graphql".into(),
         body: Some(graphql::body(query, variables)),
+        accept: JSON,
         owner: owner.into(),
     }
 }
@@ -1162,6 +1249,7 @@ fn main(call: &Call) -> Request {
         method: call.op.method,
         target: call.target(),
         body,
+        accept: JSON,
         owner: call.repo.split('/').next().unwrap_or_default().into(),
     }
 }
@@ -1435,6 +1523,7 @@ pub fn ancestor_request(auth: &GitAuthorized, q: &Question) -> Request {
         method: "GET",
         target,
         body: None,
+        accept: JSON,
         owner: auth.repo().owner().into(),
     }
 }

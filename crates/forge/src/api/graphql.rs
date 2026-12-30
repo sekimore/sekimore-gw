@@ -32,6 +32,19 @@ const ITEMS: &str = "query($project:ID!,$first:Int!,$after:String){
     } }
   } }
 }";
+/// The same with the archived items that `$archived` names. The board's own items are asked for
+/// without it, as the 0.3 gateway does.
+pub fn archived_items() -> String {
+    ITEMS
+        .replacen(
+            "$after:String)",
+            "$after:String,$archived:[ProjectV2ItemArchivedState!])",
+            1,
+        )
+        .replacen("after:$after)", "after:$after,archivedStates:$archived)", 1)
+        .replacen("id type", "id type isArchived", 1)
+}
+
 const ADD: &str = "mutation($project:ID!,$content:ID!){ addProjectV2ItemById(input:{projectId:$project,contentId:$content}){ item{ id } } }";
 const UPDATE: &str = "mutation($project:ID!,$item:ID!,$field:ID!,$value:ProjectV2FieldValue!){ updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:$value}){ projectV2Item{ id } } }";
 const ARCHIVE: &str = "mutation($project:ID!,$item:ID!){ archiveProjectV2Item(input:{projectId:$project,itemId:$item}){ item{ id } } }";
@@ -74,6 +87,11 @@ pub struct GraphOp {
 }
 
 const PAGED: &[(&str, &str)] = &[("first", "first"), ("after", "after")];
+const ITEM_PAGES: &[(&str, &str)] = &[
+    ("first", "first"),
+    ("after", "after"),
+    ("archived", "archived"),
+];
 const THREAD: &[(&str, &str)] = &[("thread_id", "thread")];
 const ITEM: &[(&str, &str)] = &[("item_id", "item")];
 
@@ -125,7 +143,7 @@ pub const GRAPH_OPS: &[GraphOp] = &[
         needs: "project:read",
         about: About::Board,
         query: ITEMS,
-        fields: PAGED,
+        fields: ITEM_PAGES,
     },
     GraphOp {
         name: "project.add_item",
@@ -167,6 +185,9 @@ pub fn field(name: &str, v: &Value) -> Result<Value, &'static str> {
         ("first", Value::Number(n)) if n.as_u64().is_some_and(|n| (1..=100).contains(&n)) => {
             Ok(v.clone())
         }
+        ("archived", Value::String(s)) if s == "only" => Ok(json!(["ARCHIVED"])),
+        ("archived", Value::String(s)) if s == "include" => Ok(json!(["ARCHIVED", "NOT_ARCHIVED"])),
+        ("archived", _) => Err("one of only and include"),
         ("first", _) => Err("a number from 1 to 100"),
         ("value", Value::Object(o)) if o.len() == 1 => {
             let ok = o.iter().all(|(k, v)| match k.as_str() {
