@@ -656,11 +656,7 @@ mod tests {
         assert_eq!(check(hosts)["ok"], true);
         let v = check(&format!("{hosts}forges: [{{host: github.com}}]\n"));
         assert_eq!(v["ok"], true, "{v}");
-        let v = check(
-            "allow_domains: [github.com]
-forges: [{host: github.com}]
-",
-        );
+        let v = check("allow_domains: [github.com]\nforges: [{host: github.com}]\n");
         let why = "config: forges: api.github.com is not in allow_domains";
         assert_eq!((&v["ok"], &v["errors"]), (&json!(false), &json!([why])));
     }

@@ -117,12 +117,17 @@ secrets:
 - The file `services.json` of the bundle names the first forge only.
 - With `mode: standalone` a tenant can have `forges` as well, but there are no secrets there, so every
   request to the forge is refused.
-- **Memory.** What the handlers hold and work on has a limit for all zones together: 35 % of the machine's
-  memory, at least 256 MiB and at most 1 GiB. `forge_memory_mib` in `gateway.yml` sets another one between
-  these, from the next start. One zone gets half of it at most, and each has a part that others cannot
-  take. A call that finds no room gets `busy` and can be sent again; one that can never fit gets
-  `too_large`.
-- Not tested with the real GitHub yet, only with a small server that plays it.
+- **Memory.** What the handlers hold and work on has a limit for all zones together: 35 % of the
+  machine's memory (or of what the service is limited to), at least 256 MiB and at most 1 GiB.
+  `forge_memory_mib` in `gateway.yml` sets another one between these, from the next start. One zone gets
+  half of it at most, and each has a part that others cannot take. A call that finds no room gets `busy`
+  and can be sent again; one that can never fit gets `too_large`.
+- Not tested with the real GitHub yet, only with a small server that plays it. This does it, with one
+  sign-in, in two new private repositories (Docker is all it needs):
+
+```
+test/accept/github.sh
+```
 
 ## The bundle for a zone's container
 

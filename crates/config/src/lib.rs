@@ -368,8 +368,7 @@ struct RawPeer {
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let bytes = std::fs::read(path).map_err(|e| ConfigError(format!("{}: {e}", path.display())))?;
     let at = |e: ConfigError| ConfigError(format!("{}: {e}", path.display()));
-    let c = parse_bytes(&bytes).map_err(at)?;
-    Ok(c)
+    parse_bytes(&bytes).map_err(at)
 }
 
 pub fn parse_bytes(bytes: &[u8]) -> Result<Config, ConfigError> {
