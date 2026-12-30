@@ -176,12 +176,12 @@ The sign-in
 - The page names the GitHub CLI, whose public name this uses, as today's relay (0.3) does.
 - The token could do anything in all of your repositories. It is only in the memory of this container
   and is not written down.
-- GitHub keeps a limited number of tokens for one person, app and set of permissions (ten, as far as we
-  know), and a new one ends the oldest. So `gh` or today's relay may have to sign in again, here or on
-  another machine.
+- GitHub keeps ten tokens for one person, app and set of permissions. One more ends a token that was never
+  used, or else the one not used for the longest time. So `gh` or a relay you have not used for long may
+  have to sign in again; one in daily use does not.
 - The token stays valid afterwards, and only you can end it: https://github.com/settings/applications,
   GitHub CLI, Revoke. That ends ALL tokens of that app, those of `gh` and of today's relay too. If you
-  use these, rather leave it: nobody has the token once the container is gone.
+  use these, do NOT press Revoke: nobody has the token once the container is gone.
 """
 
 

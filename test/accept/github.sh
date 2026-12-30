@@ -5,7 +5,13 @@
 # Without a package it builds one, in a container as well. Needs Docker and nothing else, and leaves
 # two private repositories to delete: it says where. What it does at GitHub is in github.py.
 # ./github-acceptance gets github.md (every command and its answer), rows and github.log, without the token.
+# It takes no token that is there already, not from the environment and not from gh: only a new sign-in.
 set -euo pipefail
+# in a dev container the Docker of another machine would do this, beside a relay that is in use
+if [ -e /.dockerenv ] || [ -e /run/.containerenv ] || [ -n "${REMOTE_CONTAINERS:-}${SEKIMORE_TOKEN:-}" ]; then
+  echo "this is a container. Run it on your own machine, in a terminal outside of any dev container" >&2
+  exit 1
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 if [ $# -ge 1 ]; then
