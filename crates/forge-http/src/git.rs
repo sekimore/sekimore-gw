@@ -18,7 +18,7 @@ use sekimore_gw_forge::rules::Service;
 use sekimore_gw_handler::{Answer, Auth, Body, BoxError, Refusal, SendError, Verdict, full};
 use tokio::sync::mpsc;
 
-use crate::{Ask, collect, request, response, status, status_of};
+use crate::{Ask, collect, request, response, sign_in, status, status_of};
 
 const GIT_PROTOCOL: HeaderName = HeaderName::from_static("git-protocol");
 /// All refs of a repository, as the forge lists them.
@@ -33,8 +33,15 @@ fn refuse(d: &Denied) -> Refusal {
     r
 }
 
-fn failed(e: &SendError) -> Refusal {
-    Refusal::new(status_of(e), e.to_string())
+fn failed(ask: &Ask, e: &SendError) -> Refusal {
+    match e {
+        SendError::NoCredential(why) => {
+            let mut r = Refusal::new(status_of(e), sign_in(&ask.relay));
+            r.why.clone_from(why);
+            r
+        }
+        SendError::Failed(why) => Refusal::new(status_of(e), why.as_str()),
+    }
 }
 
 pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
@@ -110,7 +117,7 @@ async fn send(
         secret: ask.relay.secret.clone(),
     };
     let r = ask.send(operation, &ask.relay.host, auth, q).await;
-    good(ask, r.map_err(|e| failed(&e))?)
+    good(ask, r.map_err(|e| failed(ask, &e))?)
 }
 
 fn good(ask: &Ask, r: Response<Body>) -> Result<Response<Body>, Refusal> {
@@ -121,7 +128,8 @@ fn good(ask: &Ask, r: Response<Body>) -> Result<Response<Body>, Refusal> {
         401 => (
             StatusCode::FORBIDDEN,
             format!(
-                "{host} does not accept the person's credential: the person has to sign in again"
+                "{host} does not accept the person's credential any more: the person has to sign in again. {}",
+                api::ASK
             ),
         ),
         403 => (

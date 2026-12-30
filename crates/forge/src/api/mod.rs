@@ -445,7 +445,9 @@ impl Exchange {
         if r.status == 401 {
             return Err(Denied::new(
                 "forge_sign_in",
-                "the forge does not accept the person's credential: the person has to sign in again",
+                format!(
+                    "the forge does not accept the person's credential any more: the person has to sign in again. {ASK}"
+                ),
             ));
         }
         if (300..400).contains(&r.status) {
@@ -742,6 +744,9 @@ impl Exchange {
         }
     }
 }
+
+/// What the zone is told when only the person can go on: an AI is not to try the same again.
+pub const ASK: &str = "Sending this again does not help until then; ask them to";
 
 /// What the zone is told when a change went out and no answer came back.
 pub const MAYBE_DONE: &str = "It may have been carried out: look before you send it again";
