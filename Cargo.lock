@@ -676,6 +676,7 @@ dependencies = [
 name = "sekimore-gw-zone-client"
 version = "0.5.0-dev"
 dependencies = [
+ "base64",
  "bytes",
  "http",
  "http-body-util",
