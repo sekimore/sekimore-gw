@@ -11,6 +11,10 @@ mod secrets;
 mod serve;
 mod tenant;
 mod terminate;
+mod wipe;
+
+#[global_allocator]
+static MEMORY: wipe::Wiping = wipe::Wiping;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The range of API versions this build answers (`/v1/...`).

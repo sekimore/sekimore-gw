@@ -364,8 +364,7 @@ lim = open("/proc/%d/limits" % gw.pid).read()
 c("locked", int(status["VmLck"].split()[0]), lambda n: n > 1000)
 c("no core", [l.split()[4:6] for l in lim.splitlines() if l.startswith("Max core")], [["0", "0"]])
 c("resident (MiB)", int(status["VmRSS"].split()[0]) >> 10, lambda n: n < 60)
-stop("a")
-delete("b")
+held = V
 
 
 def in_memory(what):
@@ -383,7 +382,10 @@ def in_memory(what):
     return found
 
 
-left = in_memory(V.encode()) + in_memory(W.encode())
+c("the search finds what is there", in_memory(held.encode()) > 0, True)
+stop("a")
+delete("b")
+c("left in memory once both tenants are gone", sum(in_memory(v) for v in [V.encode(), W.encode(), b64(V).encode(), b64(W).encode(), b"hdr-0123456789"]), 0)
 gw.send_signal(signal.SIGTERM)
 gw.wait(15)
 values = [V, W, b64(V), b64(W), "hdr-0123456789"]
@@ -394,6 +396,6 @@ with open(LOG) as f:
     log = f.read()
 c("in the log", [v for v in values if v in log], [])
 c("the log names it", "secret tenant=a name=npm: answered" in log, True)
-c.done("all memory is locked and there is no core dump; no value in the records or the log; copies left in freed buffers of the process after both tenants were gone: %d" % left)
+c.done("all memory is locked and there is no core dump; no value in the records or the log; once both tenants are gone no copy is left in the memory of the process")
 web.kill()
 done()

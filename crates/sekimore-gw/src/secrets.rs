@@ -4,8 +4,8 @@
 //! The values belong to the rules they were asked for under. When other rules replace those, or
 //! the tenant stops, they go with them and are overwritten.
 //!
-//! The memory of the whole process is locked (`protect`), so no copy gets to a swap device, also
-//! none in the buffers of TLS and HTTP. Those buffers are not overwritten when they are freed.
+//! The memory of the whole process is locked (`protect`), so no copy gets to a swap device, and
+//! overwritten when it is freed (`wipe`), so none stays in the buffers of TLS and HTTP.
 
 use std::collections::HashMap;
 use std::fmt;

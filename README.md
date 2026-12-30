@@ -113,6 +113,7 @@ approval key nobody can open anything for a tenant.
 | `POST /v1/requests:check` | what a requested `config.yml` would change (also with `mode: standalone`) |
 | `POST /v1/tenants/{name}/stop` | drop its rules, close its connections, take its interface down |
 | `DELETE /v1/tenants/{name}` | the same, and delete its namespace; the interface is parked |
+| `GET /v1/events`, `POST /v1/events/{id}/answer`, `POST /v1/secrets/{name}/forget` | [secrets](#secrets) |
 
 ```
 PUT /v1/tenants/sandbox
@@ -303,6 +304,61 @@ POST /v1/requests:check
   Everything else in the answer is plain ASCII and safe to show.
 - `approved_base64` is left out before the first approval. An approved copy that does not read
   any more is reported in `approved_error`, and every entry then counts as new.
+
+
+## Secrets
+
+With `mode: managed` the gateway can add a secret to the requests to a host, so that the zone does not
+have it. The project's `config.yml` names it and never has the value:
+
+```yaml
+allow_domains: [registry.npmjs.org]
+secrets:
+  npm_token:
+    to: [registry.npmjs.org]     # whole names in lower case, each allowed for that zone
+    as: bearer                   # or basic:USER, or header:NAME
+    zone: sandbox                # or trusted, or both
+```
+
+- **A host with a secret gets the handler `read-only`**: the zone can read everything there that the
+  secret can read, and write nothing. The line a person approves says so. The zone needs the tenant's
+  CA for it (see above).
+- The hosts of GitHub are refused here: a token there reads every private repository of its owner, and
+  this version has no handler that judges the repository. A forge at a name of its own is not
+  recognized: do not put a token for one here.
+- What the zone sends as `Authorization`, or in the header the secret goes into, is dropped. So are `Range` and
+  `Accept-Encoding`.
+- **The response is searched for the value**, headers as well: as it is, as in URLs and JSON, and in base64.
+  A compressed response is refused with 502. A server that says it back in another form (hexadecimal,
+  reversed) gives it to the zone: that the host does not do so is part of the approval.
+
+The gateway cannot connect to the host. The host opens a stream and answers by the id:
+
+```
+GET /v1/events
+{"event":"listening"}
+{"event":"secret","id":"5f…","tenant":"sandbox","instance":"…","project":"shop","name":"npm_token","reason":"needed","answer_secs":20}
+{"event":"alive"}
+
+POST /v1/events/5f…/answer
+{"tenant": "sandbox", "name": "npm_token", "value_base64": "…"}      or "missing": true
+```
+
+- Skip events you do not know. `alive` comes every 15 seconds. The stream ends when another one is opened,
+  when the client closes its side, or when it does not read.
+- The gateway asks when a request needs the value and it has none, and only for names in the rules of that
+  tenant. Many requests at once ask once. `reason` is `rejected` after the server answered 401; that is
+  asked at most every 30 seconds.
+- **No value, no request**: when it is missing, nobody listens, or no good answer comes within 20 seconds,
+  nothing is sent and the zone gets 403 with the reason. The first answer closes a question, also a
+  wrong one; a late or second one gets 404.
+- A value is 8 to 8192 visible ASCII characters without `%`, `\` and `"`.
+- `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again.
+- Values are in memory only, and dropped when other rules are applied and when the tenant stops. The
+  service locks all of its memory (no swap) and writes no core dumps; if it cannot, it asks for no
+  secret and `GET /v1/status` says why under `secrets`. Memory is overwritten when it
+  is freed, that of the buffers of TLS and HTTP as well.
+- Logs and records have the name, never the value.
 
 ## Records
 
