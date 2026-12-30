@@ -55,7 +55,8 @@ fn run_with_kinds(
             }
             Ok(Verdict::AskKinds(names)) => {
                 assert!((1..=100).contains(&names.len()));
-                j.answer_kinds(Ok(names.into_iter().map(&mut kind_of).collect()));
+                let kinds = names.iter().copied().map(&mut kind_of).collect();
+                j.answer_kinds(&names, Ok(kinds));
             }
             Err(d) => return (out, Err((d.kind, d.message))),
         }
@@ -622,7 +623,7 @@ fn an_unsigned_commit_cannot_hide_behind_a_difference() {
         let mut out = Vec::new();
         j.feed(&thin, &mut out).unwrap();
         assert_eq!(j.finish(&mut out), Ok(Verdict::AskKinds(vec![main])));
-        j.answer_kinds(a);
+        j.answer_kinds(&[main], a);
         assert_eq!(j.finish(&mut out).unwrap_err().kind, "forge_silent");
         assert!(!complete(&out));
     }
@@ -718,4 +719,114 @@ fn a_message_changes_nothing_on_a_terminal() {
         "{message}"
     );
     assert!(message.chars().all(|c| matches!(c, ' '..='~')), "{message}");
+}
+
+/// libgit2 names the bases of its deltas, git too where it is not told of `ofs-delta`. A base may
+/// then be a delta of the same pack, whose name only applying it tells.
+#[test]
+fn deltas_that_name_deltas_of_the_same_pack() {
+    let dir = std::env::temp_dir().join(format!("sekimore-gw-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str], input: &str| {
+        use std::io::Write;
+        let mut p = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = p.wait_with_output().unwrap();
+        assert!(o.status.success());
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q", "."], "");
+    let mut names = String::new();
+    for i in 0..30 {
+        let text: String = (0..200)
+            .map(|k| format!("line {k} {}\n", if k < i * 3 { i } else { 0 }))
+            .collect();
+        names += &git(&["hash-object", "-w", "--stdin"], &text);
+        names += "\n";
+    }
+    let main = Oid::of("commit", b"main");
+    let commands = commands(&[(main, main, "refs/heads/feature/x")]);
+    let refs = [("refs/heads/main", main), ("refs/heads/feature/x", main)];
+    for by_place in [true, false] {
+        let mut args = vec!["pack-objects", "-q", "--window=50", "--depth=50", "p"];
+        if by_place {
+            args.push("--delta-base-offset");
+        }
+        let made = git(&args, &names);
+        let p = std::fs::read(dir.join(format!("p-{made}.pack"))).unwrap();
+        let depth = git(&["verify-pack", "-v", &format!("p-{made}.idx")], "");
+        assert!(depth.contains("chain length = 5"), "no chain to test with");
+        let body = [commands.clone(), p].concat();
+        let (_, r) = run_with_kinds(&mut judge(REQUIRED, &refs), &body, 1000, &[], |o| {
+            panic!("asked for {o}")
+        });
+        assert_eq!(r, Ok(vec![]), "by place: {by_place}");
+        // without room for it, what was not named is asked for, and nobody knows it
+        let limits = Limits {
+            plain: 0,
+            ..Limits::default()
+        };
+        let mut asked = 0;
+        let (_, r) = run_with_kinds(
+            &mut judge_with(REQUIRED, &refs, limits),
+            &body,
+            1000,
+            &[],
+            |_| {
+                asked += 1;
+                None
+            },
+        );
+        assert_eq!((asked == 0, r.is_ok()), (by_place, by_place));
+        if let Err((kind, why)) = r {
+            assert!(
+                kind == "commit_unread" && why.contains("push --no-thin"),
+                "{why}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_answer_to_another_question_is_not_taken() {
+    let main = Oid::of("commit", b"main");
+    let good = commit(&[main], true, "good");
+    let mut all = vec![Entry::Whole(COMMIT, good.clone())];
+    all.extend(
+        (0..150u32).map(|i| Entry::Ref(Oid::of("blob", &i.to_be_bytes()), delta(b"a", b"b"))),
+    );
+    let body = [
+        commands(&[(Oid::ZERO, commit_oid(&good), "refs/heads/feature/x")]),
+        pack(&all),
+    ]
+    .concat();
+    let mut j = judge(REQUIRED, &[("refs/heads/main", main)]);
+    let mut out = Vec::new();
+    j.feed(&body, &mut out).unwrap();
+    let mut ask = |j: &mut PushJudge| match j.finish(&mut out) {
+        Ok(Verdict::AskKinds(n)) => n,
+        other => panic!("{other:?}"),
+    };
+    let first = ask(&mut j);
+    let blobs = |n: usize| Ok(vec![Some(Kind::Blob); n]);
+    j.answer_kinds(&first, blobs(100));
+    // the first answer again, and a part of it as long as what is left
+    j.answer_kinds(&first, blobs(100));
+    j.answer_kinds(&first[..50], blobs(50));
+    let second = ask(&mut j);
+    assert_eq!(second.len(), 50);
+    assert!(second.iter().all(|o| !first.contains(o)));
+    j.answer_kinds(&second, blobs(50));
+    // and one that nobody asked for
+    j.answer_kinds(&[], Err("late".into()));
+    assert_eq!(j.finish(&mut out), Ok(Verdict::Allowed));
 }

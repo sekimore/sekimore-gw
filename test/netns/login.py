@@ -194,7 +194,13 @@ c("the forge is not asked any more", len(saw()) - n, 0)
 l = Login([{"error": "access_denied"}])
 c("the name is free", (l.code, l.line()["event"]), (200, "device"))
 l.close()
-c.done("the connection closed before the code was typed: the forge is not asked again, and the name is free")
+time.sleep(0.5)
+many = [Login(name="n%d" % i) for i in range(9)]
+c("nine at once", [m.code for m in many], [200] * 8 + [429])
+c("the API meanwhile", api("GET", "/v1/status")[0], 200)
+for m in many:
+    m.close()
+c.done("the connection closed before the code was typed: the forge is not asked again, and the name is free; a ninth sign-in at once: 429")
 
 # --- login.secret
 c = Checks("login.secret")

@@ -51,6 +51,8 @@ const ANSWER: Duration = Duration::from_secs(30);
 /// Questions in a row that got no answer. The person may have typed the code already.
 const TRIES: u32 = 5;
 const MAX_ANSWER: usize = 1 << 20;
+/// Sign-ins under way at once. They are not among the clients the API counts.
+const MAX_LOGINS: usize = 8;
 const WRITE_TIME: Duration = Duration::from_secs(10);
 
 /// The body of the request.
@@ -119,9 +121,13 @@ impl Logins {
             return refuse(422, "scopes: 1 to 16 names of scopes".into());
         }
         let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if !g.insert(l.name.clone()) {
+        if g.contains(&l.name) {
             return refuse(409, format!("a sign-in for {} is under way", l.name));
         }
+        if g.len() >= MAX_LOGINS {
+            return refuse(429, format!("{MAX_LOGINS} sign-ins are under way"));
+        }
+        g.insert(l.name.clone());
         drop(g);
         Ok(Turn {
             all: self.clone(),

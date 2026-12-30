@@ -16,6 +16,8 @@ const USAGE: &str = "usage: sekimore-gw <command>
   status [--json]                the service's state
   tenants [--json]               one line per tenant
   ca TENANT [--json]             the certificate TENANT has to trust for names with a handler
+  bundle TENANT DIR              write the files for TENANT's container into DIR (new or empty)
+  bundle TENANT --json           the same as one JSON document
   version [--json]               the service's version
   records [--json]               the streams of records, one line each
   records STREAM [--last N] [--json]
@@ -109,6 +111,14 @@ pub fn main(args: &[String]) -> i32 {
         ("tenants", []) => get(&o, "/v1/tenants").map(|v| tenant_lines(&v)),
         ("ca", [t]) if sekimore_gw_config::is_tenant_name(t) => {
             get(&o, &format!("/v1/tenants/{t}/ca")).map(|v| s(&v["certificate"]).trim_end().into())
+        }
+        ("bundle", [t, dir @ ..])
+            if sekimore_gw_config::is_tenant_name(t) && dir.len() == usize::from(!o.json) =>
+        {
+            get(&o, &format!("/v1/tenants/{t}/bundle")).and_then(|v| {
+                let dir = dir.first().map(PathBuf::from).unwrap_or_default();
+                crate::bundle::write(&v, &dir).map(|()| String::new())
+            })
         }
         ("records", []) if o.last.is_none() => get(&o, "/v1/records").map(|v| stream_lines(&v)),
         ("records", [stream]) => return records(&o, stream),
