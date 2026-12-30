@@ -52,7 +52,26 @@ fn rules() -> TenantRules {
 
 async fn ask(rt: &Arc<Runtime>, m: &[u8]) -> Result<Vec<u8>, String> {
     let f = Filter::new(Fingerprint::of(&key()));
-    rt.clone().ask(f, f.request(m).unwrap()).await
+    let a = rt.clone().ask(f, f.request(m).unwrap()).await;
+    a.map(|a| a.message)
+}
+
+/// The zone's end of a connection to the port.
+async fn client(rt: &Arc<Runtime>) -> TcpStream {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+    let (gateway, _) = l.accept().await.unwrap();
+    tokio::spawn(rt.clone().client(gateway, Fingerprint::of(&key())));
+    c
+}
+
+async fn send(c: &mut TcpStream, m: &[u8]) -> Vec<u8> {
+    c.write_all(&framed(m)).await.unwrap();
+    receive(c, MAX_REPLY).await.unwrap()
+}
+
+fn because(why: &str) -> Vec<u8> {
+    [vec![6], framed(why.as_bytes())].concat()
 }
 
 /// The host's end of a new stream.
@@ -60,6 +79,11 @@ fn host(s: &Shared) -> UnixStream {
     let (a, b) = UnixStream::pair().unwrap();
     s.signer.give(a);
     b
+}
+
+async fn closed(h: &mut UnixStream) {
+    let end = timeout(Duration::from_secs(5), receive(h, MAX_REQUEST)).await;
+    assert!(matches!(end, Ok(Err(_))), "not closed: {end:?}");
 }
 
 async fn answers(mut h: UnixStream) {
@@ -236,9 +260,171 @@ fn the_pause_grows_to_its_end_and_a_signature_ends_it() {
         all.push(l.pause.as_secs());
     }
     assert_eq!(all, [2, 4, 8, 16, 32, 64, 128, 256, 300]);
-    assert!(l.may_sign(t + PAUSE_MAX - Duration::from_secs(1)).is_err());
-    assert!(l.may_sign(t + PAUSE_MAX).is_ok());
+    assert!(l.may_ask(t + PAUSE_MAX - Duration::from_secs(1)).is_err());
+    assert!(l.may_ask(t + PAUSE_MAX).is_ok());
     l.signed(t);
     l.failed(t);
     assert_eq!(l.pause, PAUSE);
+}
+
+/// Every answer is that to the request before: none is handed on, and the stream does not stay.
+#[tokio::test(start_paused = true)]
+async fn a_stream_whose_answers_are_shifted_by_one_is_closed() {
+    let shared = Shared::for_tests();
+    let (a, b) = (tenant(&shared), tenant(&shared));
+    let mut h = host(&shared);
+    let shifted = tokio::spawn(async move {
+        let mut last = signature(&sign(9));
+        while let Ok(m) = receive(&mut h, MAX_REQUEST).await {
+            h.write_all(&framed(&last)).await.unwrap();
+            last = signature(&m);
+        }
+    });
+    assert_eq!(ask(&a, &sign(1)).await.unwrap(), REFUSAL);
+    assert!(!shared.signer.is_there());
+    let end = timeout(Duration::from_secs(5), shifted).await;
+    assert!(end.is_ok(), "closed");
+    assert_eq!(ask(&b, &sign(2)).await.unwrap_err(), NONE);
+    tokio::spawn(answers(host(&shared)));
+    assert_eq!(ask(&b, &sign(2)).await.unwrap(), signature(&sign(2)));
+}
+
+/// An answer of another kind.
+#[tokio::test]
+async fn a_stream_with_an_answer_that_is_none_is_closed() {
+    let shared = Shared::for_tests();
+    let rt = tenant(&shared);
+    let mut h = host(&shared);
+    let asked = tokio::spawn(async move { ask(&rt, &sign(1)).await });
+    receive(&mut h, MAX_REQUEST).await.unwrap();
+    h.write_all(&framed(&[6])).await.unwrap();
+    assert_eq!(asked.await.unwrap().unwrap(), REFUSAL);
+    closed(&mut h).await;
+}
+
+/// One answer too many: the host sees the end of its stream, and so can open another.
+#[tokio::test]
+async fn a_stream_with_an_answer_left_over_is_closed() {
+    let shared = Shared::for_tests();
+    let rt = tenant(&shared);
+    let mut h = host(&shared);
+    let me = rt.clone();
+    let asked = tokio::spawn(async move { ask(&me, &sign(1)).await });
+    let m = receive(&mut h, MAX_REQUEST).await.unwrap();
+    for _ in 0..2 {
+        h.write_all(&framed(&signature(&m))).await.unwrap();
+    }
+    assert_eq!(asked.await.unwrap().unwrap(), signature(&sign(1)));
+    assert_eq!(ask(&rt, &sign(2)).await.unwrap_err(), NONE);
+    closed(&mut h).await;
+}
+
+/// The rules change while the request waits for that of another tenant: the host is not asked.
+#[tokio::test]
+async fn what_waits_when_the_rules_change_does_not_reach_the_host() {
+    let shared = Shared::for_tests();
+    let (a, b) = (tenant(&shared), tenant(&shared));
+    let mut h = host(&shared);
+    let first = tokio::spawn(async move { ask(&a, &sign(1)).await });
+    let m = receive(&mut h, MAX_REQUEST).await.unwrap();
+    let me = b.clone();
+    let waits = tokio::spawn(async move { ask(&me, &sign(2)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    b.set_rules(TenantRules::default());
+    h.write_all(&framed(&signature(&m))).await.unwrap();
+    assert!(first.await.unwrap().is_ok());
+    let more = timeout(Duration::from_millis(300), receive(&mut h, MAX_REQUEST)).await;
+    assert!(more.is_err(), "the host was asked");
+    assert_eq!(waits.await.unwrap().unwrap_err(), OFF);
+}
+
+/// However long the others take, a tenant gets its turn.
+#[tokio::test(start_paused = true)]
+async fn slow_tenants_do_not_make_others_be_refused() {
+    let shared = Shared::for_tests();
+    let mut h = host(&shared);
+    tokio::spawn(async move {
+        while let Ok(m) = receive(&mut h, MAX_REQUEST).await {
+            tokio::time::sleep(ANSWER - Duration::from_secs(1)).await;
+            h.write_all(&framed(&signature(&m))).await.unwrap();
+        }
+    });
+    let all: Vec<_> = (1..=4)
+        .map(|n| {
+            let rt = tenant(&shared);
+            tokio::spawn(async move { ask(&rt, &sign(n)).await == Ok(signature(&sign(n))) })
+        })
+        .collect();
+    for a in all {
+        assert!(a.await.unwrap());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_tenants_together_stay_below_what_the_host_gives() {
+    let shared = Shared::for_tests();
+    tokio::spawn(answers(host(&shared)));
+    for _ in 0..DAY_ALL / DAY_MAX {
+        let rt = tenant(&shared);
+        for _ in 0..DAY_MAX {
+            ask(&rt, &sign(1)).await.unwrap();
+        }
+    }
+    let rt = tenant(&shared);
+    let e = ask(&rt, &sign(1)).await.unwrap_err();
+    assert!(e.contains("all tenants"), "{e}");
+    tokio::time::sleep(DAY).await;
+    assert!(ask(&rt, &sign(1)).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_list_that_failed_the_host_is_left_alone_too() {
+    let shared = Shared::for_tests();
+    let rt = tenant(&shared);
+    let mut h = host(&shared);
+    let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let n = asked.clone();
+    tokio::spawn(async move {
+        while receive(&mut h, MAX_REQUEST).await.is_ok() {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            h.write_all(&framed(&[5])).await.unwrap();
+        }
+    });
+    for _ in 0..50 {
+        assert!(ask(&rt, &[11]).await.is_err());
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_refusal_takes_its_time_and_the_client_can_ask_why() {
+    let shared = Shared::for_tests();
+    let rt = tenant(&shared);
+    let mut c = client(&rt).await;
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        // remove all keys
+        assert_eq!(send(&mut c, &[19]).await, REFUSAL);
+    }
+    assert!(t0.elapsed() >= REFUSED * 3, "{:?}", t0.elapsed());
+    let why = send(&mut c, WHY).await;
+    assert!(
+        String::from_utf8_lossy(&why).contains("remove all keys"),
+        "{why:?}"
+    );
+
+    assert_eq!(send(&mut c, &sign(1)).await, REFUSAL);
+    assert_eq!(send(&mut c, WHY).await, because(NONE));
+
+    let mut h = host(&shared);
+    tokio::spawn(async move {
+        // a locked agent, then one that signs
+        receive(&mut h, MAX_REQUEST).await.unwrap();
+        h.write_all(&framed(&[12, 0, 0, 0, 0])).await.unwrap();
+        answers(h).await;
+    });
+    assert_eq!(send(&mut c, &[11]).await, [12, 0, 0, 0, 0]);
+    assert_eq!(send(&mut c, WHY).await, because(MISSING));
+    assert_eq!(send(&mut c, &sign(1)).await, signature(&sign(1)));
+    assert_eq!(send(&mut c, WHY).await, because(""));
 }
