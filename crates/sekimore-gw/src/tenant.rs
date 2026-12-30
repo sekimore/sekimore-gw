@@ -3,11 +3,12 @@
 //! arrived on, nothing the client says.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use sekimore_gw_config::Tenant;
-use sekimore_gw_core::{AddressFilter, AllowList};
+use sekimore_gw_core::{AddressFilter, RuleSet};
 use sekimore_gw_dns::answer::{self, Plan};
 use sekimore_gw_dns::cache::Cache;
 use sekimore_gw_dns::upstream::Resolver;
@@ -38,30 +39,43 @@ const DRAIN: Duration = Duration::from_secs(1);
 const DNS_LOG_BURST: f64 = 100.0;
 const DNS_LOG_PER_SEC: f64 = 20.0;
 
-/// What may change on reload without touching the wire.
-#[derive(Debug)]
+/// A stopped tenant's sockets are given this long to close on their own.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+const DRAIN_STOPPED: Duration = Duration::from_secs(5);
+
+/// The rules of a tenant that are in force, replaced as a whole: there is no moment with a part
+/// of the old and a part of the new.
+#[derive(Debug, Default)]
 pub struct TenantRules {
-    pub allow: AllowList,
-    pub allow_tcp: Vec<(String, u16)>,
+    pub set: RuleSet,
+    /// Where they came from, when they came through the API
+    pub applied: Option<Applied>,
 }
 
-impl TenantRules {
-    pub fn of(t: &Tenant) -> TenantRules {
-        TenantRules {
-            allow: t.allow_list(),
-            allow_tcp: t.allow_tcp.clone(),
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct Applied {
+    pub revision: u64,
+    pub at_unix: u64,
+    pub project: String,
+    pub trusted: bool,
+}
 
-    fn tcp_names(&self) -> Vec<String> {
-        self.allow_tcp.iter().map(|(h, _)| h.clone()).collect()
-    }
+#[derive(Debug, Clone)]
+pub enum InForce {
+    /// No rules yet: nothing is answered but NXDOMAIN and nothing passes
+    Closed,
+    Rules(Arc<TenantRules>),
+    /// The tenant is going away. Final: no rules bring this runtime back.
+    Stopped,
+}
 
-    /// Whether an open connection is still allowed under these rules.
+impl InForce {
+    /// Whether a connection judged earlier is still allowed.
     fn still_allows(&self, kind: Kind, name: &str, port: u16) -> bool {
-        match kind {
-            Kind::Tls | Kind::Http => self.allow.allows_normalized(name),
-            Kind::NamedTcp => self.allow_tcp.iter().any(|(h, p)| h == name && *p == port),
+        match (self, kind) {
+            (InForce::Rules(r), Kind::Tls | Kind::Http) => r.set.allows_name(name),
+            (InForce::Rules(r), Kind::NamedTcp) => r.set.allows_tcp(name, port),
+            _ => false,
         }
     }
 }
@@ -74,8 +88,8 @@ pub struct Shared {
 
 pub struct Runtime {
     pub cfg: Tenant,
-    /// The rules in force; `None` once the tenant is stopped. Open connections watch it.
-    rules: watch::Sender<Option<Arc<TenantRules>>>,
+    /// Open connections watch it.
+    rules: watch::Sender<InForce>,
     cache: Mutex<Cache>,
     shared: Arc<Shared>,
     dns_slots: Arc<Semaphore>,
@@ -112,8 +126,9 @@ impl LogBudget {
 }
 
 impl Runtime {
+    /// Closed until `set_rules`.
     pub fn new(cfg: Tenant, shared: Arc<Shared>) -> Arc<Runtime> {
-        let (rules, _) = watch::channel(Some(Arc::new(TenantRules::of(&cfg))));
+        let (rules, _) = watch::channel(InForce::Closed);
         Arc::new(Runtime {
             rules,
             cfg,
@@ -129,24 +144,56 @@ impl Runtime {
         })
     }
 
-    /// The rules in force (empty once stopped: nothing is allowed).
+    pub fn in_force(&self) -> InForce {
+        self.rules.borrow().clone()
+    }
+
+    /// The rules in force; empty when there are none: nothing is allowed.
     pub fn rules(&self) -> Arc<TenantRules> {
-        self.rules.borrow().clone().unwrap_or_else(|| {
-            Arc::new(TenantRules {
-                allow: AllowList::default(),
-                allow_tcp: Vec::new(),
-            })
+        match self.in_force() {
+            InForce::Rules(r) => r,
+            InForce::Closed | InForce::Stopped => Arc::default(),
+        }
+    }
+
+    /// New rules; open connections they no longer allow are closed. False once stopped.
+    pub fn set_rules(&self, r: TenantRules) -> bool {
+        self.rules.send_if_modified(|now| {
+            if matches!(now, InForce::Stopped) {
+                return false;
+            }
+            *now = InForce::Rules(Arc::new(r));
+            true
         })
     }
 
-    /// New rules; open connections they no longer allow are closed.
-    pub fn set_rules(&self, r: TenantRules) {
-        self.rules.send_replace(Some(Arc::new(r)));
+    /// The tenant is going away: nothing is allowed any more and every open connection is
+    /// closed. `drained` waits for that.
+    pub fn stop(&self) {
+        self.rules.send_replace(InForce::Stopped);
     }
 
-    /// The tenant is going away: every open connection is closed.
-    pub fn stop(&self) {
-        self.rules.send_replace(None);
+    /// Until every query and connection of a stopped tenant has let go of its sockets, so the
+    /// same address can be listened on again. False if some did not in time.
+    pub async fn drained(&self) -> bool {
+        let all = async {
+            let _ = self.dns_slots.acquire_many(MAX_DNS_INFLIGHT as u32).await;
+            let _ = self.conn_slots.acquire_many(MAX_CONNECTIONS as u32).await;
+        };
+        timeout(DRAIN_STOPPED, all).await.is_ok()
+    }
+
+    /// Runs `work`, dropping it a moment after the tenant is stopped.
+    async fn until_stopped(&self, grace: Duration, work: impl Future<Output = ()>) {
+        let mut rx = self.rules.subscribe();
+        let stopped = async {
+            let _ = rx.wait_for(|r| matches!(r, InForce::Stopped)).await;
+            tokio::time::sleep(grace).await;
+        };
+        tokio::select! {
+            _ = work => {}
+            _ = stopped => {}
+        }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -221,8 +268,7 @@ impl Runtime {
 
     async fn answer(&self, query: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
         let rules = self.rules();
-        let tcp_names = rules.tcp_names();
-        match answer::plan(query, &rules.allow, &tcp_names) {
+        match answer::plan(query, &rules.set) {
             Plan::Drop => None,
             Plan::Reply(req, rcode, why) => {
                 let name = wire::name_text(&req.question.labels);
@@ -241,7 +287,7 @@ impl Runtime {
                 let up = self.resolve(&name).await;
                 let (reply, ips, why) = answer::finish(&req, up, &self.filter());
                 // only names judged by address need remembering
-                if !ips.is_empty() && tcp_names.contains(&name) {
+                if !ips.is_empty() && rules.set.is_tcp_name(&name) {
                     self.cache().record_given(
                         &name,
                         &ips,
@@ -278,10 +324,15 @@ impl Runtime {
             let (me, s) = (self.clone(), sock.clone());
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Some(r) = me.answer(&q, from).await {
-                    let r = truncate_udp(r, &q);
-                    let _ = s.send_to(&r, from).await;
-                }
+                let work = async {
+                    // the socket goes before the permit: see `drained`
+                    let s = s;
+                    if let Some(r) = me.answer(&q, from).await {
+                        let r = truncate_udp(r, &q);
+                        let _ = s.send_to(&r, from).await;
+                    }
+                };
+                me.until_stopped(Duration::ZERO, work).await;
             });
         }
     }
@@ -298,20 +349,23 @@ impl Runtime {
             let me = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                while let Ok(Ok(len)) = timeout(TCP_DNS_IDLE, s.read_u16()).await {
-                    let mut q = vec![0u8; usize::from(len)];
-                    if !matches!(timeout(TCP_DNS_IDLE, s.read_exact(&mut q)).await, Ok(Ok(_))) {
-                        break;
+                let work = async {
+                    while let Ok(Ok(len)) = timeout(TCP_DNS_IDLE, s.read_u16()).await {
+                        let mut q = vec![0u8; usize::from(len)];
+                        if !matches!(timeout(TCP_DNS_IDLE, s.read_exact(&mut q)).await, Ok(Ok(_))) {
+                            break;
+                        }
+                        let Some(r) = me.answer(&q, from).await else {
+                            break;
+                        };
+                        let mut out = (r.len() as u16).to_be_bytes().to_vec();
+                        out.extend_from_slice(&r);
+                        if s.write_all(&out).await.is_err() {
+                            break;
+                        }
                     }
-                    let Some(r) = me.answer(&q, from).await else {
-                        break;
-                    };
-                    let mut out = (r.len() as u16).to_be_bytes().to_vec();
-                    out.extend_from_slice(&r);
-                    if s.write_all(&out).await.is_err() {
-                        break;
-                    }
-                }
+                };
+                me.until_stopped(Duration::ZERO, work).await;
             });
         }
     }
@@ -333,7 +387,7 @@ impl Runtime {
             let me = self.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                me.egress(s).await;
+                me.until_stopped(STOP_GRACE, me.egress(s)).await;
             });
         }
     }
@@ -352,8 +406,7 @@ impl Runtime {
         let filter = self.filter();
         let r = Rules {
             own: self.cfg.address,
-            allow: &rules.allow,
-            allow_tcp: &rules.allow_tcp,
+            allow: &rules.set,
             filter: &filter,
         };
         let deny = |why: &str| {
@@ -411,11 +464,20 @@ impl Runtime {
             ));
         };
         let to = SocketAddrV4::new(ip, port);
+        let still = |r: &InForce| r.still_allows(kind, &name, port);
+        // the rules may have changed while the name was read and resolved, or while connecting
+        let no_longer = || !still(&self.rules.borrow());
+        if no_longer() {
+            return deny(&format!("{name} is no longer allowed"));
+        }
         let mut up = match timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
             Ok(Ok(u)) => u,
             Ok(Err(e)) => return deny(&format!("connect {to}: {e}")),
             Err(_) => return deny(&format!("connect {to}: timed out")),
         };
+        if no_longer() {
+            return deny(&format!("{name} is no longer allowed"));
+        }
         if up.write_all(&first).await.is_err() {
             return deny(&format!("write to {to} failed"));
         }
@@ -423,10 +485,6 @@ impl Runtime {
             "conn tenant={} orig={} allow name={} to={}",
             self.cfg.name, orig, name, to
         );
-        let still = |r: &Option<Arc<TenantRules>>| {
-            r.as_ref()
-                .is_some_and(|r| r.still_allows(kind, &name, port))
-        };
         let (a, b, end) = pump(
             &mut s,
             &mut up,
@@ -451,21 +509,42 @@ impl Runtime {
 }
 
 /// Copies both ways until both sides are done, no byte moved for `idle`, or the rules no
-/// longer allow the connection. `client_limit` (plain HTTP): forward at most this many more
-/// client bytes; what the client sends after that is read and dropped, and once the response
-/// is complete the connection ends. Returns the bytes up, down and why it ended.
+/// longer allow the connection, which ends it at once, also in the middle of a write the other
+/// side does not take. `client_limit` (plain HTTP): forward at most this many more client bytes;
+/// what the client sends after that is read and dropped, and once the response is complete the
+/// connection ends. Returns the bytes up, down and why it ended.
 async fn pump(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
     client_limit: Option<u64>,
     idle: Duration,
-    rules: &mut watch::Receiver<Option<Arc<TenantRules>>>,
-    still: impl Fn(&Option<Arc<TenantRules>>) -> bool,
+    rules: &mut watch::Receiver<InForce>,
+    still: impl Fn(&InForce) -> bool,
 ) -> (u64, u64, &'static str) {
+    let (up, down) = (AtomicU64::new(0), AtomicU64::new(0));
+    let not_allowed = async {
+        while rules.changed().await.is_ok() && still(&rules.borrow_and_update()) {}
+        "no longer allowed"
+    };
+    let end = tokio::select! {
+        biased;
+        end = not_allowed => end,
+        end = copy(client, upstream, client_limit, idle, &up, &down) => end,
+    };
+    (up.into_inner(), down.into_inner(), end)
+}
+
+async fn copy(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    client_limit: Option<u64>,
+    idle: Duration,
+    up: &AtomicU64,
+    down: &AtomicU64,
+) -> &'static str {
     let (mut cr, mut cw) = client.split();
     let (mut ur, mut uw) = upstream.split();
     let (mut b1, mut b2) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
-    let (mut up, mut down) = (0u64, 0u64);
     let mut left = client_limit;
     let (mut c_done, mut u_done) = (false, false);
     let mut deadline = tokio::time::Instant::now() + idle;
@@ -484,9 +563,9 @@ async fn pump(
                     if n > 0 {
                         let w = timeout(idle, uw.write_all(b1.get(..n).unwrap_or_default())).await;
                         if !matches!(w, Ok(Ok(()))) {
-                            return (up, down, "upstream write failed");
+                            return "upstream write failed";
                         }
-                        up += n as u64;
+                        up.fetch_add(n as u64, Ordering::Relaxed);
                         if let Some(l) = left.as_mut() {
                             *l -= n as u64;
                         }
@@ -505,27 +584,22 @@ async fn pump(
                             while matches!(cr.read(&mut b1).await, Ok(n) if n > 0) {}
                         })
                         .await;
-                        return (up, down, "closed");
+                        return "closed";
                     }
                 }
                 Ok(n) => {
                     let w = timeout(idle, cw.write_all(b2.get(..n).unwrap_or_default())).await;
                     if !matches!(w, Ok(Ok(()))) {
-                        return (up, down, "client write failed");
+                        return "client write failed";
                     }
-                    down += n as u64;
+                    down.fetch_add(n as u64, Ordering::Relaxed);
                     deadline = tokio::time::Instant::now() + idle;
                 }
             },
-            _ = sleep_until(deadline) => return (up, down, "idle"),
-            c = rules.changed() => {
-                if c.is_err() || !still(&rules.borrow_and_update()) {
-                    return (up, down, "no longer allowed");
-                }
-            }
+            _ = sleep_until(deadline) => return "idle",
         }
     }
-    (up, down, "closed")
+    "closed"
 }
 
 /// After a failed accept or receive (out of descriptors, say): a short pause instead of a spin.
@@ -596,6 +670,7 @@ fn truncate_udp(r: Vec<u8>, q: &[u8]) -> Vec<u8> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use sekimore_gw_core::AllowList;
 
     #[test]
     fn dns_log_budget_counts_what_it_drops() {
@@ -622,17 +697,20 @@ mod tests {
         (a, b)
     }
 
-    fn rules_tx() -> watch::Sender<Option<Arc<TenantRules>>> {
-        watch::channel(Some(Arc::new(TenantRules {
-            allow: AllowList::parse(&["pypi.org"]).unwrap(),
-            allow_tcp: vec![],
-        })))
-        .0
+    fn in_force(names: &[&str], tcp: &[&str]) -> InForce {
+        let tcp = tcp.iter().map(|h| (h.to_string(), 22)).collect();
+        InForce::Rules(Arc::new(TenantRules {
+            set: RuleSet::flat(AllowList::parse(names).unwrap(), tcp),
+            applied: None,
+        }))
     }
 
-    fn allows_pypi(r: &Option<Arc<TenantRules>>) -> bool {
-        r.as_ref()
-            .is_some_and(|r| r.still_allows(Kind::Tls, "pypi.org", 443))
+    fn rules_tx() -> watch::Sender<InForce> {
+        watch::channel(in_force(&["pypi.org"], &[])).0
+    }
+
+    fn allows_pypi(r: &InForce) -> bool {
+        r.still_allows(Kind::Tls, "pypi.org", 443)
     }
 
     #[tokio::test]
@@ -735,15 +813,9 @@ mod tests {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
             // a change that still allows the name keeps it open
-            tx2.send_replace(Some(Arc::new(TenantRules {
-                allow: AllowList::parse(&["pypi.org", "x.example"]).unwrap(),
-                allow_tcp: vec![],
-            })));
+            tx2.send_replace(in_force(&["pypi.org", "x.example"], &[]));
             tokio::time::sleep(Duration::from_millis(50)).await;
-            tx2.send_replace(Some(Arc::new(TenantRules {
-                allow: AllowList::parse(&["x.example"]).unwrap(),
-                allow_tcp: vec![],
-            })));
+            tx2.send_replace(in_force(&["x.example"], &[]));
         });
         let t0 = Instant::now();
         let r = pump(
@@ -759,7 +831,7 @@ mod tests {
         assert!(t0.elapsed() >= Duration::from_millis(100));
 
         let mut rx = tx.subscribe();
-        tx.send_replace(None);
+        tx.send_replace(InForce::Stopped);
         let r = pump(
             &mut gw_c,
             &mut gw_u,
@@ -774,13 +846,72 @@ mod tests {
 
     #[test]
     fn open_connections_are_rejudged_by_kind() {
-        let r = TenantRules {
-            allow: AllowList::parse(&["pypi.org"]).unwrap_or_default(),
-            allow_tcp: vec![("git.example".into(), 22)],
-        };
+        let r = in_force(&["pypi.org"], &["git.example"]);
+        for none in [InForce::Closed, InForce::Stopped] {
+            assert!(!none.still_allows(Kind::Tls, "pypi.org", 443));
+        }
         assert!(r.still_allows(Kind::Tls, "pypi.org", 443));
         assert!(!r.still_allows(Kind::Tls, "git.example", 443));
         assert!(r.still_allows(Kind::NamedTcp, "git.example", 22));
         assert!(!r.still_allows(Kind::NamedTcp, "pypi.org", 22));
+    }
+
+    #[tokio::test]
+    async fn a_rule_change_ends_a_connection_whose_client_does_not_read() {
+        let (_zone, mut gw_c) = pair().await;
+        let (mut gw_u, mut server) = pair().await;
+        // more than the socket buffers hold, so the copy is stuck writing to the client
+        let srv = tokio::spawn(async move {
+            let _ = server.write_all(&vec![b'x'; 64 << 20]).await;
+        });
+        let tx = rules_tx();
+        let mut rx = tx.subscribe();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.send_replace(InForce::Closed);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let t0 = Instant::now();
+        let r = pump(
+            &mut gw_c,
+            &mut gw_u,
+            None,
+            Duration::from_secs(20),
+            &mut rx,
+            allows_pypi,
+        )
+        .await;
+        assert_eq!(r.2, "no longer allowed");
+        assert!(r.1 > 0 && t0.elapsed() < Duration::from_secs(5));
+        srv.abort();
+    }
+
+    fn runtime() -> Arc<Runtime> {
+        let c = "mode: standalone\ntenants: [{name: a, mac: '02:00:5e:10:01:01', \
+                 address: 10.100.1.1/24, peer: {mac: '02:00:5e:10:01:02', address: 10.100.1.2}}]";
+        let t = sekimore_gw_config::parse(c).unwrap().tenants.remove(0);
+        Runtime::new(
+            t,
+            Arc::new(Shared {
+                resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
+                filter: RwLock::new(Arc::default()),
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_stopped_runtime_takes_no_rules() {
+        let some = || TenantRules {
+            set: RuleSet::flat(AllowList::parse(&["pypi.org"]).unwrap(), vec![]),
+            applied: None,
+        };
+        let rt = runtime();
+        assert!(!rt.rules().set.allows_name("pypi.org"));
+        assert!(rt.set_rules(some()));
+        assert!(rt.rules().set.allows_name("pypi.org"));
+        rt.stop();
+        assert!(!rt.set_rules(some()));
+        assert!(!rt.rules().set.allows_name("pypi.org"));
+        assert!(rt.drained().await);
     }
 }

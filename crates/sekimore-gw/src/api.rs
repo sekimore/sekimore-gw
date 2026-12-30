@@ -1,21 +1,41 @@
-//! The API: HTTP/1.1 and JSON on a unix socket, never on an IP interface. This version answers
-//! the reads only: `/v1/version`, `/v1/status`, `/v1/tenants`.
+//! The API: HTTP/1.1 and JSON on a unix socket, never on an IP interface. Who may connect is
+//! who may write to the socket: its owner and the admin group.
+//!
+//! | | |
+//! |---|---|
+//! | `GET /v1/version` | version, mode, the ranges of API and rule format versions |
+//! | `GET /v1/status`, `GET /v1/health` | the service as a whole |
+//! | `GET /v1/tenants` | one row per tenant |
+//! | `PUT /v1/tenants/{t}` | create it, or start it again once stopped; closed until it has rules |
+//! | `POST /v1/tenants/{t}/stop` | close it, keep its namespace |
+//! | `DELETE /v1/tenants/{t}` | close it, delete its namespace |
+//! | `PUT /v1/tenants/{t}/rules` | put approved rules in force |
+//!
+//! The writes are for `mode: managed` only. A refusal is `{"error": "<one line>"}`.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sekimore_gw_config::rules::{SCHEMA_MAX, SCHEMA_MIN};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use crate::http::{self, Request};
+use crate::manage::{self, Refused};
 use crate::serve::{State, TenantState};
+use crate::tenant::InForce;
 use crate::{API_MAX, API_MIN, VERSION};
 
 pub const ADMIN_GROUP: &str = "sekimore-gw-admin";
-const MAX_REQUEST: usize = 8 * 1024;
+/// Requests read or answered at once; more wait to be accepted.
+const MAX_CLIENTS: usize = 32;
+/// For a whole request to arrive, and for the response to be taken. The work in between is not
+/// timed: a change runs to its end.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn listen(path: &Path) -> std::io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
@@ -48,86 +68,117 @@ fn group_id(name: &str) -> Option<u32> {
 }
 
 pub async fn serve(l: UnixListener, state: Arc<State>) {
+    let slots = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return;
+        };
         let Ok((s, _)) = l.accept().await else {
             crate::tenant::pause().await;
             continue;
         };
         let st = state.clone();
+        // a task of its own: what it starts is not dropped when the client goes away
         tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(10), handle(s, st)).await;
+            let _slot = slot;
+            handle(s, st).await;
         });
     }
 }
 
-async fn handle(mut s: UnixStream, state: Arc<State>) -> std::io::Result<()> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        if buf.len() > MAX_REQUEST {
-            return respond(&mut s, 431, &json!({"error": "request too large"})).await;
-        }
-        let n = s.read(&mut chunk).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
-    }
-    let head = String::from_utf8_lossy(&buf);
-    let line = head.lines().next().unwrap_or("");
-    let mut parts = line.split(' ');
-    let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    if method != "GET" {
-        return respond(&mut s, 405, &json!({"error": "only GET in this version"})).await;
-    }
-    let body = match path {
-        "/v1/version" => version(),
-        "/v1/status" | "/v1/health" => status(&state),
-        "/v1/tenants" => tenants(&state).await,
-        _ => return respond(&mut s, 404, &json!({"error": "not found"})).await,
+async fn handle(mut s: UnixStream, state: Arc<State>) {
+    let (code, body) = match timeout(CLIENT_TIMEOUT, http::read(&mut s)).await {
+        Err(_) => (408, json!({"error": "the request did not arrive in time"})),
+        Ok(Err(http::Error::Closed)) => return,
+        Ok(Err(http::Error::Bad(code, why))) => (code, json!({"error": why})),
+        Ok(Ok(r)) => match route(&state, &r).await {
+            Ok((code, v)) => (code, v),
+            Err(Refused(code, why)) => (code, json!({"error": why})),
+        },
     };
-    respond(&mut s, 200, &body).await
+    let _ = timeout(CLIENT_TIMEOUT, http::respond(&mut s, code, &body)).await;
 }
 
-async fn respond(s: &mut UnixStream, code: u16, body: &Value) -> std::io::Result<()> {
-    let reason = match code {
-        200 => "OK",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "Request Header Fields Too Large",
-    };
-    let b = body.to_string();
-    let msg = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-        b.len()
-    );
-    s.write_all(msg.as_bytes()).await?;
-    s.shutdown().await
+async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused> {
+    let path: Vec<&str> = r.path.split('/').skip(1).collect();
+    let refuse = |code: u16, why: &str| Err(Refused(code, why.to_string()));
+    match (r.method.as_str(), path.as_slice()) {
+        ("GET", ["v1", "version"]) => Ok((200, version(state))),
+        ("GET", ["v1", "status" | "health"]) => Ok((200, status(state))),
+        ("GET", ["v1", "tenants"]) => Ok((200, tenants(state).await)),
+        ("PUT", ["v1", "tenants", t]) => {
+            let created = manage::create(state, t, &r.body).await?;
+            Ok((if created { 201 } else { 200 }, one(state, t).await))
+        }
+        ("DELETE", ["v1", "tenants", t]) => {
+            no_body(r)?;
+            manage::delete(state, t).await?;
+            Ok((200, json!({"name": t, "deleted": true})))
+        }
+        ("POST", ["v1", "tenants", t, "stop"]) => {
+            no_body(r)?;
+            manage::stop(state, t).await?;
+            Ok((200, one(state, t).await))
+        }
+        ("PUT", ["v1", "tenants", t, "rules"]) => {
+            let o = manage::apply(state, t, &r.body).await?;
+            Ok((
+                200,
+                json!({
+                    "name": t,
+                    "revision": o.applied.revision,
+                    "project": o.applied.project,
+                    "trusted": o.applied.trusted,
+                    "own_section": o.own_section,
+                }),
+            ))
+        }
+        (
+            _,
+            ["v1", "version" | "status" | "health" | "tenants"]
+            | ["v1", "tenants", _]
+            | ["v1", "tenants", _, "stop" | "rules"],
+        ) => refuse(405, "method not allowed"),
+        _ => refuse(404, "not found"),
+    }
 }
 
-pub fn version() -> Value {
-    json!({"name": "sekimore-gw", "version": VERSION, "api": {"min": API_MIN, "max": API_MAX}})
+fn no_body(r: &Request) -> Result<(), Refused> {
+    if r.body.is_empty() {
+        return Ok(());
+    }
+    Err(Refused(400, "this request takes no body".into()))
+}
+
+fn version(state: &State) -> Value {
+    json!({
+        "name": "sekimore-gw",
+        "version": VERSION,
+        "mode": state.mode.to_string(),
+        "api": {"min": API_MIN, "max": API_MAX},
+        "rules_schema": {"min": SCHEMA_MIN, "max": SCHEMA_MAX},
+    })
 }
 
 fn status(state: &State) -> Value {
     let ts = state.lock_tenants();
-    let up = ts
-        .values()
-        .filter(|t| matches!(t, TenantState::Up(_)))
-        .count();
+    let count = |f: fn(&TenantState) -> bool| ts.values().filter(|t| f(t)).count();
+    let up = count(|t| matches!(t, TenantState::Up(_)));
+    let stopped = count(|t| matches!(t, TenantState::Stopped(_)));
+    let failed = count(|t| matches!(t, TenantState::Failed(..)));
     let reload = state
         .last_reload
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     json!({
-        "state": if up == ts.len() { "running" } else { "degraded" },
+        "state": if failed == 0 { "running" } else { "degraded" },
         "version": VERSION,
-        "mode": "standalone",
+        "mode": state.mode.to_string(),
         "config": state.config_path.display().to_string(),
         "started_unix": state.started_unix,
         "uptime_secs": state.started.elapsed().as_secs(),
-        "tenants": {"total": ts.len(), "up": up, "failed": ts.len() - up},
+        "tenants": {"total": ts.len(), "up": up, "stopped": stopped, "failed": failed},
         "last_reload": reload.map(|(at, r)| json!({"at_unix": at, "ok": r.is_ok(), "error": r.err()})),
     })
 }
@@ -135,41 +186,76 @@ fn status(state: &State) -> Value {
 async fn tenants(state: &State) -> Value {
     let ts: Vec<TenantState> = state.lock_tenants().values().cloned().collect();
     let mut rows = Vec::new();
-    for t in ts {
-        let (cfg, st, detail) = match &t {
-            TenantState::Up(rt) => (rt.cfg.clone(), "up", None),
-            TenantState::Failed(c, e) => (c.clone(), "failed", Some(e.clone())),
-        };
-        let ns = cfg.netns();
-        let guard = tokio::task::spawn_blocking(move || sekimore_gw_net::netns::counters(&ns))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|c| {
-                c.into_iter()
-                    .map(|(k, v)| (k, json!(v)))
-                    .collect::<serde_json::Map<_, _>>()
-            });
-        let (allow, tcp) = match &t {
-            TenantState::Up(rt) => {
-                let r = rt.rules();
-                (r.allow.len(), r.allow_tcp.len())
-            }
-            TenantState::Failed(c, _) => (c.allow_domains.len(), c.allow_tcp.len()),
-        };
-        rows.push(json!({
-            "name": cfg.name,
-            "state": st,
-            "detail": detail,
-            "netns": cfg.netns(),
-            "interface": sekimore_gw_net::netns::LAN,
-            "mac": cfg.mac.to_string(),
-            "address": format!("{}/{}", cfg.address, cfg.prefix),
-            "peer": {"mac": cfg.peer_mac.to_string(), "address": cfg.peer_address.to_string()},
-            "allow_domains": allow,
-            "allow_tcp": tcp,
-            "guard": guard,
-        }));
+    for t in &ts {
+        rows.push(row(t).await);
     }
     json!({"tenants": rows})
+}
+
+async fn one(state: &State, name: &str) -> Value {
+    let t = state.lock_tenants().get(name).cloned();
+    match t {
+        Some(t) => row(&t).await,
+        // deleted by someone else in the meantime
+        None => json!({"name": name, "state": "deleted"}),
+    }
+}
+
+async fn row(t: &TenantState) -> Value {
+    let cfg = t.cfg();
+    let (st, detail) = match t {
+        TenantState::Starting(_) => ("starting", None),
+        TenantState::Up(rt) => (
+            "up",
+            matches!(rt.in_force(), InForce::Closed).then(|| "no rules yet".to_string()),
+        ),
+        TenantState::Stopped(_) => ("stopped", None),
+        TenantState::Failed(_, e) => ("failed", Some(e.clone())),
+    };
+    let ns = cfg.netns();
+    let guard = tokio::task::spawn_blocking(move || sekimore_gw_net::netns::counters(&ns))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|c| {
+            c.into_iter()
+                .map(|(k, v)| (k, json!(v)))
+                .collect::<serde_json::Map<_, _>>()
+        });
+    let in_force = match t {
+        TenantState::Up(rt) => match rt.in_force() {
+            InForce::Rules(r) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (names, tcp) = match t {
+        // of a tenant in the file that did not come up: what it would have
+        TenantState::Failed(c, _) => (c.allow_domains.len(), c.allow_tcp.len()),
+        _ => in_force.as_ref().map_or((0, 0), |r| r.set.counts()),
+    };
+    let applied = in_force.as_ref().and_then(|r| r.applied.as_ref()).map(|a| {
+        json!({
+            "revision": a.revision,
+            "at_unix": a.at_unix,
+            "project": a.project,
+            "trusted": a.trusted,
+        })
+    });
+    json!({
+        "name": cfg.name,
+        "label": cfg.label,
+        "state": st,
+        "detail": detail,
+        "netns": cfg.netns(),
+        "interface": sekimore_gw_net::netns::LAN,
+        "mac": cfg.mac.to_string(),
+        "address": format!("{}/{}", cfg.address, cfg.prefix),
+        "peer": {"mac": cfg.peer_mac.to_string(), "address": cfg.peer_address.to_string()},
+        "rules": in_force.is_some(),
+        "applied": applied,
+        "allow_domains": names,
+        "allow_tcp": tcp,
+        "guard": guard,
+    })
 }

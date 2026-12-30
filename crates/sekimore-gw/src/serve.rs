@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use sekimore_gw_config::{Config, Tenant};
+use sekimore_gw_config::{Config, Mode, Tenant};
 use sekimore_gw_core::AddressFilter;
 use sekimore_gw_dns::upstream::{Resolver, resolv_conf_servers};
 use sekimore_gw_net::netns;
@@ -15,28 +15,44 @@ use tokio::task::JoinHandle;
 use crate::log::{error, info, warning};
 use crate::tenant::{Runtime, Shared, TenantRules};
 
-pub struct Running {
-    tasks: Vec<JoinHandle<()>>,
-}
+/// A tenant's listeners.
+pub type Tasks = Vec<JoinHandle<()>>;
 
 #[derive(Clone)]
 pub enum TenantState {
+    /// Its name, MACs and addresses are taken; the interface is on its way
+    Starting(Tenant),
+    /// Listening. Whether anything passes depends on its rules.
     Up(Arc<Runtime>),
+    /// Its interface is down behind the guard and nothing listens. It has no rules.
+    Stopped(Tenant),
     Failed(Tenant, String),
+}
+
+impl TenantState {
+    pub fn cfg(&self) -> &Tenant {
+        match self {
+            TenantState::Up(rt) => &rt.cfg,
+            TenantState::Starting(t) | TenantState::Stopped(t) | TenantState::Failed(t, _) => t,
+        }
+    }
 }
 
 pub struct State {
     pub config_path: PathBuf,
+    pub mode: Mode,
     pub started: Instant,
     pub started_unix: u64,
     pub tenants: Mutex<BTreeMap<String, TenantState>>,
     pub last_reload: Mutex<Option<(u64, Result<(), String>)>>,
-    running: Mutex<BTreeMap<String, Running>>,
-    shared: Arc<Shared>,
+    running: Mutex<BTreeMap<String, Tasks>>,
+    pub shared: Arc<Shared>,
+    /// What the API changes through (`mode: managed`)
+    pub manage: crate::manage::Manage,
     config: Mutex<Config>,
 }
 
-fn now_unix() -> u64 {
+pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -61,6 +77,7 @@ pub fn run(config_path: PathBuf) -> i32 {
         }
     };
     let servers = upstream_servers(&config);
+    // in managed mode a tenant can come later than the resolvers: they are read again then
     if servers.is_empty() && !config.tenants.is_empty() {
         error!(
             "not starting: no upstream DNS (dns.upstream, or an IPv4 nameserver in /etc/resolv.conf)"
@@ -80,11 +97,13 @@ pub fn run(config_path: PathBuf) -> i32 {
     rt.block_on(async move {
         let state = Arc::new(State {
             config_path,
+            mode: config.mode,
             started: t0,
             started_unix: now_unix(),
             tenants: Mutex::new(BTreeMap::new()),
             last_reload: Mutex::new(None),
             running: Mutex::new(BTreeMap::new()),
+            manage: crate::manage::Manage::default(),
             shared: Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
                 filter: RwLock::new(Arc::new(address_filter(&config))),
@@ -118,7 +137,8 @@ pub fn run(config_path: PathBuf) -> i32 {
             .filter(|t| matches!(t, TenantState::Up(_)))
             .count();
         info!(
-            "ready tenants={}/{} secs={:.3}",
+            "ready mode={} tenants={}/{} secs={:.3}",
+            config.mode,
             up,
             config.tenants.len(),
             t0.elapsed().as_secs_f64()
@@ -146,118 +166,39 @@ impl State {
     pub fn lock_tenants(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, TenantState>> {
         self.tenants.lock().unwrap_or_else(|p| p.into_inner())
     }
-    fn lock_running(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Running>> {
+    fn lock_running(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Tasks>> {
         self.running.lock().unwrap_or_else(|p| p.into_inner())
     }
-}
 
-/// The built-in refused ranges, the configured `deny`, and the host's own IPv4 addresses (an
-/// allowed name pointing at the gateway host must not reach its services).
-fn address_filter(c: &Config) -> AddressFilter {
-    let mut extra = c.deny.clone();
-    match netns::host_addresses() {
-        Ok(a) => extra.extend(a.into_iter().map(|ip| (ip, 32))),
-        Err(e) => warning!("the host's own addresses are not known, so not refused: {e}"),
-    }
-    AddressFilter::with_extra(&extra)
-}
-
-/// Brings tenants up in parallel (each runs `ip` and `nft`). Returns the failures.
-async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
-    let mut failed = Vec::new();
-    let jobs: Vec<_> = ts
-        .into_iter()
-        .map(|t| {
-            let shared = state.shared.clone();
-            tokio::task::spawn_blocking(move || {
-                let r = netns::bring_up(&t);
-                (t, r, shared)
-            })
-        })
-        .collect();
-    for j in jobs {
-        let Ok((t, r, shared)) = j.await else {
-            continue;
-        };
-        let name = t.name.clone();
-        let result = r.and_then(|outcome| {
-            let rt = Runtime::new(t.clone(), shared);
-            let tasks = rt.start()?;
-            Ok((outcome, rt, tasks))
-        });
-        match result {
-            Ok((outcome, rt, tasks)) => {
-                info!(
-                    "tenant {name} up ({outcome:?}) netns={} address={}/{}",
-                    t.netns(),
-                    t.address,
-                    t.prefix
-                );
-                state
-                    .lock_tenants()
-                    .insert(name.clone(), TenantState::Up(rt.clone()));
-                state.lock_running().insert(name, Running { tasks });
-            }
-            Err(e) => {
-                error!("tenant {name} failed: {e}");
-                failed.push(format!("tenant {name}: {e}"));
-                state
-                    .lock_tenants()
-                    .insert(name, TenantState::Failed(t, e.to_string()));
-            }
+    /// The upstream resolvers and the host's own addresses as they are now. The host can have
+    /// got them after the service started, so this runs before each tenant that comes later.
+    pub fn refresh_shared(&self) -> std::io::Result<()> {
+        // held to the end, so a reload in between is not undone
+        let config = self.config.lock().unwrap_or_else(|p| p.into_inner());
+        let filter = Arc::new(try_address_filter(&config)?);
+        *self
+            .shared
+            .filter
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = filter;
+        self.set_upstream(upstream_servers(&config));
+        if crate::tenant::read(&self.shared.resolver)
+            .servers()
+            .is_empty()
+        {
+            return Err(std::io::Error::other(
+                "no upstream DNS (dns.upstream, or an IPv4 nameserver in /etc/resolv.conf)",
+            ));
         }
+        Ok(())
     }
-    failed
-}
 
-/// Returns the error, if tearing down failed (the tenant is gone from the service either way).
-async fn remove(state: &Arc<State>, t: Tenant) -> Option<String> {
-    if let Some(r) = state.lock_running().remove(&t.name) {
-        for task in r.tasks {
-            task.abort();
-        }
-    }
-    if let Some(TenantState::Up(rt)) = state.lock_tenants().remove(&t.name) {
-        // closes its open connections
-        rt.stop();
-    }
-    let name = t.name.clone();
-    let e = match tokio::task::spawn_blocking(move || netns::tear_down(&t)).await {
-        Ok(Ok(())) => {
-            info!("tenant {name} removed");
-            return None;
-        }
-        Ok(Err(e)) => e.to_string(),
-        Err(e) => e.to_string(),
-    };
-    warning!("tenant {name} removed with an error: {e}");
-    Some(format!("tenant {name} removal: {e}"))
-}
-
-/// Reads the file again. If it does not read, nothing changes. Otherwise per tenant: removed
-/// ones go, changed wires are rebuilt, changed rules are swapped in place (open connections
-/// that the new rules still allow stay), new ones come up.
-async fn reload(state: &Arc<State>) {
-    let new = match sekimore_gw_config::load(&state.config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            warning!("reload refused, configuration unchanged: {e}");
-            *state.last_reload.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((now_unix(), Err(e.to_string())));
+    /// An empty list leaves the ones there are.
+    fn set_upstream(&self, servers: Vec<std::net::Ipv4Addr>) {
+        if servers.is_empty() {
             return;
         }
-    };
-    let old = state
-        .config
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if new.api_socket != old.api_socket {
-        warning!("api.socket changes on the next start");
-    }
-    let servers = upstream_servers(&new);
-    if !servers.is_empty() {
-        let mut g = state
+        let mut g = self
             .shared
             .resolver
             .write()
@@ -266,31 +207,189 @@ async fn reload(state: &Arc<State>) {
             *g = Arc::new(Resolver::new(servers));
         }
     }
-    let filter = Arc::new(address_filter(&new));
-    *state
-        .shared
-        .filter
-        .write()
-        .unwrap_or_else(|p| p.into_inner()) = filter;
-    let current: BTreeMap<String, TenantState> = state.lock_tenants().clone();
+}
+
+/// The built-in refused ranges, the configured `deny`, and the host's own IPv4 addresses (an
+/// allowed name pointing at the gateway host must not reach its services).
+fn try_address_filter(c: &Config) -> std::io::Result<AddressFilter> {
+    let own = netns::host_addresses()?.into_iter().map(|ip| (ip, 32));
+    let all: Vec<_> = c.deny.iter().copied().chain(own).collect();
+    Ok(AddressFilter::with_extra(&all))
+}
+
+fn address_filter(c: &Config) -> AddressFilter {
+    try_address_filter(c).unwrap_or_else(|e| {
+        warning!("the host's own addresses are not known, so not refused: {e}");
+        AddressFilter::with_extra(&c.deny)
+    })
+}
+
+/// Brings the tenant's interface up behind the guard and listens. No rules are in force yet.
+pub async fn bring_up(state: &Arc<State>, t: &Tenant) -> std::io::Result<Arc<Runtime>> {
+    let (name, wire) = (t.name.clone(), t.clone());
+    let outcome = tokio::task::spawn_blocking(move || netns::bring_up(&wire))
+        .await
+        .map_err(std::io::Error::other)??;
+    let rt = Runtime::new(t.clone(), state.shared.clone());
+    let tasks = rt.start()?;
+    info!(
+        "tenant {name} up ({outcome:?}) netns={} address={}/{}",
+        t.netns(),
+        t.address,
+        t.prefix
+    );
+    state.lock_running().insert(name, tasks);
+    Ok(rt)
+}
+
+/// Brings the tenants of the file up in parallel (each runs `ip` and `nft`). Returns the
+/// failures.
+async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
+    let mut failed = Vec::new();
+    let jobs: Vec<_> = ts
+        .into_iter()
+        .map(|t| {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let r = bring_up(&state, &t).await;
+                (t, r)
+            })
+        })
+        .collect();
+    for j in jobs {
+        let Ok((t, r)) = j.await else {
+            continue;
+        };
+        let name = t.name.clone();
+        let st = match r {
+            Ok(rt) => {
+                rt.set_rules(TenantRules {
+                    set: t.rule_set(),
+                    applied: None,
+                });
+                TenantState::Up(rt)
+            }
+            Err(e) => {
+                error!("tenant {name} failed: {e}");
+                failed.push(format!("tenant {name}: {e}"));
+                TenantState::Failed(t, e.to_string())
+            }
+        };
+        state.lock_tenants().insert(name, st);
+    }
+    failed
+}
+
+/// Nothing of the tenant passes any more: its rules are gone, its listeners and connections
+/// closed. The interface and the namespace are left as they are.
+pub async fn halt(state: &Arc<State>, name: &str) {
+    let rt = match state.lock_tenants().get(name) {
+        Some(TenantState::Up(rt)) => Some(rt.clone()),
+        _ => None,
+    };
+    if let Some(rt) = &rt {
+        rt.stop();
+    }
+    let tasks = state.lock_running().remove(name).unwrap_or_default();
+    for t in &tasks {
+        t.abort();
+    }
+    for t in tasks {
+        // an aborted task has dropped its socket once it is joined
+        let _ = t.await;
+    }
+    if let Some(rt) = rt {
+        if !rt.drained().await {
+            warning!("tenant {name}: some connections were slow to close");
+        }
+    }
+}
+
+/// Deletes the tenant's namespace; its interface is parked.
+pub async fn tear_down(t: Tenant) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || netns::tear_down(&t))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Returns the error, if tearing down failed (the tenant is gone from the service either way).
+async fn remove(state: &Arc<State>, t: Tenant) -> Option<String> {
+    let name = t.name.clone();
+    halt(state, &name).await;
+    state.lock_tenants().remove(&name);
+    match tear_down(t).await {
+        Ok(()) => {
+            info!("tenant {name} removed");
+            None
+        }
+        Err(e) => {
+            warning!("tenant {name} removed with an error: {e}");
+            Some(format!("tenant {name} removal: {e}"))
+        }
+    }
+}
+
+/// Reads the file again. If it does not read, nothing changes. Otherwise per tenant: removed
+/// ones go, changed wires are rebuilt, changed rules are swapped in place (open connections
+/// that the new rules still allow stay), new ones come up. In managed mode the file has no
+/// tenants and those of the API are left alone.
+async fn reload(state: &Arc<State>) {
+    let new = sekimore_gw_config::load(&state.config_path)
+        .map_err(|e| e.to_string())
+        .and_then(|c| {
+            if c.mode == state.mode {
+                Ok(c)
+            } else {
+                Err(format!(
+                    "mode: {} needs a restart (running as {})",
+                    c.mode, state.mode
+                ))
+            }
+        });
+    let new = match new {
+        Ok(c) => c,
+        Err(e) => {
+            warning!("reload refused, configuration unchanged: {e}");
+            *state.last_reload.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((now_unix(), Err(e)));
+            return;
+        }
+    };
+    {
+        let mut config = state.config.lock().unwrap_or_else(|p| p.into_inner());
+        if new.api_socket != config.api_socket {
+            warning!("api.socket changes on the next start");
+        }
+        state.set_upstream(upstream_servers(&new));
+        *state
+            .shared
+            .filter
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(address_filter(&new));
+        *config = new.clone();
+    }
+    let current = match state.mode {
+        Mode::Standalone => state.lock_tenants().clone(),
+        Mode::Managed => BTreeMap::new(),
+    };
     let mut add = Vec::new();
     let mut failed = Vec::new();
     for (name, st) in &current {
-        let old_cfg = match st {
-            TenantState::Up(rt) => rt.cfg.clone(),
-            TenantState::Failed(t, _) => t.clone(),
-        };
+        let old_cfg = st.cfg().clone();
         match new.tenants.iter().find(|t| &t.name == name) {
             None => failed.extend(remove(state, old_cfg).await),
             Some(t) => match st {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
-                    rt.set_rules(TenantRules::of(t));
+                    rt.set_rules(TenantRules {
+                        set: t.rule_set(),
+                        applied: None,
+                    });
                 }
                 TenantState::Up(_) => {
                     failed.extend(remove(state, old_cfg).await);
                     add.push(t.clone());
                 }
-                TenantState::Failed(..) => {
+                TenantState::Failed(..) | TenantState::Starting(_) | TenantState::Stopped(_) => {
                     state.lock_tenants().remove(name);
                     add.push(t.clone());
                 }
@@ -303,7 +402,6 @@ async fn reload(state: &Arc<State>) {
         }
     }
     failed.extend(add_all(state, add).await);
-    *state.config.lock().unwrap_or_else(|p| p.into_inner()) = new;
     let result = if failed.is_empty() {
         Ok(())
     } else {

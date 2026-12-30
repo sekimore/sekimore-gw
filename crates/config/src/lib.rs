@@ -5,7 +5,7 @@
 //! then does not start; on reload it keeps the configuration it has.
 //!
 //! ```yaml
-//! mode: standalone
+//! mode: standalone                 # or managed: no tenants here, they come through the API
 //! dns:
 //!   upstream: [192.0.2.53]        # optional; default: the IPv4 nameservers of /etc/resolv.conf
 //! api:
@@ -23,12 +23,14 @@
 //!                                  # gave for them; only port 22 in this version
 //! ```
 
+pub mod rules;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use sekimore_gw_core::{AllowList, normalize_host, parse_cidr};
+use sekimore_gw_core::{AllowList, RuleSet, normalize_host, parse_cidr};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/sekimore-gw/gateway.yml";
@@ -39,6 +41,25 @@ pub const MAX_BYTES: usize = 1 << 20;
 /// tools that name things after the namespace rely on.
 pub const MAX_TENANT_NAME: usize = 11;
 pub const MAX_TENANTS: usize = 64;
+pub const MAX_LABEL: usize = 64;
+
+/// Where tenants and their rules come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// From this file. The API only reads.
+    Standalone,
+    /// From the API, held in memory only. The file has none.
+    Managed,
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Mode::Standalone => "standalone",
+            Mode::Managed => "managed",
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -53,6 +74,7 @@ impl std::error::Error for ConfigError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    pub mode: Mode,
     pub dns_upstream: Vec<Ipv4Addr>,
     pub api_socket: PathBuf,
     /// Ranges no name may resolve to or be connected to, on top of the built-in ones
@@ -105,12 +127,14 @@ pub struct Tenant {
     /// address for that name". Separate from `allow_domains`: the name is answered, but TLS and
     /// HTTP to it are not allowed unless it is in `allow_domains` as well.
     pub allow_tcp: Vec<(String, u16)>,
+    /// What people call it. For display only: nothing is decided by it.
+    pub label: Option<String>,
 }
 
 impl Tenant {
     /// The namespace the tenant's interface lives in.
     pub fn netns(&self) -> String {
-        format!("gwt-{}", self.name)
+        netns_name(&self.name)
     }
 
     /// Whether `other` differs only in its rules (what reloads in place, keeping connections).
@@ -123,10 +147,63 @@ impl Tenant {
             && self.peer_address == other.peer_address
     }
 
-    pub fn allow_list(&self) -> AllowList {
+    /// The rules the file gives it.
+    pub fn rule_set(&self) -> RuleSet {
         // checked when the file was read
-        AllowList::parse(&self.allow_domains).unwrap_or_default()
+        let allow = AllowList::parse(&self.allow_domains).unwrap_or_default();
+        RuleSet::flat(allow, self.allow_tcp.clone())
     }
+}
+
+/// A tenant as the API is given it: the wire, and no rules.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewTenant {
+    mac: String,
+    address: String,
+    peer: RawPeer,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+impl NewTenant {
+    /// The same checks as for a tenant in the file.
+    pub fn check(self, name: &str) -> Result<Tenant, ConfigError> {
+        if let Some(l) = &self.label {
+            let ok = !l.is_empty()
+                && l.len() <= MAX_LABEL
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            if !ok {
+                return Err(ConfigError(format!(
+                    "label: 1 to {MAX_LABEL} of A-Z a-z 0-9 - _ ."
+                )));
+            }
+        }
+        let mut t = tenant(RawTenant {
+            name: name.to_string(),
+            mac: self.mac,
+            address: self.address,
+            peer: self.peer,
+            allow_domains: Vec::new(),
+            allow_tcp: Vec::new(),
+        })?;
+        t.label = self.label;
+        Ok(t)
+    }
+}
+
+pub fn netns_name(tenant: &str) -> String {
+    format!("gwt-{tenant}")
+}
+
+/// The name also names a namespace, so this is checked before it is used for anything.
+pub fn is_tenant_name(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= MAX_TENANT_NAME
+        && t.starts_with(|c: char| c.is_ascii_lowercase())
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 // --- the file as written: every struct refuses keys it does not know
@@ -170,7 +247,7 @@ struct RawTenant {
     allow_tcp: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPeer {
     mac: String,
@@ -192,11 +269,19 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Config, ConfigError> {
 
 pub fn parse(text: &str) -> Result<Config, ConfigError> {
     let raw: RawConfig = serde_yaml_ng::from_str(text).map_err(|e| ConfigError(one_line(&e)))?;
-    if raw.mode != "standalone" {
-        return Err(ConfigError(format!(
-            "mode: {:?} is not supported by this version (only \"standalone\")",
-            raw.mode
-        )));
+    let mode = match raw.mode.as_str() {
+        "standalone" => Mode::Standalone,
+        "managed" => Mode::Managed,
+        other => {
+            return Err(ConfigError(format!(
+                "mode: {other:?} is neither \"standalone\" nor \"managed\""
+            )));
+        }
+    };
+    if mode == Mode::Managed && !raw.tenants.is_empty() {
+        return Err(ConfigError(
+            "tenants: not in mode managed, where they come through the API".into(),
+        ));
     }
     let dns_upstream = match raw.dns {
         None => Vec::new(),
@@ -244,6 +329,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         .collect::<Result<Vec<_>, _>>()?;
     check_unique(&tenants)?;
     Ok(Config {
+        mode,
         dns_upstream,
         api_socket,
         deny,
@@ -262,12 +348,7 @@ fn one_line(e: &serde_yaml_ng::Error) -> String {
 fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
     let t = &r.name;
     let e = |m: String| ConfigError(format!("tenant {t:?}: {m}"));
-    let name_ok = !t.is_empty()
-        && t.len() <= MAX_TENANT_NAME
-        && t.starts_with(|c: char| c.is_ascii_lowercase())
-        && t.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if !name_ok {
+    if !is_tenant_name(t) {
         return Err(e(format!(
             "name: 1 to {MAX_TENANT_NAME} of a-z 0-9 -, starting with a letter"
         )));
@@ -317,27 +398,7 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
         return Err(e("address and peer.address are the same".into()));
     }
     AllowList::parse(&r.allow_domains).map_err(|x| e(format!("allow_domains: {x}")))?;
-    let mut allow_tcp = Vec::new();
-    for entry in &r.allow_tcp {
-        let (h, port) = entry
-            .rsplit_once(':')
-            .ok_or_else(|| e(format!("allow_tcp: {entry:?} is not host:port")))?;
-        let n = normalize_host(h)
-            .filter(|n| n == h)
-            .ok_or_else(|| e(format!("allow_tcp: {h:?} is not a lower-case host name")))?;
-        let port: u16 = port
-            .parse()
-            .map_err(|_| e(format!("allow_tcp: {entry:?} is not host:port")))?;
-        if port != 22 {
-            return Err(e(format!(
-                "allow_tcp: {entry:?}: only port 22 is supported in this version"
-            )));
-        }
-        if allow_tcp.contains(&(n.clone(), port)) {
-            return Err(e(format!("allow_tcp: {entry:?} is listed twice")));
-        }
-        allow_tcp.push((n, port));
-    }
+    let allow_tcp = parse_tcp(&r.allow_tcp, "allow_tcp").map_err(|x| e(x.0))?;
     Ok(Tenant {
         name: r.name,
         mac,
@@ -347,10 +408,36 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
         peer_address,
         allow_domains: r.allow_domains,
         allow_tcp,
+        label: None,
     })
 }
 
-fn check_unique(ts: &[Tenant]) -> Result<(), ConfigError> {
+/// `host:port` entries; only port 22 in this version.
+fn parse_tcp<S: AsRef<str>>(entries: &[S], at: &str) -> Result<Vec<(String, u16)>, ConfigError> {
+    let e = |m: String| ConfigError(format!("{at}: {m}"));
+    let mut out = Vec::new();
+    for entry in entries.iter().map(AsRef::as_ref) {
+        let bad = || e(format!("{entry:?} is not host:port"));
+        let (h, port) = entry.rsplit_once(':').ok_or_else(bad)?;
+        let n = normalize_host(h)
+            .filter(|n| n == h)
+            .ok_or_else(|| e(format!("{h:?} is not a lower-case host name")))?;
+        let port: u16 = port.parse().map_err(|_| bad())?;
+        if port != 22 {
+            return Err(e(format!(
+                "{entry:?}: only port 22 is supported in this version"
+            )));
+        }
+        if out.contains(&(n.clone(), port)) {
+            return Err(e(format!("{entry:?} is listed twice")));
+        }
+        out.push((n, port));
+    }
+    Ok(out)
+}
+
+/// No two tenants share a name, a MAC or an address (each other's or their peers').
+pub fn check_unique(ts: &[Tenant]) -> Result<(), ConfigError> {
     let mut names = HashSet::new();
     let mut macs = HashSet::new();
     let mut addrs = HashSet::new();
@@ -424,7 +511,7 @@ tenants:
         let d = parse(&GOOD.replace("tenants:", "deny: [203.0.113.0/24, 192.0.2.7]\ntenants:"))
             .unwrap();
         assert_eq!(d.deny.len(), 2);
-        assert!(t.allow_list().allows("api.github.com"));
+        assert!(t.rule_set().allows_name("api.github.com"));
         // no tenants at all is a valid file (the packaged default)
         assert!(parse("mode: standalone\n").unwrap().tenants.is_empty());
     }
@@ -462,7 +549,9 @@ tenants:
 
     #[test]
     fn refuses_bad_values() {
-        assert!(err("mode: managed\n").contains("not supported"));
+        assert!(err("mode: remote\n").contains("neither"));
+        assert!(err(&GOOD.replace("standalone", "managed")).contains("through the API"));
+        assert_eq!(parse("mode: managed\n").unwrap().mode, Mode::Managed);
         let cases = [
             ("name: sandbox", "name: Sandbox", "name:"),
             ("name: sandbox", "name: averyverylongname", "name:"),

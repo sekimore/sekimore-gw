@@ -2,7 +2,9 @@
 
 mod api;
 mod cli;
+mod http;
 mod log;
+mod manage;
 mod serve;
 mod tenant;
 

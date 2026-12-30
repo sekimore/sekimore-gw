@@ -1,6 +1,8 @@
 # sekimore-gw configuration. Every key is checked: an unknown key, a wrong type or a duplicate
 # refuses the whole file (at start the service does not start; on `systemctl reload` it keeps
 # the configuration it has). Check a file with: sekimore-gw config check /etc/sekimore-gw/gateway.yml
+# standalone: the tenants are in this file. managed: they and their rules come through the API,
+# are kept in memory only, and `tenants` stays empty; a change of mode needs a restart.
 mode: standalone
 
 # Upstream resolvers, asked from the service's own namespace. Default: the IPv4 nameservers of

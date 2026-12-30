@@ -2,7 +2,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use sekimore_gw_core::{AddressFilter, AllowList, normalize_host};
+use sekimore_gw_core::{AddressFilter, RuleSet, normalize_host};
 
 use crate::Peek;
 
@@ -40,8 +40,7 @@ pub enum Verdict {
 /// What the tenant allows.
 pub struct Rules<'a> {
     pub own: Ipv4Addr,
-    pub allow: &'a AllowList,
-    pub allow_tcp: &'a [(String, u16)],
+    pub allow: &'a RuleSet,
     pub filter: &'a AddressFilter,
 }
 
@@ -67,7 +66,7 @@ pub fn by_name(peek: Peek, orig: SocketAddrV4, r: &Rules<'_>) -> Verdict {
                 "not a host name: {:?}",
                 raw.escape_debug().to_string()
             )),
-            Some(n) if !r.allow.allows_normalized(&n) => {
+            Some(n) if !r.allow.allows_name(&n) => {
                 Verdict::Deny(format!("{n} is not in allow_domains"))
             }
             Some(n) => Verdict::Connect {
@@ -84,10 +83,7 @@ pub fn by_name(peek: Peek, orig: SocketAddrV4, r: &Rules<'_>) -> Verdict {
 /// address.
 pub fn named_tcp(orig: SocketAddrV4, given: &[String], r: &Rules<'_>) -> Verdict {
     let port = orig.port();
-    match given
-        .iter()
-        .find(|n| r.allow_tcp.iter().any(|(h, p)| h == *n && *p == port))
-    {
+    match given.iter().find(|n| r.allow.allows_tcp(n, port)) {
         Some(n) => Verdict::Connect {
             name: n.clone(),
             port,
@@ -127,14 +123,15 @@ mod tests {
 
     #[test]
     fn verdicts() {
-        let allow = AllowList::parse(&["pypi.org", "github.com"]).unwrap();
-        let tcp = vec![("git.example".to_string(), 22)];
+        let allow = RuleSet::flat(
+            sekimore_gw_core::AllowList::parse(&["pypi.org", "github.com"]).unwrap(),
+            vec![("git.example".to_string(), 22)],
+        );
         let filter = AddressFilter::default();
         let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
         let r = Rules {
             own: "10.100.1.1".parse().unwrap(),
             allow: &allow,
-            allow_tcp: &tcp,
             filter: &filter,
         };
         assert_eq!(precheck(sa("198.51.100.20:443"), &r), Ok(Kind::Tls));

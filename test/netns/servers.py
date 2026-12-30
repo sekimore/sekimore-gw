@@ -3,7 +3,8 @@
 
   servers.py --cert CERT --key KEY
 
-- DNS on 198.51.100.53:53 (UDP): the A records in ZONE; NXDOMAIN for other names; AAAA empty
+- DNS on 198.51.100.53:53 (UDP): the A records in ZONE; NXDOMAIN for other names; AAAA empty;
+  no reply at all for slow.example
 - TLS on 198.51.100.10:443 ("good") and 198.51.100.20:443 ("elsewhere"): after the handshake the
   server sends "server <name> sni=<sni>", then echoes each line as "echo <line>"
 - HTTP on the same two addresses, port 80: the body is "server <name> host=<Host>"; the
@@ -24,6 +25,8 @@ ZONE = {
     "allowed.example": "198.51.100.10",
     "b-only.example": "198.51.100.10",
     "later.example": "198.51.100.10",
+    "x.wild.example": "198.51.100.10",
+    "y.wild.example": "198.51.100.10",
     "denied.example": "198.51.100.20",
     "git.example": "198.51.100.30",
     "private.example": "10.0.0.5",
@@ -63,7 +66,8 @@ def dns_udp():
     while True:
         q, peer = s.recvfrom(4096)
         try:
-            s.sendto(dns_reply(q), peer)
+            if b"\x04slow\x07example" not in q:
+                s.sendto(dns_reply(q), peer)
         except Exception:  # noqa: BLE001 - a malformed query gets no answer
             pass
 
