@@ -58,7 +58,7 @@ pub const COMMANDS: [(&str, &str, &str); 37] = [
     (
         "pr merge",
         "--number <N> [--method merge|squash|rebase] [--title <TEXT>] [--message <TEXT>] [--delete-branch] [--sha <COMMIT>]",
-        "Merge a pull request",
+        "Merge a pull request at the commit --sha names, or without it at its present head",
     ),
     (
         "pr close",
@@ -239,7 +239,7 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
         }
         "pr review" => {
             let mut fields = json!({"number": n, "event": args.text("event")?.unwrap_or_else(|| "COMMENT".into())});
-            if let Some(b) = args.text("body")?.filter(|b| !b.is_empty()) {
+            if let Some(b) = args.loose("body")?.filter(|b| !b.is_empty()) {
                 fields["body"] = b.into();
             }
             let comments = review_comments(args)?;
@@ -293,7 +293,7 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
             };
             let mut fields = json!({"number": n});
             for k in keys {
-                if let Some(v) = args.text(k)?.filter(|v| !v.is_empty()) {
+                if let Some(v) = args.text(k)? {
                     fields[*k] = v.into();
                 }
             }
@@ -316,8 +316,8 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
             )?
         }
         "pr request-review" => {
-            let people = commas(&args.text("reviewers")?.unwrap_or_default());
-            let teams = commas(&args.text("teams")?.unwrap_or_default());
+            let people = args.list("reviewers")?;
+            let teams = args.list("teams")?;
             if people.is_empty() && teams.is_empty() {
                 return fail(USAGE, "pr request-review needs --reviewers or --teams");
             }
@@ -452,7 +452,7 @@ fn review_comments(args: &mut Args) -> Result<Vec<Value>, Fail> {
     for c in args.all("comment")? {
         all.push(review_comment(&c).or_else(|e| fail(FAILED, e))?);
     }
-    if let Some(path) = args.text("comments-file")?.filter(|p| !p.is_empty()) {
+    if let Some(path) = args.text("comments-file")? {
         let text = std::fs::read_to_string(&path)
             .or_else(|e| fail(FAILED, format!("reading {path}: {e}")))?;
         // the gateway takes no larger request
@@ -495,7 +495,7 @@ fn review_comments(args: &mut Args) -> Result<Vec<Value>, Fail> {
 
 async fn pr_create(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     let mut fields = json!({"head": needed_text(args, "head")?, "base": needed_text(args, "base")?, "title": needed_text(args, "title")?});
-    if let Some(b) = args.text("body")?.filter(|b| !b.is_empty()) {
+    if let Some(b) = args.loose("body")?.filter(|b| !b.is_empty()) {
         fields["body"] = b.into();
     }
     if args.flag("draft")? {
@@ -534,7 +534,7 @@ async fn pr_merge(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         fields["merge_method"] = method.as_str().into();
     }
     for (k, option) in [("commit_title", "title"), ("commit_message", "message")] {
-        if let Some(v) = args.text(option)?.filter(|v| !v.is_empty()) {
+        if let Some(v) = args.text(option)? {
             fields[k] = v.into();
         }
     }
@@ -588,14 +588,16 @@ async fn pr_merge(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         String::new()
     };
     go.out.say(format!("merged #{number}{how}{gone}"))?;
-    let made = at(&v, "/sha");
-    if !made.is_empty() {
-        let of = match line(&head) {
-            h if h.is_empty() => h,
-            h => format!(" at {h},"),
-        };
-        go.out.note(format!("sekimore: merged{of} as {made}"));
-    }
+    let made = match at(&v, "/sha") {
+        m if m.is_empty() => m,
+        m => format!(" as {m}"),
+    };
+    go.out.note(match line(&head) {
+        h if h.is_empty() => {
+            format!("sekimore: merged{made}; the head was not looked at (pr:read)")
+        }
+        h => format!("sekimore: merged at {h}{made}"),
+    });
     if delete && gone.is_empty() {
         go.out.note(format!(
             "sekimore: {branch} is not deleted: {}",
@@ -625,7 +627,7 @@ async fn check(go: &mut Go<'_, '_>, args: &mut Args, words: &str) -> Result<(), 
         ("parent", "parent"),
         ("task_id", "id"),
     ] {
-        if let Some(v) = args.text(option)?.filter(|v| !v.trim().is_empty()) {
+        if let Some(v) = args.text(option)? {
             fields[k] = v.into();
         }
     }
@@ -668,10 +670,10 @@ fn issue_of(go: &Go<'_, '_>, s: &str) -> Result<(String, u64), Fail> {
 
 async fn issue_create(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     let mut fields = json!({"title": needed_text(args, "title")?});
-    if let Some(b) = args.text("body")?.filter(|b| !b.is_empty()) {
+    if let Some(b) = args.loose("body")?.filter(|b| !b.is_empty()) {
         fields["body"] = b.into();
     }
-    let labels = commas(&args.text("labels")?.unwrap_or_default());
+    let labels = commas(&args.loose("labels")?.unwrap_or_default());
     if !labels.is_empty() {
         fields["labels"] = json!(labels);
     }

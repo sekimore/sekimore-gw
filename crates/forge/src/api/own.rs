@@ -214,7 +214,7 @@ impl Own {
     pub fn next(&mut self, forge: &Forge, v: &Value, redactor: &Redactor) -> Result<Next, Denied> {
         let unread = |what: &str| {
             let why = format!("the forge's reply does not say {what}");
-            Err(Denied::new("forge_reply", why))
+            Err(Denied::new("upstream_reply", why))
         };
         let is = |n: u64| v.get("number").and_then(Value::as_u64) == Some(n);
         let is_pull = v.get("pull_request").is_some_and(|p| !p.is_null());
@@ -327,18 +327,19 @@ impl Own {
         };
         let task = tasks::pick(&all, pick).map_err(|e| match e {
             PickError::Several(some) => {
+                let count = some.len();
                 let some: Vec<String> = some
                     .iter()
                     .take(10)
                     .map(|t| format!("{} {}", t.id, plain(&t.text)))
                     .collect();
                 bad(format!(
-                    "{} items match; name one by task_id, under or parent: {}",
-                    some.len(),
-                    some.join("; ")
+                    "{count} items match. Name one by its id, its heading or the item it is nested in: {}{}",
+                    some.join("; "),
+                    if count > some.len() { "; …" } else { "" }
                 ))
             }
-            _ => bad("no item of a task list matches; issue.tasks lists them"),
+            _ => bad("no item of a task list matches. List the tasks to see them"),
         })?;
         if task.checked == *checked {
             return Ok(Next::Answer(json!({"changed": false, "task": task})));

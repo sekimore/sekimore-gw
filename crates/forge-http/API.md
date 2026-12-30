@@ -30,7 +30,15 @@ The forge's service is called `github`. Take the address up to `/sekimore/v1/<se
   {"name": "notes", "source": "plugin", "plugin": "notes", "version": "1.2", "state": "not_available", "why": "…"}]}
 ```
 
-A service that is `not_available` answers everything else with 503 and that kind.
+`services.json` has where each one is; `format` is 1:
+
+```json
+{"format": 1, "services": [{"name": "github", "url": "https://api.github.com/sekimore/v1/github"}]}
+```
+
+`GET /sekimore/v1/services` is answered at every host that has a service. `plugin` is who the rules say
+the plugin is: a text to show, not to take apart. A service that is `not_available` answers everything
+else with 503 and that kind; there is none yet.
 
 ### The description
 
@@ -51,10 +59,11 @@ A service that is `not_available` answers everything else with 503 and that kind
 - **`requires`**, of the service and of a command: a client that does not know an entry offers neither,
   and says so. Restrictions are listed there, and so are `map`, `json` and `file`. Any other field that
   a client does not know, it ignores.
-- **`permission`** is `<resource>:<action>`; each of `or_permissions` does as well. `permission_note` says
-  what the names do not.
+- **`permission`** is `<resource>:<action>`; each of `or_permissions` does as well. For a command with
+  `target` it is the name a target grants it by, which may be a single word. `permission_note` says what
+  the names do not.
 - **`allowed`**: whether the approved rules permit it anywhere at all; if not, `why`. For the forge that is
-  on at least one repository or board. The call itself decides.
+  on at least one repository or board. The call itself decides, also by what `permission_note` says.
 - **`reply`**: `json`, the body is the data; `text`; `message`, `{"message": …, "data": …}`.
 - **`timeout_s`**, if it can take longer than 120 seconds. **`targets`** of a service, `[{"name", "grants"}]`,
   and `target`, `locate` and `file` of a command are as in 0.3; the forge has none.
@@ -69,12 +78,27 @@ A service that is `not_available` answers everything else with 503 and that kind
 | `map` | an object: names with a text, a number or `true` / `false` each |
 | `json` | a value whose form `help` says |
 
-With `nullable`, null is a value and clears the field. `required` says what the gateway cannot do
+With `nullable`, null is a value and clears the field; for any other field it is as leaving it out. `required` says what the gateway cannot do
 without; the forge may want more, and says so (422).
 
 A command's name is 1 to 3 words and never the beginning of another's. A word has small letters,
-digits, `_` and `-`, and begins with a letter. No argument is called `help`. `about` and `help` are one
-line of at most 120 characters, without `[` and `]`.
+digits, `_` and `-`, and begins with a letter. `about` and `help` are one line of at most 120 characters,
+without `[`, `]` and control characters; `guide` has none of those but the end of a line and a tab.
+
+Names that a plugin cannot have. Nothing checks this yet: it is for whoever reads the declaration of one.
+No two services have the same resource.
+
+| What | Reserved |
+|---|---|
+| A service | the first words of the client, now or later: `help`, `whoami`, `guide`, `setup`, `services`, `version`, `status`, `config`, `git`, `login`, `approve`, `secret`, `plugin`, `vm`, `desk`, `gw` |
+| | those of the forge: `github`, `milestone`, `pr`, `issue`, `ci`, `project`, `release`, `repo`, `security`, `search` |
+| | the name of another plugin that is installed |
+| A resource | `ci`, `issue`, `pr`, `project`, `release`, `repo`, `search`, `security` |
+| An argument | `help`, `repo`, `verbose`, `show-unavailable`; with `target` also `target`; with `file` also `out` and `force` |
+| An alias | the same, and `target`, `json`, `out`, `force` |
+| The first word of a command | `targets`, for a service with targets |
+
+The forge's own commands have an argument `repo`; no service has one called `help`.
 
 ### A call
 
@@ -86,7 +110,8 @@ A command with `target` has `"target": "<name>"` beside it. Anything else beside
 Errors are [below](#errors), for all services.
 
 A client may send the versions it speaks, `Sekimore-Protocol: 1`, by commas. If the gateway speaks none
-of them, that is 400, `protocol`. Without the header it is version 1.
+of them, that is 400, `protocol`: the files in the container are of another version of the gateway, and a
+person has to start it anew. Without the header it is version 1.
 
 Reserved for later: a digest of the approved declaration and a signature over the bytes of the body, in
 headers of the answer. Who keeps a description keeps its bytes.
@@ -191,17 +216,19 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 403 | `base_not_allowed`, `head_not_allowed`, `not_own_comment`, `not_on_board`, `not_on_pull`, `no_tag`, `head_moved` | Permitted in general, but not for this branch, comment, item or tag, or no longer |
 | 403 | `app_not_approved` | The organization lets only approved apps in. An owner of it has to approve the app; signing in again does not help |
 | 404 | `no_ref` | `ci.runs`: no branch, tag or commit has the name in `ref` |
-| 4xx, 5xx | `forge` | The forge refuses it, or fails |
+| 4xx, 5xx | `upstream` | The forge refuses it, or fails at something that changes nothing |
 | 429 | `rate_limited` | The forge takes no more for now. `retry_after` has the seconds, if it says so |
-| 403 | `forge_sign_in`, `no_credential` | The person has to sign in. Sending it again does not help until then: ask them |
+| 403 | `upstream_sign_in`, `no_credential` | The person has to sign in. Sending it again does not help until then: ask them |
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
 | 403 | `host_not_allowed` | The log is at a host that is not in `log_hosts` |
 | 503 | `busy` | The gateway has too much to do for all zones together. Nothing was sent: try again later |
-| 503 | `not_available` | The service is away |
+| 413 | `too_large` | It needs more memory than the gateway has for one zone. Ask for less at once |
+| 503 | `not_available` | The service is away. Not there yet |
+| 501, 502 | `unsupported`, `plugin_reply` | Of plugins, not there yet: it cannot do this, and nothing was done; its reply cannot be read |
 | 405, 415 | `bad_request` | Not the method of that path; an encoded body |
-| 403 | `not_in_target`, `masked_value` | Of plugins: the item is outside the target; a value was sent back as the mask |
-| 502, 504 | `forge_reply`, `redirect`, `failed` | The forge, or the way to it, failed. After 120 seconds the gateway gives up |
-| 502, 504 | `maybe_done` | A change went out and its answer was lost. It may have been carried out: look before sending it again |
+| 403 | `not_in_target`, `masked_value` | Of plugins, not there yet: the item is outside the target; a value was sent back as the mask |
+| 502, 504 | `upstream_reply`, `redirect`, `failed` | The forge, or the way to it, failed. After 120 seconds the gateway gives up |
+| 5xx | `maybe_done` | A change went out, and its answer was lost or is a failure of the forge. It may have been carried out: look before sending it again |
 
 An error of the forge comes with the forge's status and body, to which the gateway adds the `kind`.
 GraphQL's errors (`errors` in the body) come as 422.
@@ -211,13 +238,25 @@ person, a change that two owners have to permit), its refusal ends with a hint t
 `ci.checks`, `ci.runs` with `head_sha` and `ci.jobs` show what GitHub Actions did.
 
 A request larger than 1 MiB is refused, and so is an answer of the forge larger than 8 MiB (ask for
-less with `per_page` or `first`) or a log larger than 16 MiB. Eight calls of a zone run at once and
-two of its pushes; the others wait. What all zones together may hold in memory has a limit too, of
-which one zone gets no more than half: a call waits 30 seconds for room, then it is `busy`.
+less with `per_page` or `first`) or a log larger than 16 MiB; with little memory
+it is less, 8 MiB of a log where the gateway has 256 MiB for its forges (see below). Eight calls of a zone run at once and
+two of its pushes; the others wait.
+
+What all zones together take of the gateway's memory has a limit, 35 % of the machine's and between
+256 MiB and 1 GiB. One zone gets no more than half of it, and a part is kept for each. JSON is counted
+by what it comes to once it is read, which for many small objects is a hundred times its length. What
+finds no room is `busy`, a new call after 30 seconds; what never can is `too_large`.
+
+Read an answer at once: after five minutes without reading, or an hour, it ends in the middle. A clone or
+push takes as long as it needs if each hour brings 64 MiB, and ends after five minutes of silence.
 
 ## Operations
 
-`*` marks a required field; without a type it is a text.
+`*` marks a required field; without a type it is a text. What it does not say:
+
+- `issue.check` needs `task_id` or `match`; `under` and `parent` narrow it.
+- `pr.update`, `issue.update` and `release.edit` need one field to change.
+- `ci.runs` takes one of `ref`, `head_sha` and `branch`.
 
 | Name | What it does | Permission | Fields |
 |---|---|---|---|
@@ -227,7 +266,7 @@ which one zone gets no more than half: a call waits 30 seconds for room, then it
 | `pr.commits` | List the commits of a pull request | pr:read | repo*, number* (int), per_page (int), page (int), after |
 | `pr.reviews` | List the reviews of a pull request | pr:read | repo*, number* (int), per_page (int), page (int), after |
 | `pr.review_comments` | List the comments on lines of a pull request | pr:read | repo*, number* (int), per_page (int), page (int), after |
-| `pr.create` | Open a pull request for a branch that is pushed | pr:create | repo*, title, head*, base*, body, draft (bool) |
+| `pr.create` | Open a pull request for a branch that is pushed | pr:create; and head has to be a branch that push of the repository permits | repo*, title, head*, base*, body, draft (bool) |
 | `pr.update` | Change the title, text or base of a pull request, close or reopen it | pr:create or pr:close; pr:close for the state, pr:create for the rest | repo*, number* (int), title, body, base, state (open/closed) |
 | `pr.merge` | Merge a pull request at the commit that was looked at | pr:merge | repo*, number* (int), merge_method (merge/squash/rebase), commit_title, commit_message, sha, delete_branch (bool) |
 | `pr.review` | Review a pull request: approve, ask for changes or comment | pr:review | repo*, number* (int), event (APPROVE/REQUEST_CHANGES/COMMENT), body, commit_id, comments (json) |

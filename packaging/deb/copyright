@@ -6,10 +6,32 @@ Files: *
 Copyright: The sekimore-gw authors
 License: Apache-2.0
 
-Files: Rust crates linked into /usr/lib/sekimore-gw/*/sekimore-gw
+Files: Rust crates linked into /usr/lib/sekimore-gw/*/sekimore-gw and /usr/lib/sekimore-gw/*/zone/sekimore
 Copyright: See /usr/share/doc/sekimore-gw/THIRD-PARTY.md
 License: See /usr/share/doc/sekimore-gw/THIRD-PARTY.md
  Each crate's licence and notices are reproduced in THIRD-PARTY.md.
+
+Files: The Rust standard library, linked into the same two programs
+Copyright: See /usr/share/doc/sekimore-gw/rust-library.copyright
+License: See /usr/share/doc/sekimore-gw/rust-library.copyright
+ Its notices, and those of what it contains, are reproduced there.
+
+Files: Parts of the GNU C Library linked into /usr/lib/sekimore-gw/*/zone/sekimore
+Copyright: The Free Software Foundation and the contributors of the GNU C Library
+License: LGPL-2.1-or-later
+Comment: That program is linked statically. To link it with another version of the library, build
+ it from the source above on a system that has that version: packaging/deb/build.sh.
+
+License: LGPL-2.1-or-later
+ The GNU C Library is free software; you can redistribute it and/or modify it
+ under the terms of the GNU Lesser General Public License as published by the
+ Free Software Foundation; either version 2.1 of the License, or (at your
+ option) any later version. It is distributed in the hope that it will be
+ useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ .
+ On Debian systems, the complete text of the license can be found in
+ "/usr/share/common-licenses/LGPL-2.1".
 
 License: Apache-2.0
  Licensed under the Apache License, Version 2.0 (the "License"); you may not

@@ -139,6 +139,7 @@ pub fn run(config_path: PathBuf) -> i32 {
         );
         return 2;
     }
+    let memory = crate::secrets::Memory::new();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -172,6 +173,9 @@ pub fn run(config_path: PathBuf) -> i32 {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
                 filter: watch::Sender::new(Arc::new(address_filter(&config))),
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
+                events: Arc::default(),
+                memory,
+                signer: crate::signing::Signer::start(&config.api_socket),
             }),
             records,
             records_config: config.records.clone(),
@@ -409,6 +413,8 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                 rt.set_rules(TenantRules {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
+                    secrets: Default::default(),
+                    git_signing: t.git_signing,
                     applied: None,
                 });
                 TenantState::Up(rt)
@@ -535,7 +541,6 @@ async fn reload(state: &Arc<State>) {
     let new = match new {
         Ok(c) => c,
         Err(e) => {
-            warning!("reload refused, configuration unchanged: {e}");
             // the reason can quote the file: it is in the status
             state.records.manage().push(
                 Kind::Refused,
@@ -543,7 +548,9 @@ async fn reload(state: &Arc<State>) {
                 || json!({"ok": false, "error": "configuration refused"}),
             );
             *state.last_reload.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((now_unix(), Err(e)));
+                Some((now_unix(), Err(e.clone())));
+            // last, as the line of a reload that is done: the status is that of this one
+            warning!("reload refused, configuration unchanged: {e}");
             return;
         }
     };
@@ -582,12 +589,17 @@ async fn reload(state: &Arc<State>) {
             Some(t) => match st {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
                     let now = rt.rules();
-                    if now.set != t.rule_set() || now.handlers != t.domain_handlers {
+                    if now.set != t.rule_set()
+                        || now.handlers != t.domain_handlers
+                        || now.git_signing != t.git_signing
+                    {
                         file_op(state, "rules", name, None);
                     }
                     rt.set_rules(TenantRules {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
+                        secrets: Default::default(),
+                        git_signing: t.git_signing,
                         applied: None,
                     });
                 }

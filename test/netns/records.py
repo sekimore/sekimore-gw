@@ -138,8 +138,10 @@ http("x\u202e\u2066y\"z.example")
 probe("a", "tcp", GOOD, "8443")
 conns = until(lambda: (lambda v: v if sum(r["event"] in ("deny", "end") for r in v) >= 8 else None)(every("tenant/a/conn"))) or every("tenant/a/conn")
 c("start", pick(conns[0], "event", "instance"), ("start", inst))
+# each stream is written after the other: what is in conn may not be in this one yet
+firsts = until(lambda: (lambda v: v if len(v) >= 9 else None)(every("tenant/a/first"))) or every("tenant/a/first")
 al = [r for r in conns if r["event"] == "allow"]
-c("where to, once", [pick(r, "verdict", "kind", "name", "address", "port") for r in every("tenant/a/first")],
+c("where to, once", [pick(r, "verdict", "kind", "name", "address", "port") for r in firsts],
   [("allowed", "dns", "allowed.example", None, None), ("refused", "dns", "denied.example", None, None),
    ("allowed", "tls", "allowed.example", None, 443), ("refused", "tls", "denied.example", None, 443),
    ("allowed", "http", "allowed.example", None, 80), ("refused", "http", "denied.example", None, 80),
@@ -237,7 +239,13 @@ paths = []
 def fake():
     for i in range(2):
         k, _ = srv.accept()
-        paths.append(k.recv(4096).split()[1].decode())
+        head = b""
+        while b"\r\n\r\n" not in head:  # the CLI sends it in pieces
+            piece = k.recv(4096)
+            if not piece:  # it ended in the middle: the row fails on `asked`
+                return
+            head += piece
+        paths.append(head.split()[1].decode())
         b = json.dumps({"source": "tenant/a.1", "stream": "dns", "newest": 2, "damaged": 0, "records": [{"seq": i + 1, "at_unix_ms": 0, "event": "x"}],
                         "next": 1 if i == 0 else None}).encode()
         k.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(b) + b)
@@ -253,7 +261,7 @@ srv.settimeout(10)
 f = threading.Thread(target=fake, daemon=True)
 f.start()
 got = cli("records", "tenant/a/dns", "--socket", FAKE)
-f.join()
+f.join(15)
 srv.close()
 c("asked", paths, ["/v1/records/tenant/a/dns?after=0&limit=1000", "/v1/records/tenant/a.1/dns?after=1&limit=1000"])
 c("shown", (got[0], [l.split()[0] for l in got[1].splitlines()]), (0, ["1", "2"]))

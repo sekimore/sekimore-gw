@@ -66,10 +66,10 @@ fn named(v: &Value) -> String {
 
 async fn create(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     let mut fields = json!({"tag_name": needed_text(args, "tag")?});
-    if let Some(t) = args.text("title")?.filter(|t| !t.is_empty()) {
+    if let Some(t) = args.text("title")? {
         fields["name"] = t.into();
     }
-    let notes = notes(args)?.filter(|n| !n.is_empty());
+    let notes = notes(args)?;
     // a release without a word on what is in it helps nobody
     if args.flag("generate-notes")? || notes.is_none() {
         fields["generate_release_notes"] = true.into();

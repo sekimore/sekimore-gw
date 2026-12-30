@@ -26,6 +26,7 @@ mod graphql;
 mod ops;
 mod own;
 mod redact;
+pub mod size;
 mod tasks;
 
 use std::sync::Arc;
@@ -162,6 +163,8 @@ pub struct Exchange {
     wait: Wait,
     /// The branch to delete after the merge; its commit once that is known
     delete: Option<(String, String)>,
+    /// The reply at hand is to the change itself
+    changed: bool,
 }
 
 fn perm(name: &str) -> Result<Permission, Denied> {
@@ -195,6 +198,18 @@ impl Exchange {
         name: &str,
         fields: &Map<String, Value>,
     ) -> Result<(Self, Step), Denied> {
+        // null is as leaving it out, but for a field that it clears
+        let mut fields = fields.clone();
+        let clears = |k: &str| {
+            let op = OPS.iter().find(|o| o.name == name);
+            op.is_some_and(|o| {
+                o.body
+                    .iter()
+                    .any(|(n, kind)| *n == k && *kind == ops::Kind::IntOrNull)
+            })
+        };
+        fields.retain(|k, v| !v.is_null() || clears(k));
+        let fields = &fields;
         if let Some(op) = OWN_OPS.iter().find(|o| o.name == name) {
             let (own, first) = Own::new(forge, op, fields)?;
             let exchange = Exchange {
@@ -202,6 +217,7 @@ impl Exchange {
                 what: What::Own(own),
                 wait: Wait::Main,
                 delete: None,
+                changed: false,
             };
             return Ok((exchange, Step::Send(first)));
         }
@@ -265,6 +281,7 @@ impl Exchange {
             },
             wait,
             delete: None,
+            changed: false,
         };
         Ok(match (board, issue) {
             (Some(b), None) => {
@@ -446,6 +463,7 @@ impl Exchange {
                 what: What::Rest { call, repo },
                 wait,
                 delete,
+                changed: false,
             },
             step,
         ))
@@ -495,6 +513,7 @@ impl Exchange {
 
     /// Takes the reply to the last step and gives the next one.
     pub fn reply(&mut self, r: Reply<'_>, redactor: &Redactor) -> Result<Step, Denied> {
+        self.changed = self.is_writing();
         let wait = std::mem::replace(&mut self.wait, Wait::Main);
         if let Wait::Fetched(from, hops) = wait {
             return self.fetched(r, redactor, &from, hops);
@@ -513,7 +532,7 @@ impl Exchange {
         }
         if r.status == 401 {
             return Err(Denied::new(
-                "forge_sign_in",
+                "upstream_sign_in",
                 format!(
                     "the forge does not accept the person's credential any more: the person has to sign in again. {ASK}"
                 ),
@@ -562,7 +581,7 @@ impl Exchange {
                 Err(_) if writing => return Err(maybe_done()),
                 Err(_) => {
                     return Err(Denied::new(
-                        "forge_reply",
+                        "upstream_reply",
                         "the forge's reply cannot be read",
                     ));
                 }
@@ -617,13 +636,13 @@ impl Exchange {
         }
         if let (Wait::Commit(_), What::Rest { call, .. }) = (&wait, &mut self.what) {
             let sha = Oid::from_hex(r.body.trim_ascii()).ok_or_else(|| {
-                Denied::new("forge_reply", "the forge's reply does not name a commit")
+                Denied::new("upstream_reply", "the forge's reply does not name a commit")
             })?;
             call.set_query("head_sha", sha.to_string());
             return Ok(Step::Send(main(call)));
         }
         let v: Value = serde_json::from_slice(r.body)
-            .map_err(|_| Denied::new("forge_reply", "the forge's reply cannot be read"))?;
+            .map_err(|_| Denied::new("upstream_reply", "the forge's reply cannot be read"))?;
         // an id of nothing is for the question to judge; a limit or a missing right is not
         let failed = v.get("errors").and_then(Value::as_array).is_some_and(|e| {
             e.iter()
@@ -651,7 +670,7 @@ impl Exchange {
         let is_pull = v.get("pull_request").is_some_and(|p| !p.is_null());
         let unread = |what: &str| {
             Denied::new(
-                "forge_reply",
+                "upstream_reply",
                 format!("the forge's reply does not say {what}"),
             )
         };
@@ -936,7 +955,7 @@ impl Exchange {
                 let text = String::from_utf8_lossy(r.body);
                 json!({"message": format!("the forge answers {}: {}", r.status, plain(&text))})
             });
-            return fault(r, v, redactor);
+            return fault(r, v, self.changed, redactor);
         }
         let Ok(mut v) = read else {
             // as text nothing in it could be judged: whose it is, or whether it is all
@@ -945,7 +964,7 @@ impl Exchange {
             }
             if good && !is_log {
                 return Err(Denied::new(
-                    "forge_reply",
+                    "upstream_reply",
                     "the forge's reply cannot be read",
                 ));
             }
@@ -991,14 +1010,14 @@ impl Exchange {
                     && self.forge.authorize(&repo.name, perm("pr:read")?).is_err()
                 {
                     let list = v.as_array_mut().ok_or_else(|| {
-                        Denied::new("forge_reply", "the forge's reply is no list")
+                        Denied::new("upstream_reply", "the forge's reply is no list")
                     })?;
                     list.retain(|i| i.get("pull_request").is_none_or(Value::is_null));
                 }
                 match call.op.extra {
                     Extra::SubIssues => {
                         let list = v.as_array_mut().ok_or_else(|| {
-                            Denied::new("forge_reply", "the forge's reply is no list")
+                            Denied::new("upstream_reply", "the forge's reply is no list")
                         })?;
                         // counted and not shown, so that nobody takes the list for all there is
                         list.iter_mut()
@@ -1013,12 +1032,20 @@ impl Exchange {
                     }
                     _ => {}
                 }
-                out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
+                // only a list has a next page; what a change says there does not undo it
+                if call.op.method == "GET" {
+                    out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
+                }
             }
             // GraphQL says 200 to everything
             What::Graph { op, number, .. } if r.status == 200 => {
-                let failed = v.get("errors").and_then(Value::as_array);
-                let failed = failed.is_some_and(|e| !e.is_empty());
+                let failed = match v.get("errors") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Array(e)) => !e.is_empty(),
+                    Some(_) => true,
+                };
+                // a change of which nothing came is not made, also where no error says so
+                let failed = failed || self.changed && !has_data(&v);
                 let pull = v
                     .pointer("/data/repository/pullRequest")
                     .filter(|p| !p.is_null());
@@ -1026,12 +1053,14 @@ impl Exchange {
                     pull.and_then(|p| p.get("number")).and_then(Value::as_u64) != Some(*number);
                 if op.about == About::PullByName && other && (pull.is_some() || !failed) {
                     return Err(Denied::new(
-                        "forge_reply",
+                        "upstream_reply",
                         "the forge's reply does not say which pull request it is",
                     ));
                 }
                 if failed {
-                    return fault(Reply { status: 422, ..r }, v, redactor);
+                    let unsure = self.changed && !is_refusal(&v);
+                    let status = if unsure { 502 } else { 422 };
+                    return fault(Reply { status, ..r }, v, unsure, redactor);
                 }
             }
             _ => {}
@@ -1107,7 +1136,7 @@ impl Exchange {
             s => Ok(Step::Answer(Answer {
                 status: if s == 404 || s == 410 { s } else { 502 },
                 content_type: "application/json",
-                body: json!({"kind": "forge", "message": format!("the host that keeps the answer ({}) says {s}", from.host)}).to_string().into_bytes(),
+                body: json!({"kind": "upstream", "message": format!("the host that keeps the answer ({}) says {s}", from.host)}).to_string().into_bytes(),
                 next: None,
             })),
         }
@@ -1135,7 +1164,8 @@ const OWNERS_HINT: &str = "This may not be possible with a fine-grained token, w
 const BOARD_HINT: &str = "A board of a person may not be reachable with a fine-grained token";
 
 /// The error of a forge as the zone gets it: what it says, with a `kind` like the gateway's own.
-fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> {
+/// `changed`: it is the answer to a change. A forge that fails at one can have made it.
+fn fault(r: Reply<'_>, v: Value, changed: bool, redactor: &Redactor) -> Result<Answer, Denied> {
     let mut v = if v.is_object() {
         v
     } else {
@@ -1153,10 +1183,11 @@ fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> 
     }
     let limited = r.status == 429
         || says("rate limit")
-        || r.status == 403 && r.retry_after.is_some()
+        // every answer counts what is left, also one that refuses for another reason
+        || r.status == 403 && r.retry_after.is_some() && !(says("not accessible") || says("must have") || says("saml"))
         || v.pointer("/errors/0/type").and_then(Value::as_str) == Some("RATE_LIMITED");
     let mut status = r.status;
-    let mut kind = "forge";
+    let mut kind = "upstream";
     if limited && matches!(status, 403 | 422 | 429) {
         (status, kind) = (429, "rate_limited");
         if let Some(s) = r.retry_after {
@@ -1165,7 +1196,20 @@ fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> 
     }
     if v.get("message").is_none_or(|m| !m.is_string()) {
         let first = v.pointer("/errors/0/message").and_then(Value::as_str);
-        v["message"] = first.unwrap_or("the forge refuses this").into();
+        let none = match changed && status >= 500 {
+            true => "the forge does not say what became of it",
+            false => "the forge refuses this",
+        };
+        v["message"] = first.unwrap_or(none).into();
+    }
+    if changed && (status >= 500 || status == 408) {
+        (status, kind) = (status.max(500), "maybe_done");
+        let says = v.get("message").and_then(Value::as_str);
+        v["message"] = format!(
+            "{} (the forge failed at it. {MAYBE_DONE})",
+            says.unwrap_or_default()
+        )
+        .into();
     }
     v["kind"] = kind.into();
     redactor.json(&mut v);
@@ -1175,6 +1219,29 @@ fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> 
         body: v.to_string().into_bytes(),
         next: None,
     })
+}
+
+fn has_data(v: &Value) -> bool {
+    let data = v.get("data").and_then(Value::as_object);
+    data.is_some_and(|d| d.values().any(|v| !v.is_null()))
+}
+
+/// Whether GraphQL says that it did not do what it was asked for: nothing came of it, and each
+/// error is of a kind that means a refusal. Anything else, such as a timeout, leaves it open.
+fn is_refusal(v: &Value) -> bool {
+    const KINDS: &[&str] = &[
+        "FORBIDDEN",
+        "INSUFFICIENT_SCOPES",
+        "NOT_FOUND",
+        "RATE_LIMITED",
+        "UNPROCESSABLE",
+    ];
+    let refused = |e: &Value| {
+        let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default();
+        KINDS.contains(&text("type")) || text("message").to_ascii_lowercase().contains("rate limit")
+    };
+    let all = v.get("errors").and_then(Value::as_array);
+    !has_data(v) && all.is_some_and(|a| a.iter().all(refused))
 }
 
 /// What only an owner of the organization can change.
@@ -1314,7 +1381,7 @@ fn check_merge(repo: &Repo, pull: &Value, number: &str) -> Result<(), Denied> {
         || text("/base/ref").is_empty()
     {
         return Err(Denied::new(
-            "forge_reply",
+            "upstream_reply",
             "the forge's reply does not say what the pull request is",
         ));
     }
@@ -1484,7 +1551,7 @@ fn next_page(link: Option<&str>) -> Result<Option<(&'static str, String)>, Denie
         .map(|p| ("page", p.to_string()));
     after.or(page).map(Some).ok_or_else(|| {
         Denied::new(
-            "forge_reply",
+            "upstream_reply",
             "the forge has more of this list, and does not say where in a way the gateway reads",
         )
     })

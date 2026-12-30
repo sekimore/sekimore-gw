@@ -342,6 +342,7 @@
       ],
       "name": "pr create",
       "permission": "pr:create",
+      "permission_note": "and head has to be a branch that push of the repository permits",
       "reply": "json",
       "requires": []
     },
@@ -565,7 +566,7 @@
       "permission": "pr:request_review",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit pr:request_review on no repository"
     },
     {
       "about": "Answer in a conversation on a line",
@@ -1209,7 +1210,7 @@
       "permission_note": "by what the number is",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit issue:label or pr:label on no repository"
     },
     {
       "about": "Take a label off an issue or pull request",
@@ -1245,7 +1246,7 @@
       "permission_note": "by what the number is",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit issue:label or pr:label on no repository"
     },
     {
       "about": "Assign people to an issue or pull request",
@@ -1281,7 +1282,7 @@
       "permission_note": "by what the number is",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit issue:assign or pr:assign on no repository"
     },
     {
       "about": "Take people off an issue or pull request",
@@ -1317,7 +1318,7 @@
       "permission_note": "by what the number is",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit issue:assign or pr:assign on no repository"
     },
     {
       "about": "List milestones",
@@ -1683,7 +1684,7 @@
       "requires": [
         "map"
       ],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit ci:dispatch on no repository"
     },
     {
       "about": "Run all jobs of a run again",
@@ -1708,7 +1709,7 @@
       "permission": "ci:rerun",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit ci:rerun on no repository"
     },
     {
       "about": "Run the failed jobs of a run again",
@@ -1733,7 +1734,7 @@
       "permission": "ci:rerun",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit ci:rerun on no repository"
     },
     {
       "about": "Cancel a run",
@@ -1758,7 +1759,7 @@
       "permission": "ci:rerun",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit ci:rerun on no repository"
     },
     {
       "about": "List the checks of a branch, tag or commit",
@@ -2466,7 +2467,7 @@
       "permission": "pr:resolve",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit pr:resolve on no repository"
     },
     {
       "about": "Mark a conversation as not resolved",
@@ -2498,7 +2499,7 @@
       "permission": "pr:resolve",
       "reply": "json",
       "requires": [],
-      "why": "the approved rules permit it on no repository"
+      "why": "the approved rules permit pr:resolve on no repository"
     },
     {
       "about": "Mark a draft as ready for review",
@@ -2926,7 +2927,7 @@
     }
   ],
   "features": [],
-  "guide": "Repositories and boards are given in full: repo is org/app, board is orgs/org/projects/3 or\nusers/name/projects/3. `rules` says which ones there are and what is permitted on each.\nA refusal has a message that says what to do; sending the same again does not help. One of the kind\nforge_sign_in or no_credential needs the person. After maybe_done, look before you try again.\n\nLists come in pages: per_page up to 100, then page or after from the Link header. No Link: that was\nthe last page. For project.list, project.fields and pr.threads: first, then after = endCursor.\n\nCI: read all pages of ci.checks and the statuses of ci.statuses. No conclusion is pending; success,\nneutral and skipped are good; all else is a failure. An empty list is no checks yet, also right after\na push. The gateway does not wait: ask again after a minute.\n\nA pull request: push the branch with git, then pr.create. Who may push where is in `rules`.\nCredentials in texts and logs are shown as [redacted by the gateway].\n",
+  "guide": "Repositories and boards are given in full: repo is org/app, board is orgs/org/projects/3 or\nusers/name/projects/3. `rules` says which ones there are and what is permitted on each.\nA refusal has a message that says what to do; sending the same again does not help. One of the kind\nupstream_sign_in or no_credential needs the person. After maybe_done, look before you try again.\n\nLists come in pages: per_page up to 100, then page or after from the Link header. No Link: that was\nthe last page. For project.list, project.fields and pr.threads: first, then after = endCursor.\n\nCI: read all pages of ci.checks and the statuses of ci.statuses. No conclusion is pending; success,\nneutral and skipped are good; all else is a failure. An empty list is no checks yet, also right after\na push. The gateway does not wait: ask again after a minute.\n\nA pull request: push the branch with git, then pr.create. Who may push where is in `rules`.\nCredentials in texts and logs are shown as [redacted by the gateway].\n",
   "name": "github",
   "protocol": 1,
   "requires": [],

@@ -1,13 +1,16 @@
 //! What a requested `config.yml` would change, for a person who decides about it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use sekimore_gw_core::{AllowList, Layer, Pattern, RuleSet};
+use sekimore_gw_forge::relay::Relay;
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
 use crate::ConfigError;
-use crate::rules::{NOT_YET, PROJECT_KEYS, Project, Settings, document, effective};
+use crate::forges::Zones;
+use crate::rules::{NOT_YET, PROJECT_KEYS, Project, Settings, both_or_none, document, effective};
 use crate::yaml::shown;
 
 /// A top-level key that is not the gateway's.
@@ -240,11 +243,81 @@ pub fn changes(
             .map(|((line, _), effect)| Change { line, effect })
             .collect()
     };
-    Ok(Changes {
+    let (mut removed, mut added): (Vec<Change>, Vec<Change>) =
+        (with(removed, of_removed), with(added, of_added));
+    let zones = |p: &Project| -> Result<Zones, ConfigError> {
+        Ok(Zones {
+            relays: p.relays()?,
+            sets: [
+                both_or_none(p, s, project, false)?,
+                both_or_none(p, s, project, true)?,
+            ],
+        })
+    };
+    let before = approved.map_or(Ok(Zones::default()), zones)?;
+    let (gone, come) = crate::forges::changes(&before, &zones(requested)?);
+    any |= gone.iter().chain(&come).any(|c| c.effect == Effect::Opens);
+    removed.extend(gone);
+    added.extend(come);
+    let mut out = Changes {
         opens: any,
-        removed: with(removed, of_removed),
-        added: with(added, of_added),
-    })
+        removed,
+        added,
+    };
+    let (was, is) = (
+        approved.is_some_and(|p| p.git_signing),
+        requested.git_signing,
+    );
+    if was != is {
+        let effect = match s.signing_key()? {
+            None => Effect::None,
+            Some(_) if is => Effect::Opens,
+            Some(_) => Effect::Closes,
+        };
+        out.opens |= effect == Effect::Opens;
+        let line = signing_line();
+        let side = if is { &mut out.added } else { &mut out.removed };
+        side.push(Change { line, effect });
+    }
+    secret_changes(approved, requested, &mut out)?;
+    Ok(out)
+}
+
+/// A secret at another place opens, whatever was reachable there before: also where the ceiling
+/// closes the host now, as that can change without another approval.
+fn secret_changes(
+    approved: Option<&Project>,
+    requested: &Project,
+    out: &mut Changes,
+) -> Result<(), ConfigError> {
+    for trusted in [false, true] {
+        let lines = |p: &Project| -> Result<Vec<String>, ConfigError> {
+            let all = p.secrets(trusted)?;
+            Ok(all.iter().map(|b| b.line(trusted)).collect())
+        };
+        let (old, new) = (approved.map_or(Ok(Vec::new()), lines)?, lines(requested)?);
+        let change = |entry: &String, effect| Change {
+            line: Line {
+                key: "secrets",
+                entry: entry.clone(),
+            },
+            effect,
+        };
+        let gone = old.iter().filter(|l| !new.contains(l));
+        out.removed.extend(gone.map(|l| change(l, Effect::Closes)));
+        let come = new.iter().filter(|l| !old.contains(l));
+        let before = out.added.len();
+        out.added.extend(come.map(|l| change(l, Effect::Opens)));
+        out.opens |= out.added.len() > before;
+    }
+    Ok(())
+}
+
+fn signing_line() -> Line {
+    Line {
+        key: "git_signing",
+        entry: "true".into(),
+    }
 }
 
 /// Names that stand for all: see `changes`.
@@ -299,27 +372,61 @@ impl Line {
     }
 }
 
+/// The other host of each forge that has one in `pattern`: both are closed when one is.
+fn others<'a>(relays: &'a [Arc<Relay>], pattern: &'a Pattern) -> impl Iterator<Item = &'a str> {
+    relays
+        .iter()
+        .flat_map(|f| [(&f.host, &f.api), (&f.api, &f.host)])
+        .filter(|(this, _)| pattern.matches(this))
+        .map(|(_, other)| &other[..])
+}
+
 /// The entries of `p` that open something the ceiling denies.
 pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> {
     let deny = s.deny()?;
     let mut out = Vec::new();
+    let relays = p.relays()?;
+    // under the ceiling alone: the person's settings for a project are not what this is about
+    let mut ceiling = s.clone();
+    ceiling.projects.clear();
+    let zones = [false, true].map(|trusted| effective(p, &ceiling, "", trusted));
+    let [sandbox, trusted] = zones;
+    let zones = [(false, sandbox?), (true, trusted?)];
     for (line, pattern) in p.lines()? {
         if line.key == "trusted.remove" {
             continue;
         }
         let whole = deny.patterns().iter().find(|d| d.covers(&pattern));
+        // whether it works, in each zone it is for: one in which the project has taken away the
+        // other half itself is not closed for that
+        let works = |set: &RuleSet| match (&pattern, line.port()) {
+            (Pattern::Exact(h), Some(port)) => set.allows_tcp(h, port),
+            (Pattern::Exact(h), None) => set.allows_name(h),
+            _ => false,
+        };
+        let own: Vec<bool> = zones
+            .iter()
+            .filter(|(trusted, _)| *trusted || !line.key.starts_with("trusted."))
+            .map(|(_, set)| works(set))
+            .collect();
+        let half: Vec<&Pattern> = others(&relays, &pattern)
+            .filter(|_| whole.is_none() && own.contains(&false))
+            .filter_map(|other| deny.patterns().iter().find(|d| d.matches(other)))
+            .collect();
+        let exact = matches!(pattern, Pattern::Exact(_));
+        let all = whole.is_some() || (exact && !half.is_empty() && !own.contains(&true));
         let by: Vec<&Pattern> = match whole {
             Some(d) => vec![d],
             None => deny
                 .patterns()
                 .iter()
-                .filter(|d| d.meets(&pattern))
+                .filter(|d| d.meets(&pattern) || half.contains(d))
                 .collect(),
         };
         if !by.is_empty() {
             out.push(Cut {
                 line,
-                whole: whole.is_some(),
+                whole: all,
                 by: by.iter().take(MAX_CUT_BY).map(|d| d.to_string()).collect(),
                 by_count: by.len(),
             });
@@ -328,16 +435,16 @@ pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> 
     Ok(out)
 }
 
-/// The entries of `p` that do less in the trusted zone than they say because of what the person's
-/// settings for `project` remove there. When the person drops that removal they work, without
-/// another approval: who approves the entry approves that.
+/// The entries of `p` that do less than they say because of the person's settings: in the trusted
+/// zone what those for `project` remove, and `git_signing` while they name no key. When the person
+/// changes that they work, without another approval: who approves the entry approves that.
 pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, ConfigError> {
     let own = own_layer(s, project)?;
     let mut without = s.clone();
     if let Some(o) = without.projects.get_mut(project) {
         o.trusted.remove.clear();
     }
-    let lines = p.lines()?;
+    let (lines, relays) = (p.lines()?, p.relays()?);
     let names = names_for_all(lines.iter(), s, project)?;
     let now = effective(p, s, project, true)?;
     let held = differs(&effective(p, &without, project, true)?, &now, &names);
@@ -376,7 +483,11 @@ pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, C
         .zip(passes)
         .filter(|((_, held), _)| *held)
     {
-        let names = own.remove.patterns().iter().filter(|r| r.meets(&pattern));
+        let names = own
+            .remove
+            .patterns()
+            .iter()
+            .filter(|r| r.meets(&pattern) || others(&relays, &pattern).any(|o| r.matches(o)));
         let tcp = own
             .remove_tcp
             .iter()
@@ -388,6 +499,14 @@ pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, C
             whole: !passes,
             by_count: by.len(),
             by: by.into_iter().take(MAX_CUT_BY).collect(),
+        });
+    }
+    if p.git_signing && s.signing_key()?.is_none() {
+        out.push(Cut {
+            line: signing_line(),
+            whole: true,
+            by: vec!["no git_signing.key in the settings".into()],
+            by_count: 1,
         });
     }
     Ok(out)
@@ -946,5 +1065,234 @@ mod tests {
         );
         assert_eq!(Request::read(b"{}", &[]).others_keys, Some(vec![]));
         assert_eq!(Request::read(b"a: [", &[]).others_keys, None);
+    }
+
+    #[test]
+    fn git_signing_is_shown_and_opens_only_with_a_key() {
+        let on = "git_signing: true";
+        let key = "git_signing: { key: \"SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k\" }";
+        let line = |sign: &str, effect: &str| vec![format!("{sign}git_signing true {effect}")];
+        assert_eq!(diff_with("{}", on, key), (true, line("+", "opens")));
+        assert_eq!(diff_with("{}", on, "{}"), (false, line("+", "none")));
+        assert_eq!(diff_with(on, "{}", key), (false, line("-", "closes")));
+        assert_eq!(diff_with(on, on, key), (false, vec![]));
+        assert_eq!(diff_with("{}", "git_signing: false", key), (false, vec![]));
+        let first = changes(None, &p(on), &s(key), "shop").unwrap();
+        assert!(first.opens && first.added.len() == 1);
+
+        let held = held_back(&p(on), &s("{}"), "shop").unwrap();
+        assert_eq!(
+            (held.len(), held[0].line.key, held[0].whole),
+            (1, "git_signing", true)
+        );
+        assert!(held_back(&p(on), &s(key), "shop").unwrap().is_empty());
+        assert!(held_back(&p("{}"), &s("{}"), "shop").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_of_a_forge_is_shown_and_opens() {
+        let doc = |repo: &str| {
+            let y = format!(
+                "allow_domains: [github.com, api.github.com]\nforges: [{{host: github.com, repos: [{repo}]}}]\n"
+            );
+            Project::read(y.as_bytes(), &[]).unwrap()
+        };
+        let none = Settings::read(b"{}").unwrap();
+        let (old, new) = (
+            doc("{name: org/app}"),
+            doc("{name: org/app, permissions: {allow: [pr:read]}}"),
+        );
+        let c = changes(Some(&old), &new, &none, "shop").unwrap();
+        let line = |c: &Change| (c.line.key, c.line.entry.clone(), c.effect);
+        assert!(c.opens && c.removed.is_empty());
+        let want = (
+            "forges",
+            "github.com org/app pr:read".to_string(),
+            Effect::Opens,
+        );
+        assert_eq!(c.added.iter().map(line).collect::<Vec<_>>(), [want]);
+        let c = changes(Some(&new), &old, &none, "shop").unwrap();
+        assert!(!c.opens && c.added.is_empty() && c.removed[0].effect == Effect::Closes);
+        // before the first approval every line is new
+        let c = changes(None, &new, &none, "shop").unwrap();
+        let of_forges = c.added.iter().filter(|c| c.line.key == "forges").count();
+        assert_eq!(of_forges, 4, "{:?}", c.added);
+
+        // the forge goes and its hosts stay: then nobody judges them
+        let hosts = "allow_domains: [github.com, api.github.com]\n";
+        let read = |y: &str| Project::read(y.as_bytes(), &[]).unwrap();
+        let c = changes(Some(&new), &read(hosts), &none, "shop").unwrap();
+        assert!(c.opens, "{:?}", c.removed);
+        let c = changes(Some(&new), &read("{}"), &none, "shop").unwrap();
+        assert!(!c.opens, "{:?}", c.removed);
+
+        // half of a forge is closed whole, and the way back opens
+        let less = read(&format!(
+            "{hosts}forges: [{{host: github.com}}]\ntrusted: {{remove: [api.github.com]}}\n"
+        ));
+        let whole = read(&format!("{hosts}forges: [{{host: github.com}}]\n"));
+        assert!(!changes(Some(&whole), &less, &none, "shop").unwrap().opens);
+        assert!(changes(Some(&less), &whole, &none, "shop").unwrap().opens);
+        // and without the forge the other half would pass
+        let bare = read(&format!("{hosts}trusted: {{remove: [api.github.com]}}\n"));
+        assert!(changes(Some(&less), &bare, &none, "shop").unwrap().opens);
+        let cut = Settings::read(b"ceiling: {deny_domains: [api.github.com]}").unwrap();
+        let cut = over_ceiling(&whole, &cut).unwrap();
+        let cut: Vec<_> = cut
+            .iter()
+            .map(|c| (&c.line.entry[..], &c.by[0][..]))
+            .collect();
+        assert_eq!(
+            cut,
+            [
+                ("github.com", "api.github.com"),
+                ("api.github.com", "api.github.com")
+            ]
+        );
+    }
+
+    #[test]
+    fn what_reaches_a_forge_past_the_judge_is_shown() {
+        let doc = |allow: &str, rest: &str| {
+            format!(
+                "allow_domains: [github.com, api.github.com{allow}]\nforges: [{{host: github.com}}]\n{rest}"
+            )
+        };
+        let plain = doc("", "");
+        let ssh = "forges github.com ssh at port 22 of github.com: allowed, and nobody judges it";
+        let tcp = "allow_tcp: ['github.com:22']\n";
+        for (rest, entry) in [
+            (tcp, "allow_tcp github.com:22"),
+            (
+                "trusted: {add: ['github.com:22']}\n",
+                "trusted.add github.com:22",
+            ),
+        ] {
+            let with = doc("", rest);
+            let (a, b) = (format!("+{entry} opens"), format!("+{ssh} opens"));
+            is(diff(&plain, &with), true, &[&a, &b]);
+            let (a, b) = (format!("-{entry} closes"), format!("-{ssh} closes"));
+            is(diff(&with, &plain), false, &[&a, &b]);
+        }
+        // it was there before the forge, and stays when the forge goes
+        let bare = format!("allow_domains: [github.com, api.github.com]\n{tcp}");
+        let line = |sign: &str| format!("{sign}{ssh} none");
+        assert!(diff(&bare, &doc("", tcp)).1.contains(&line("+")));
+        assert!(diff(&doc("", tcp), &bare).1.contains(&line("-")));
+        // the ceiling has it
+        let deny = "ceiling: {deny_domains: [api.github.com]}";
+        let c = diff_with(&plain, &doc("", tcp), deny);
+        is(c, false, &["+allow_tcp github.com:22 none"]);
+        // names below, by a wildcard
+        let below = |h: &str| {
+            format!("+forges github.com names below {h}: allowed, and nobody judges it opens")
+        };
+        let (all, api) = (below("github.com"), below("api.github.com"));
+        let c = diff(&plain, &doc(", .github.com", ""));
+        is(c, true, &["+allow_domains .github.com opens", &api, &all]);
+    }
+
+    /// Entry, whether nothing is left of it, and what does it
+    fn cut(all: Vec<Cut>) -> Vec<(String, bool, String)> {
+        let one = |c: Cut| {
+            assert_eq!(c.by.len(), c.by_count);
+            (c.line.entry, c.whole, c.by.join(" "))
+        };
+        all.into_iter().map(one).collect()
+    }
+
+    #[test]
+    fn a_forge_closed_for_one_host_says_so() {
+        let hosts = "allow_domains: [github.com, api.github.com, .hub.example]\nallow_tcp: ['github.com:22']\n";
+        let forge = "forges: [{host: github.com, repos: [{name: o/r}]}, {host: git.hub.example, api: api.hub.example}]\n";
+        let whole = format!("{hosts}{forge}");
+        let want = |by: &str| {
+            let one = |e: &str| (e.to_string(), true, by.to_string());
+            ["github.com", "api.github.com", "github.com:22"]
+                .map(one)
+                .to_vec()
+        };
+        let deny = "ceiling: {deny_domains: [api.github.com]}";
+        assert_eq!(
+            cut(over_ceiling(&p(&whole), &s(deny)).unwrap()),
+            want("api.github.com")
+        );
+        let own = "projects: {shop: {trusted: {remove: [api.github.com]}}}";
+        assert_eq!(
+            cut(held_back(&p(&whole), &s(own), "shop").unwrap()),
+            want("api.github.com")
+        );
+        // of a wildcard something is left
+        let deny = "ceiling: {deny_domains: [api.hub.example]}";
+        let c = cut(over_ceiling(&p(&whole), &s(deny)).unwrap());
+        assert_eq!(
+            c,
+            [(".hub.example".into(), false, "api.hub.example".into())]
+        );
+
+        // the project itself cuts it, in the trusted zone
+        let less = format!("{whole}trusted: {{remove: [api.github.com]}}\n");
+        let shut = "forges github.com closed in the trusted zone, all of it: api.github.com is not allowed there";
+        let (a, b) = (format!("+{shut} closes"), format!("-{shut} opens"));
+        is(
+            diff(&whole, &less),
+            false,
+            &["+trusted.remove api.github.com closes", &a],
+        );
+        is(
+            diff(&less, &whole),
+            true,
+            &["-trusted.remove api.github.com opens", &b],
+        );
+
+        // in the trusted zone the project has taken away the rest itself, and SSH stays
+        let ssh = "trusted: {remove: [github.com], add: ['github.com:22']}\n";
+        let one = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com}]\n";
+        let deny = "ceiling: {deny_domains: [api.github.com]}";
+        let c = cut(over_ceiling(&p(&format!("{one}{ssh}")), &s(deny)).unwrap());
+        assert_eq!(c, want("api.github.com")[..2]);
+        let c = cut(over_ceiling(
+            &p(&format!("{one}allow_tcp: ['github.com:22']\n{ssh}")),
+            &s(deny),
+        )
+        .unwrap());
+        assert_eq!(
+            c[2],
+            ("github.com:22".into(), false, "api.github.com".into())
+        );
+        // the forge goes, and with it what kept port 22 closed
+        let tcp = "allow_tcp: ['github.com:22']\n";
+        let (opens, lines) = diff_with(&format!("{one}{tcp}"), tcp, deny);
+        for zone in ["sandbox", "trusted"] {
+            let line = format!(
+                "-forges github.com closed in the {zone} zone, all of it: api.github.com is not allowed there opens"
+            );
+            assert!(opens && lines.contains(&line), "{lines:?}");
+        }
+
+        // a new forge that the ceiling closes opens nothing
+        let deny = "ceiling: {deny_domains: [api.github.com]}";
+        let new = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com, log_hosts: [.x.example], repos: [{name: o/r}]}]\n";
+        let c = diff_with("{}", new, deny);
+        assert!(!c.0 && c.1.iter().all(|l| !l.ends_with(" opens")), "{c:?}");
+        let c = diff_with(new, "{}", deny);
+        assert!(!c.0 && c.1.iter().all(|l| l.ends_with(" none")), "{c:?}");
+        // open in one zone only it is open
+        let sandbox = format!("{new}trusted: {{remove: [api.github.com]}}\n");
+        let opens = diff("{}", &sandbox).1;
+        assert!(
+            opens.contains(&"+forges github.com o/r git-fetch opens".into()),
+            "{opens:?}"
+        );
+    }
+
+    /// The forge goes, and its host stays for the trusted zone alone.
+    #[test]
+    fn a_host_left_open_for_the_trusted_zone_opens() {
+        let forge = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com}]\n";
+        let (opens, lines) = diff(forge, "trusted: {add: [github.com]}\n");
+        assert!(opens, "{lines:?}");
+        let line = "-forges github.com judged by these rules opens".to_string();
+        assert!(lines.contains(&line), "{lines:?}");
     }
 }

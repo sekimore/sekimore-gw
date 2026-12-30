@@ -22,7 +22,6 @@ use tokio::net::{TcpListener, TcpStream};
 const RULES: &str = "
 host: git.example
 api: api.example
-secret: forge
 log_hosts: [.logs.example]
 permissions:
   allow: [pr:read, pr:create, pr:merge, pr:comment, pr:comment_update, pr:comment_delete, pr:review, pr:close,
@@ -94,6 +93,15 @@ fn git(dir: &Path, args: &[&str]) {
         "{args:?}: {}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+fn tip(dir: &Path, name: &str) -> String {
+    let o = Command::new("git")
+        .current_dir(dir.join("seed"))
+        .args(["rev-parse", name])
+        .output()
+        .unwrap();
+    String::from_utf8(o.stdout).unwrap().trim().into()
 }
 
 fn handler(rules: &str) -> Arc<ForgeHandler> {
@@ -205,6 +213,31 @@ impl World {
         t.lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+}
+
+impl World {
+    /// What changes something at the forge, with its body: of GraphQL the mutation's name and the variables.
+    fn changes(&self) -> Vec<Value> {
+        let reads = |l: &Value| {
+            let q = l["body"]["query"].as_str().unwrap_or("mutation");
+            l["method"] == "GET" || !q.starts_with("mutation")
+        };
+        let all = self.log().into_iter().filter(|l| !reads(l));
+        all.map(|l| {
+            let path = l["path"].as_str().unwrap().replace("/repos/org/app", "");
+            match l["body"]["query"].as_str() {
+                Some(q) => json!([
+                    q.split(['{', '(']).nth(2).unwrap().trim(),
+                    l["body"]["variables"]
+                ]),
+                None => json!([
+                    format!("{} {path}", l["method"].as_str().unwrap()),
+                    l["body"]
+                ]),
+            }
+        })
+        .collect()
     }
 }
 
@@ -403,7 +436,7 @@ async fn changing() {
             ("github issue create --title t --body -%20[%20]%20do%20a%0A-%20[%20]%20do%20b R", 0, "#10 https://forge.example/org/app/issues/10"),
             ("github issue check --number 10 --match do%20a R", 0, "[x] do a in #10"),
             ("github issue check --number 10 --match do%20a R", 0, "already [x] do a in #10"),
-            ("github issue check --number 10 --match do R", 1, "sekimore: sekimore-gw: 2 items match;…"),
+            ("github issue check --number 10 --match do R", 1, "sekimore: sekimore-gw: 2 items match.…"),
             ("github issue tasks --number 10 R", 0, "…[ ] do b"),
             // refused by the rules, before the forge is asked to change anything
             ("github pr create --head late --base other --title t R", 1, "sekimore: denied: sekimore-gw: other: the approved rules let a pull request go only into main, late"),
@@ -414,40 +447,35 @@ async fn changing() {
             ("github pr view --number 8 R", 0, "#8 new one [open]…"),
             // made, and the answer broke
             ("github issue comment --number 2 --body html R", 1, "…It may have been carried out: look before you send it again"),
-            ("github issue comment --number 2 --body 502 R", 1, "…It may have been carried out: look before you send it again"),
+            ("github issue comment --number 2 --body 502 R", 1, "…It may have been carried out: look before you send it again)"),
             ("github issue comment --number 2 --body break R", 1, "…It may have been carried out: look before you send it again"),
         ],
     )
     .await;
-    let made: Vec<String> = w
-        .log()
-        .iter()
-        .filter(|l| l["method"] != "GET" && l["path"] != "/graphql")
-        .map(|l| {
-            format!(
-                "{} {}",
-                l["method"].as_str().unwrap(),
-                l["path"].as_str().unwrap().replace("/repos/org/app", "")
-            )
-        })
-        .collect();
+    let shown = json!({"sha": tip(&w.dir, "HEAD~1")});
+    let status = json!({"project": "PVT_3", "item": "PVTI_2", "field": "F_status", "value": {"singleSelectOptionId": "O_done"}});
+    let item = json!({"project": "PVT_3", "item": "PVTI_2"});
     assert_eq!(
-        made,
+        w.changes(),
         [
-            "POST /pulls",
-            "POST /issues/8/comments",
-            "PATCH /pulls/comments/40",
-            "PUT /pulls/1/merge",
-            "DELETE /git/refs/heads/topic",
-            "PUT /pulls/1/merge",
-            "POST /issues",
-            "POST /issues/9/comments",
-            "PATCH /issues/3",
-            "POST /issues",
-            "PATCH /issues/10",
-            "POST /issues/2/comments",
-            "POST /issues/2/comments",
-            "POST /issues/2/comments",
+            json!(["POST /pulls", {"head": "late", "base": "main", "title": "new one", "body": "x"}]),
+            json!(["POST /issues/8/comments", {"body": "hello"}]),
+            json!(["PATCH /pulls/comments/40", {"body": "x"}]),
+            json!(["PUT /pulls/1/merge", shown]),
+            json!(["DELETE /git/refs/heads/topic", {}]),
+            json!(["PUT /pulls/1/merge", shown]),
+            json!(["POST /issues", {"title": "t", "body": "b"}]),
+            json!(["POST /issues/9/comments", {"body": "hello"}]),
+            json!(["PATCH /issues/3", {"state": "closed"}]),
+            json!(["addProjectV2ItemById", {"project": "PVT_3", "content": "I_7"}]),
+            json!(["updateProjectV2ItemFieldValue", status]),
+            json!(["archiveProjectV2Item", item]),
+            json!(["unarchiveProjectV2Item", item]),
+            json!(["POST /issues", {"title": "t", "body": "- [ ] do a\n- [ ] do b"}]),
+            json!(["PATCH /issues/10", {"body": "- [x] do a\n- [ ] do b"}]),
+            json!(["POST /issues/2/comments", {"body": "html"}]),
+            json!(["POST /issues/2/comments", {"body": "502"}]),
+            json!(["POST /issues/2/comments", {"body": "break"}]),
         ]
     );
 }
@@ -534,6 +562,54 @@ async fn releases() {
     // it is read before anything works, so it needs nothing
     let guide = w.sh("guide").await;
     assert!(guide.0 == 0 && guide.1.contains("sekimore github pr create"));
+}
+
+/// Two boards have the number 3, and one a number that ends with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_is_not_taken_for_another() {
+    let two = "boards: [{ name: orgs/org/projects/13 }, { name: users/me/projects/3 }, ";
+    let w = world("boards", &RULES.replace("boards: [", two)).await;
+    let which = "sekimore: which board? --board one of: orgs/org/projects/13, users/me/projects/3, orgs/org/projects/3";
+    check(
+        &w,
+        &[
+            ("github project add-item --number 7 R", 2, which),
+            ("github project add-item --number 7 --board 3 R", 2, which),
+            (
+                "github project add-item --number 7 --board= R",
+                2,
+                "sekimore: --board is empty…",
+            ),
+            (
+                "github project add-item --number 7 --board users/me/projects/3 R",
+                0,
+                "item: PVTI_U7",
+            ),
+            (
+                "github project add-item --number 7 --board orgs/org/projects/3 R",
+                0,
+                "item: PVTI_7",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        w.changes(),
+        [
+            json!(["addProjectV2ItemById", {"project": "PVT_U3", "content": "I_7"}]),
+            json!(["addProjectV2ItemById", {"project": "PVT_3", "content": "I_7"}]),
+        ]
+    );
+    let one = "boards: [{ name: orgs/org/projects/13 }, ";
+    let w = world("board", &RULES.replace("boards: [", one)).await;
+    let (code, out, err) = w
+        .sh("github project add-item --number 7 --board 3 --repo org/app")
+        .await;
+    let said = (code, out.as_str(), err.as_str());
+    assert_eq!(
+        said,
+        (0, "item: PVTI_7\n", "sekimore: on orgs/org/projects/3\n")
+    );
 }
 
 /// Without `delete_merged_branch` in the rules.

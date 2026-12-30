@@ -11,7 +11,7 @@ use http_body::Frame;
 use http_body_util::BodyExt;
 use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::advert::Advertisement;
-use sekimore_gw_forge::api::{self, Reply};
+use sekimore_gw_forge::api::{self, Reply, size};
 use sekimore_gw_forge::git_http::{GitRequest, Step};
 use sekimore_gw_forge::pack::Limits;
 use sekimore_gw_forge::push::{PushJudge, Verdict as Judged};
@@ -21,8 +21,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::room::{Held, busy};
-use crate::stream::{ALL, IDLE, Push, timed};
-use crate::{Ask, collect, request, response, sign_in, status, status_of};
+use crate::stream::{IDLE, Push, kept, timed};
+use crate::{Ask, Unread, beginning, collect, request, response, sign_in, status, status_of};
 
 const GIT_PROTOCOL: HeaderName = HeaderName::from_static("git-protocol");
 /// All refs of a repository, as the forge lists them. As in the 0.3 gateway.
@@ -31,10 +31,10 @@ const MAX_REFS: usize = 16 << 20;
 const COPIES: usize = 4;
 /// The forge's answer to a question.
 const MAX_ANSWER: usize = 4 << 20;
-/// Times its length: a tree of JSON in memory, at worst.
-const TREE: usize = 20;
-/// What a push takes of the gateway's memory besides what is kept of its pack.
-const PUSH: usize = COPIES * MAX_REFS + MAX_ANSWER;
+/// What a push or a list of refs begins with, for small work.
+const START: usize = 2 << 20;
+/// How much of a push is judged at a time: inflated it is a thousand times as much at most.
+const PIECE: usize = 1 << 10;
 /// For the refs, or for the answer to a question.
 const SOON: Duration = Duration::from_secs(60);
 
@@ -89,14 +89,14 @@ pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
         (Step::Refs, Service::ReceivePack) => {
             let _turn = ask.turns.refs.acquire().await;
             let room = &ask.turns.room;
-            let mut held = room.take(PUSH).await.map_err(|d| refuse(&d))?;
-            let a = advertisement(ask, &git).await?;
-            let list = room.work(0, move || a.for_zone()).await;
+            let mut held = room.take(START).await.map_err(|d| refuse(&d))?;
+            let (a, _) = advertisement(ask, &git, &mut held).await?;
+            let list = held.work(0, move || a.for_zone()).await;
             let mut list = list.map_err(|d| refuse(&d))?;
             list.shrink_to_fit();
             held.shrink(list.len());
             let kind = "application/x-git-receive-pack-advertisement";
-            let body = timed(full(list.into()), Some(held));
+            let body = kept(list.into(), held);
             ("git-push", response(StatusCode::OK, kind, body))
         }
         (Step::Exchange, Service::UploadPack) => {
@@ -121,7 +121,7 @@ pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
 
 fn stream(git: &GitRequest, what: &str, r: Response<Body>) -> Response<Body> {
     let kind = format!("application/x-{}-{what}", git.auth.service().as_str());
-    response(StatusCode::OK, &kind, timed(r.into_body(), None))
+    response(StatusCode::OK, &kind, timed(r.into_body()))
 }
 
 fn too_late(why: &str) -> Refusal {
@@ -143,7 +143,6 @@ async fn send(
     // the user name GitHub documents for tokens; it takes any
     let auth = Auth::Basic {
         user: "x-access-token",
-        secret: ask.relay.secret.clone(),
     };
     let repo = git.auth.repo();
     let about = (repo.name.as_str(), Some(repo.owner()));
@@ -151,7 +150,8 @@ async fn send(
     let r = r.map_err(|e| failed(ask, &e))?;
     if r.status() == StatusCode::FORBIDDEN {
         let (head, body) = r.into_parts();
-        let says = collect(body, 64 << 10).await.unwrap_or_default();
+        // so little that it is not counted
+        let says = beginning(body, 64 << 10).await;
         let says = String::from_utf8_lossy(&says).to_ascii_lowercase();
         if says.contains("oauth app access restrictions") {
             return Err(Refusal::forbidden(api::APP));
@@ -206,20 +206,31 @@ async fn refs(
     send(ask, git, operation, q).await
 }
 
-/// Where the forge's refs are, as the gateway itself reads them for this push. The caller holds
-/// the memory for it.
-async fn advertisement(ask: &Ask, git: &GitRequest) -> Result<Advertisement, Refusal> {
+/// Where the forge's refs are, as the gateway itself reads them for this push, and what `held` has
+/// then become for them.
+async fn advertisement(
+    ask: &Ask,
+    git: &GitRequest,
+    held: &mut Held,
+) -> Result<(Advertisement, usize), Refusal> {
     let bad = |why: String| {
         let why = format!("the refs of the repository cannot be read: {why}");
         Refusal::new(StatusCode::BAD_GATEWAY, why)
     };
     let body = soon(async {
         let r = refs(ask, git, "git-push", None).await?;
-        collect(r.into_body(), MAX_REFS).await.map_err(bad)
+        let body = collect(r.into_body(), MAX_REFS, held, START).await;
+        body.map_err(|e| match e {
+            Unread::Bad(why) => bad(why),
+            Unread::Room(d) => refuse(&d),
+        })
     })
     .await?;
-    let read = ask.turns.room.work(0, move || Advertisement::read(&body));
-    read.await.map_err(|d| refuse(&d))?.map_err(bad)
+    let all = START + COPIES * body.len();
+    held.grow(all).map_err(|d| refuse(&d))?;
+    let read = held.work(0, move || Advertisement::read(&body));
+    let refs = read.await.map_err(|d| refuse(&d))?.map_err(bad)?;
+    Ok((refs, all))
 }
 
 /// What became of feeding the judge.
@@ -238,24 +249,25 @@ async fn push(ask: &Ask, git: &GitRequest, body: Body) -> Result<Response<Body>,
         body.read_out(Limits::default().pack).await;
         done
     };
-    let late = |_| too_late("the push takes too long. Look at the forge before pushing again");
-    timeout(ALL, one).await.map_err(late)?
+    one.await
 }
 
 async fn judged(ask: &Ask, git: &GitRequest, body: &mut Push) -> Result<Response<Body>, Refusal> {
-    let _turn = ask.turns.pushes.acquire().await;
+    // those before it can take as long as they get on
+    let turn = timeout(IDLE, ask.turns.pushes.acquire()).await;
+    let _turn = turn.map_err(|_| refuse(&busy()))?;
     let room = &ask.turns.room;
-    let held = room.take(PUSH).await.map_err(|d| refuse(&d))?;
-    let refs = advertisement(ask, git).await?;
+    let mut held = room.take(START).await.map_err(|d| refuse(&d))?;
+    let (refs, base) = advertisement(ask, git, &mut held).await?;
     let all = Limits::default();
     let limits = Limits {
         // for the verdict it needs half as much again
-        memory: all.memory.min((room.share() - PUSH) / 3 * 2),
+        memory: all.memory.min(room.share().saturating_sub(base) / 3 * 2),
         ..all
     };
     let judge = PushJudge::new(&git.auth, refs, limits).map_err(|d| refuse(&d))?;
     let (tx, mut rx) = mpsc::channel(1);
-    let feed = feed(ask, git, judge, held, body, tx);
+    let feed = feed(ask, git, (held, base), judge, body, tx);
     let upload = async {
         // no request before the judge lets something go: a push it refuses by the names of its
         // refs is never seen upstream
@@ -296,13 +308,19 @@ async fn judged(ask: &Ask, git: &GitRequest, body: &mut Push) -> Result<Response
     }
 }
 
+/// What a push needs with what is kept of it, and half as much again for the verdict.
+fn needs_of(base: usize, judge: &PushJudge) -> usize {
+    base + judge.memory() / 2 * 3
+}
+
 /// Reads the push, judges it, and hands on what may go. The bytes that complete it go last, and
 /// only when it is allowed.
 async fn feed(
     ask: &Ask,
     git: &GitRequest,
+    // dropped after the judge, whose memory it counts
+    (mut held, base): (Held, usize),
     mut judge: PushJudge,
-    mut held: Held,
     body: &mut Push,
     tx: mpsc::Sender<Piece>,
 ) -> Fed {
@@ -320,6 +338,7 @@ async fn feed(
         Fed::Denied(Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, why))
     };
     let stuck = || Fed::Denied(too_late("the forge takes nothing more of the push"));
+    let mut needs = base;
     while let Some(data) = body.next().await {
         let data = match data {
             Ok(d) => d,
@@ -329,9 +348,15 @@ async fn feed(
             }
         };
         // inflating and hashing are work for the processor
-        let fed = tokio::task::spawn_blocking(move || {
+        let mut more = held.clone();
+        let fed = held.work(0, move || {
             let mut out = Vec::new();
-            let r = judge.feed(&data, &mut out);
+            // a few bytes can become a thousand times as many: what one piece adds is less than
+            // what each push has to begin with, and is counted before the next
+            let r = data.chunks(PIECE).try_for_each(|piece| {
+                judge.feed(piece, &mut out)?;
+                more.grow(needs_of(base, &judge))
+            });
             (judge, out, r)
         });
         let Ok((back, out, r)) = fed.await else {
@@ -341,11 +366,7 @@ async fn feed(
         if let Err(d) = r {
             return denied(&judge, &d);
         }
-        // half as much again for the verdict
-        let needs = PUSH + judge.memory() / 2 * 3;
-        if ask.turns.room.grow(&mut held, needs).is_err() {
-            return denied(&judge, &busy());
-        }
+        needs = needs_of(base, &judge);
         if !out.is_empty() {
             match timeout(IDLE, tx.send(Piece::Data(out.into()))).await {
                 Ok(Ok(())) => {}
@@ -356,7 +377,7 @@ async fn feed(
     }
     let mut out = Vec::new();
     loop {
-        let finished = tokio::task::spawn_blocking(move || {
+        let finished = held.work(0, move || {
             let mut out = Vec::new();
             let r = judge.finish(&mut out);
             (judge, out, r)
@@ -370,15 +391,21 @@ async fn feed(
             Err(d) => return denied(&judge, &d),
             Ok(Judged::Allowed) => break,
             Ok(Judged::Ask(q)) => {
-                let a = question(ask, git, api::ancestor_request(&git.auth, &q), |r| {
-                    api::ancestor_answer(r)
-                });
+                let a = question(
+                    ask,
+                    git,
+                    (&mut held, needs),
+                    api::ancestor_request(&git.auth, &q),
+                    api::ancestor_answer,
+                );
                 judge.answer(q, a.await);
             }
             Ok(Judged::AskKinds(names)) => {
                 let n = names.len();
                 let q = api::kinds_request(&git.auth, &names);
-                let a = question(ask, git, q, move |r| api::kinds_answer(r, n));
+                let a = question(ask, git, (&mut held, needs), q, move |r| {
+                    api::kinds_answer(r, n)
+                });
                 judge.answer_kinds(&names, a.await);
             }
         }
@@ -400,6 +427,8 @@ async fn feed(
 async fn question<T: Send + 'static>(
     ask: &Ask,
     git: &GitRequest,
+    // and what the push has of it besides
+    (held, base): (&mut Held, usize),
     q: api::Request,
     read: impl FnOnce(Reply<'_>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -407,11 +436,16 @@ async fn question<T: Send + 'static>(
         let r = crate::api::send(ask, "git-push", &git.auth.repo().name, q);
         let r = r.await.map_err(|e| e.to_string())?;
         let status = r.status().as_u16();
-        Ok::<_, String>((status, collect(r.into_body(), MAX_ANSWER).await?))
+        let body = collect(r.into_body(), MAX_ANSWER, held, base).await;
+        let body = body.map_err(|e| match e {
+            Unread::Bad(why) => why,
+            Unread::Room(d) => d.message,
+        })?;
+        Ok::<_, String>((status, body))
     };
     let late = |_| "it does not answer in time".to_string();
     let (status, body) = timeout(SOON, answer).await.map_err(late)??;
-    let cost = TREE * body.len();
+    let cost = size::reply(&body);
     let read = move || {
         read(Reply {
             status,
@@ -419,7 +453,7 @@ async fn question<T: Send + 'static>(
             ..Reply::default()
         })
     };
-    let done = ask.turns.room.work(cost, read).await;
+    let done = held.work(cost, read).await;
     done.map_err(|d| d.message)?
 }
 

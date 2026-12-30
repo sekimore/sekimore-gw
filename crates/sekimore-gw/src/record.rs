@@ -378,12 +378,15 @@ impl Requests {
     }
 
     /// Permitted. Before the first packet to the destination.
-    pub fn connecting(&self, to: SocketAddrV4, operation: &str) {
+    pub fn connecting(&self, to: SocketAddrV4, operation: &str, secret: Option<&str>) {
         self.streams.first.add(&self.rule, 0, 1, 0, 0);
         self.streams.conn.push(Kind::Done, "request", || {
             let mut m = self.fields.clone();
             m.insert("operation".into(), text(operation).into());
             m.insert("to".into(), to.to_string().into());
+            if let Some(name) = secret {
+                m.insert("secret".into(), name.into());
+            }
             m.into()
         });
     }

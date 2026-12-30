@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use crate::api::{FAILED, Fail, USAGE, fail};
-use crate::args::{Args, commas};
+use crate::args::Args;
 use crate::go::{Go, List, Part};
 use crate::show::{self, at, int, raw};
 use crate::{board, release, text, write};
@@ -343,7 +343,7 @@ impl Filter {
         let since = args.text("since")?;
         let bad = "since must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ";
         Ok(Filter {
-            labels: commas(&args.text("labels")?.unwrap_or_default()),
+            labels: args.list("labels")?,
             assignee: args.text("assignee")?,
             author: args.text("author")?,
             milestone: args.text("milestone")?,

@@ -7,7 +7,7 @@
 //! Operations on one tenant run one after the other; those on different tenants do not wait for
 //! each other. Each runs to its end whether or not the caller is still there.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,17 +16,20 @@ use base64::prelude::BASE64_STANDARD;
 use sekimore_gw_approval::{self as approval, Key, Statement};
 use sekimore_gw_config::request::{self, Request};
 use sekimore_gw_config::rules::{self, Project, Settings};
+use sekimore_gw_config::secrets::Binding;
 use sekimore_gw_config::yaml::one_line;
 use sekimore_gw_config::{
     ConfigError, MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
 };
-use sekimore_gw_core::RuleSet;
+use sekimore_gw_core::{HandlerKind, RuleSet};
 use sekimore_gw_net::netns;
+use sekimore_gw_signing::Fingerprint;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::log::{info, warning};
+use crate::secrets::Secrets;
 use crate::serve::{self, State, TenantState, now_unix};
 use crate::tenant::{Applied, TenantRules};
 
@@ -41,8 +44,8 @@ const CHECK_PLACES: usize = CHECKS + 6;
 
 pub struct Manage {
     revision: AtomicU64,
-    reads: Semaphore,
-    checks: Semaphore,
+    reads: Readers,
+    checks: Readers,
     check_places: Arc<Semaphore>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -76,8 +79,8 @@ impl Default for Manage {
     fn default() -> Self {
         Manage {
             revision: AtomicU64::new(0),
-            reads: Semaphore::new(READS),
-            checks: Semaphore::new(CHECKS),
+            reads: Readers::new(READS),
+            checks: Readers::new(CHECKS),
             check_places: Arc::new(Semaphore::new(CHECK_PLACES)),
             locks: Mutex::default(),
         }
@@ -145,7 +148,7 @@ struct Target {
 }
 
 /// 128 random bits.
-fn random() -> std::io::Result<Arc<str>> {
+pub(crate) fn random() -> std::io::Result<Arc<str>> {
     let mut b = [0u8; 16];
     // waits for the kernel's pool, which may not be ready early at boot; /dev/urandom does not
     // SAFETY: the pointer and the length are those of `b`.
@@ -398,6 +401,7 @@ fn check_documents(r: &CheckRequest) -> Result<Value, Refused> {
         project: p,
         others_keys,
     } = Request::read(&config, &r.caller_keys);
+    let p = p.and_then(enforced);
     let s = Settings::read(&settings);
     // if the approved copy does not read (it was approved for another version, say), every line
     // counts as new: the person sees all of it
@@ -441,25 +445,53 @@ pub struct Outcome {
     pub own_section: bool,
 }
 
-/// Runs `work`, which reads documents, off the async workers once one of `slots` is free.
+type Work = Box<dyn FnOnce() + Send>;
+
+/// Threads that read documents, always the same few: the allocator keeps memory for each thread
+/// that ever read one, and the runtime takes another of its hundreds of threads each time.
+struct Readers(std::sync::mpsc::Sender<Work>);
+
+impl Readers {
+    fn new(threads: usize) -> Readers {
+        let (to, from) = std::sync::mpsc::channel::<Work>();
+        let from = Arc::new(Mutex::new(from));
+        for _ in 0..threads {
+            let from = from.clone();
+            // they end with the last sender
+            std::thread::spawn(move || {
+                loop {
+                    let next = from.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(work) = next else { return };
+                    // a panic costs this answer and not the thread
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                    // what one took is given back before the next is read
+                    #[cfg(target_env = "gnu")]
+                    // SAFETY: gives free memory back; may be called at any time from any thread.
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                }
+            });
+        }
+        Readers(to)
+    }
+}
+
+/// Runs `work`, which reads documents, off the async workers once one of `readers` is free.
 async fn reading<T: Send + 'static>(
-    slots: &Semaphore,
+    readers: &Readers,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Refused> {
-    let _slot = slots.acquire().await;
-    tokio::task::spawn_blocking(move || {
-        let done = work();
-        // a costly document takes 100 MB for a moment, which the allocator would keep for each
-        // thread that ever read one
-        #[cfg(target_env = "gnu")]
-        // SAFETY: gives free memory back; may be called at any time from any thread.
-        unsafe {
-            libc::malloc_trim(0);
+    let (tell, done) = tokio::sync::oneshot::channel();
+    let work: Work = Box::new(move || {
+        // nobody waits for it any more: it is not read
+        if !tell.is_closed() {
+            let _ = tell.send(work());
         }
-        done
-    })
-    .await
-    .or_else(|e| refuse(500, format!("reading the documents: {e}")))
+    });
+    let failed = "reading the documents failed";
+    readers.0.send(work).or_else(|_| refuse(500, failed))?;
+    done.await.or_else(|_| refuse(500, failed))
 }
 
 /// The key that signed the request for this tenant as it is here. Any other field, wire, instance
@@ -509,9 +541,16 @@ fn check_signature(
 /// What a signed request asks for.
 struct Signed {
     set: RuleSet,
+    secrets: Vec<Binding>,
+    git_signing: Option<Fingerprint>,
     /// Whether the settings have a section for that project
     own_section: bool,
     key: Key,
+}
+
+/// Only rules that this service can keep.
+fn enforced(p: Project) -> Result<Project, ConfigError> {
+    sekimore_gw_config::forges::wired(p.forges.len()).map(|()| p)
 }
 
 /// Checks the signature, and only then reads the documents, from the bytes that were signed.
@@ -521,13 +560,21 @@ fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refu
     let settings = decode("settings_base64", &r.settings_base64)?;
     let key = check_signature(keys, t, r, &config, &settings)?;
     let p = Project::read(&config, &r.caller_keys)
+        .and_then(enforced)
         .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     let s = Settings::read(&settings)
         .or_else(|e| refuse(422, format!("settings: {e}; nothing applied")))?;
     let set = rules::effective(&p, &s, &r.project, r.trusted)
         .or_else(|e| refuse(422, format!("{e}; nothing applied")))?;
+    let secrets = p
+        .secrets(r.trusted)
+        .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
+    let git_signing = rules::git_signing(&p, &s, r.trusted)
+        .or_else(|e| refuse(422, format!("{e}; nothing applied")))?;
     Ok(Signed {
         set,
+        secrets,
+        git_signing,
         own_section: s.projects.contains_key(&r.project),
         key,
     })
@@ -569,6 +616,8 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     .await?;
     let Signed {
         set,
+        secrets,
+        git_signing,
         own_section,
         key,
     } = read?;
@@ -584,8 +633,13 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     let (names, tcp) = set.counts();
     let rules = TenantRules {
         set,
-        // the rule documents have no handlers yet
-        handlers: BTreeMap::new(),
+        // the other handlers are not in the rule documents yet
+        handlers: secrets
+            .iter()
+            .map(|b| (b.host.clone(), HandlerKind::ReadOnly))
+            .collect(),
+        secrets: Secrets::new(secrets),
+        git_signing,
         applied: Some(applied.clone()),
     };
     // reading takes a while: the key can have been taken out of the file since
@@ -610,4 +664,47 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
         applied,
         own_section,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[tokio::test]
+    async fn a_reader_outlives_a_panic_and_skips_what_nobody_waits_for() {
+        let readers = Readers::new(1);
+        let e = reading(&readers, || -> u8 { panic!("a document") }).await;
+        assert_eq!(e.err().map(|e| e.0), Some(500));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let busy = reading(&readers, move || wait.recv().is_ok());
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = ran.clone();
+        let gone = async {
+            let one = reading(&readers, move || mark.store(true, Ordering::SeqCst));
+            // it is sent, and then given up
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), one).await;
+            go.send(()).unwrap();
+        };
+        let (first, ()) = tokio::join!(busy, gone);
+        assert!(first.is_ok_and(|f| f));
+        assert!(reading(&readers, || ()).await.is_ok());
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_check_says_that_a_forge_is_not_judged_yet() {
+        let check = |config: &str| {
+            let b64 = |t: &str| base64::prelude::BASE64_STANDARD.encode(t);
+            let r = json!({"config_base64": b64(config), "settings_base64": b64("{}"), "project": "shop"});
+            check_documents(&serde_json::from_value(r).unwrap())
+                .unwrap_or_else(|e| panic!("{}", e.1))
+        };
+        let hosts = "allow_domains: [github.com, api.github.com]\n";
+        assert_eq!(check(hosts)["ok"], true);
+        let v = check(&format!("{hosts}forges: [{{host: github.com}}]\n"));
+        assert_eq!(v["ok"], false);
+        let why = "config: forges: this version of the gateway cannot enforce it yet";
+        assert_eq!(v["errors"], json!([why]));
+    }
 }

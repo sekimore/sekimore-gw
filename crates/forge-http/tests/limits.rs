@@ -19,7 +19,6 @@ use tokio::time::{Instant, sleep};
 const RULES: &str = "
 host: git.example
 api: api.example
-secret: forge
 log_hosts: [.logs.example]
 permissions: { allow: [pr:read, pr:create, ci:read, project:read, issue:read, project:add_item] }
 repos: [{ name: org/app, mode: read-write, push: ['me/*'] }]
@@ -267,18 +266,105 @@ async fn lists_of_refs_for_a_push_are_read_two_at_a_time() {
 
 #[tokio::test(start_paused = true)]
 async fn large_requests_count_too() {
+    // 64 MiB for the zone
     let (z, up) = (zone(&Room::new(0)), Up::new(|_| None));
+    // each comes to nearly 10 MiB as it is read and kept
     let new = json!({"title": "t", "head": "me/x", "base": "main", "body": "x".repeat(1_000_000)});
     let ask = || {
         let body = Some(full(new.to_string().into()));
         call(&z, &up, "api.example", PULLS, body)
     };
-    let (a, b, c) = tokio::join!(ask(), ask(), ask());
-    let mut all = [a.1, b.1, c.1].map(Option::unwrap);
-    all.sort();
-    // the third is told at once and sends nothing
-    assert_eq!(all, ["busy", "maybe_done", "maybe_done"]);
-    assert_eq!(up.count(), 2);
+    let four = || async { tokio::join!(ask(), ask(), ask(), ask()) };
+    let (a, b) = tokio::join!(four(), four());
+    let why = [a.0.1, a.1.1, a.2.1, a.3.1, b.0.1, b.1.1, b.2.1, b.3.1].map(Option::unwrap);
+    let count = |k: &str| why.iter().filter(|w| *w == k).count();
+    // who finds no room is told at once and sends nothing
+    assert_eq!((count("busy"), count("maybe_done")), (2, 6), "{why:?}");
+    assert_eq!(up.count(), 6);
+    // what no honest request has is not read at all
+    let maps = format!("{{\"title\":[{}1]}}", "{\"a\":1},".repeat(100_000));
+    let (status, why, body) = call(&z, &up, "api.example", PULLS, Some(full(maps.into()))).await;
+    assert_eq!((status, why.as_deref()), (400, Some("bad_request")));
+    assert!(body.unwrap().contains("too many parts"));
+}
+
+/// What a zone can hold is not what another needs.
+#[tokio::test(start_paused = true)]
+async fn two_zones_cannot_stop_a_third() {
+    let room = Room::new(0);
+    let long = format!("[\"{}\"]", "x".repeat(5 << 20));
+    let up = Up::new(move |t| match t.contains("/info/refs") {
+        true => refs(t),
+        false => says(long.clone()),
+    });
+    let zones: Vec<_> = (0..3).map(|_| zone(&room)).collect();
+    let mut kept = Vec::new();
+    let mut open = Vec::new();
+    for z in &zones[..2] {
+        // two pushes that stay open, and answers that nobody takes
+        for _ in 0..2 {
+            let (z, up) = (z.clone(), up.clone());
+            open.push(tokio::spawn(async move {
+                let body = Parts(vec!["00"], None).boxed_unsync();
+                call(&z, &up, "git.example", PUSH, Some(body)).await.0
+            }));
+        }
+        sleep(Duration::from_secs(1)).await;
+        loop {
+            let r = Request::get(PULLS).header("host", "api.example");
+            let r = r.body(full(Bytes::new())).unwrap();
+            match z.judge(r, up.clone()).await {
+                Verdict::Answer(a) => kept.push(a),
+                Verdict::Refuse(r) => break assert_eq!(r.why, "busy"),
+                Verdict::Forward(_) => panic!(),
+            }
+        }
+    }
+    let began = Instant::now();
+    let z = &zones[2];
+    assert_eq!(call(z, &up, "git.example", REFS, None).await.0, 200);
+    let push = || Parts(vec!["0000"], Some(Ok(()))).boxed_unsync();
+    assert_eq!(call(z, &up, "git.example", PUSH, Some(push())).await.0, 200);
+    assert_eq!(call(z, &up, "api.example", PULLS, None).await.0, 200);
+    assert!(began.elapsed() < Duration::from_secs(1));
+    drop(kept);
+}
+
+/// A clone has no end of its own as long as it gets on, and one that hardly does ends.
+#[tokio::test(start_paused = true)]
+async fn a_clone_may_take_long_and_not_for_ever() {
+    struct Slow(usize, u32, std::pin::Pin<Box<tokio::time::Sleep>>);
+    impl http_body::Body for Slow {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            std::task::ready!(self.2.as_mut().poll(cx));
+            if self.1 == 0 {
+                return Poll::Ready(None);
+            }
+            self.1 -= 1;
+            self.2
+                .as_mut()
+                .reset(Instant::now() + Duration::from_secs(60));
+            Poll::Ready(Some(Ok(Frame::data(vec![b'x'; self.0].into()))))
+        }
+    }
+    let z = zone(&Room::new(1 << 30));
+    // five hours, one piece a minute
+    for (piece, whole, hours) in [(2 << 20, true, 5), (1 << 10, false, 1)] {
+        let up = Up::new(move |_| {
+            let body = Slow(piece, 300, Box::pin(sleep(Duration::ZERO)));
+            Some(Response::new(body.boxed_unsync()))
+        });
+        let began = Instant::now();
+        let fetch = "/org/app.git/git-upload-pack";
+        let (_, _, body) = call(&z, &up, "git.example", fetch, Some(full("0000".into()))).await;
+        assert_eq!(body.is_ok(), whole, "{piece}");
+        assert_eq!(began.elapsed().as_secs() / 3600, hours, "{piece}");
+    }
 }
 
 /// git shows an answer only when all it sends was taken.
@@ -355,7 +441,7 @@ async fn an_answer_that_is_too_long_is_refused() {
         says(format!("[\"{}\"]", "x".repeat(8 << 20)))
     });
     let (status, why, body) = call(&z, &up, "api.example", PULLS, None).await;
-    assert_eq!((status, why.as_deref()), (502, Some("forge_reply")));
+    assert_eq!((status, why.as_deref()), (502, Some("upstream_reply")));
     let body = body.unwrap();
     assert!(
         body.contains("8 MiB") && body.contains("per_page"),

@@ -6,12 +6,12 @@ with the certificate of the folder. It remembers what is made. Standard library 
 
 DIR has server.pem, server.key, bad.pem, bad.key and repos/org/app.git; every other Host than
 GIT_HOST is the API's. Each request is a line of DIR/forge.log:
-  {"host", "method", "path", "auth": whether Authorization was there}
+  {"host", "method", "path", "auth": whether Authorization was there, and of the API the "body"}
 A request of the API without it is answered with 401. A path that is not known: 404, and "unknown": true
 in the log. The replies are written from memory of GitHub's API, not recorded.
 
 To start with there are pull request 1 (from the branch "topic"), the issues 2 to 7, a board
-orgs/org/projects/3 with 5 items, the milestone "1.0", and one run of a workflow for each commit,
+orgs/org/projects/3 with 5 items, users/me/projects/3 with none, the milestone "1.0", and one run of a workflow for each commit,
 whose job failed; its log is at LOG_HOST. A comment with the text "break" is made and answered with
 half a reply, one with "html" with no JSON, one with "502" with that status; the issue 666 is no JSON, and 429 is over the rate limit.
 """
@@ -97,16 +97,33 @@ def item(i, n):
             "fieldValues": {"nodes": [{"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": "Todo", "field": {"name": "Status"}}]}}
 
 
+BOARDS = {("organization", "org", 3): "PVT_3", ("user", "me", 3): "PVT_U3"}
+
+
 def graphql(b):
+    """The data, a text for an error, or None: not known."""
     q, v = b["query"], b.get("variables") or {}
+    declared = dict(re.findall(r"\$(\w+):([\w!\[\]]+)", q[:q.index("{")]))
+    for k, kind in declared.items():
+        if kind.endswith("!") and v.get(k) is None:
+            return "Variable $%s of type %s was provided invalid value" % (k, kind)
+    if other := set(v) - set(declared):  # GitHub may take no notice of it
+        return "not declared: %s" % sorted(other)
+    if v.get("project", "PVT_3") not in BOARDS.values():
+        return "Could not resolve to a node with the global id of '%s'" % v["project"]
     if "object(oid:" in q:
         kinds = [git("cat-file", "-t", o) for o in re.findall(r'oid:\s*"([0-9a-f]{40})"', q)]
         return {"repository": {"o%d" % k: {"__typename": t.capitalize()} if t else None for k, t in enumerate(kinds)}}
     if "projectV2(number" in q:
-        ours = v["login"] == "org" and v["number"] == 3 and "organization(" in q
-        return {"owner": {"projectV2": {"id": "PVT_3"} if ours else None}}
+        id_ = BOARDS.get(("organization" if "organization(" in q else "user", v["login"], v["number"]))
+        return {"owner": {"projectV2": id_ and {"id": id_}}}
     if "addProjectV2ItemById" in q:
-        n = int(v["content"].split("_")[1])
+        kind, _, n = v["content"].partition("_")
+        if kind != "I" or int(n) not in issues:
+            return "Could not resolve to a node with the global id of '%s'" % v["content"]
+        n = int(n)
+        if v["project"] != "PVT_3":
+            return {"addProjectV2ItemById": {"item": {"id": "PVTI_U%d" % n}}}
         if n not in [x[1] for x in board]:
             board.append(("PVTI_%d" % n, n))
         return {"addProjectV2ItemById": {"item": {"id": "PVTI_%d" % n}}}
@@ -138,7 +155,7 @@ def rest(method, path, q, b):
     """The status and the reply. A list is cut into pages by the caller; None: not known."""
     if path == "/graphql":
         d = graphql(b)
-        return d and (200, {"data": d})
+        return d and (200, {"data": None, "errors": [{"message": d}]} if isinstance(d, str) else {"data": d})
     if path == "/user":
         return 200, ME
     top = "/repos/" + REPO
@@ -281,6 +298,7 @@ class Forge(Web):
         q = dict(urllib.parse.parse_qsl(query))
         with lock:
             b = json.loads(body) if body else {}
+            note["body"] = b
             r = rest(self.command, urllib.parse.unquote(path), q, b)
             self.log(note if r else {**note, "unknown": True})
             code, v = r or (404, {"message": "Not Found"})
