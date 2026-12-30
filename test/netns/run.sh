@@ -456,6 +456,8 @@ row gw.tenant.limits INFO "not in this test yet (the per-tenant limits are in th
 # --- api.*: tenants and rules through the API (mode: managed)
 kill -9 "$GW_PID"; wait "$GW_PID" 2>/dev/null
 python3 "$here/managed.py" "$OUT" "$LOG" || fails=$((fails + 1))
+# --- api.approval.*: the signature that rules need
+python3 "$here/approvals.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- records.*: what the service records, read through the API and the CLI
 python3 "$here/records.py" "$OUT" "$LOG" || fails=$((fails + 1))
 
