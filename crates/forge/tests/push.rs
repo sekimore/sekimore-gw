@@ -351,7 +351,7 @@ fn history_of_the_forge_need_not_be_signed() {
     assert_eq!(j.finish(&mut Vec::new()), Ok(Verdict::Ask(q)));
     j.answer(q, Err("503 \x1b[31m".into()));
     let d = j.finish(&mut Vec::new()).unwrap_err();
-    assert_eq!(d.kind, "forge_silent");
+    assert_eq!(d.kind, "upstream_reply");
     assert!(!d.message.contains('\x1b'));
 }
 
@@ -624,7 +624,7 @@ fn an_unsigned_commit_cannot_hide_behind_a_difference() {
         j.feed(&thin, &mut out).unwrap();
         assert_eq!(j.finish(&mut out), Ok(Verdict::AskKinds(vec![main])));
         j.answer_kinds(&[main], a);
-        assert_eq!(j.finish(&mut out).unwrap_err().kind, "forge_silent");
+        assert_eq!(j.finish(&mut out).unwrap_err().kind, "upstream_reply");
         assert!(!complete(&out));
     }
 }

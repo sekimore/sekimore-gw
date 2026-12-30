@@ -69,6 +69,10 @@ fn permitted(o: &Op) -> (String, Vec<String>, Option<&'static str>) {
             all(list),
             Some("and release:publish to end a draft or for make_latest"),
         ),
+        Needs::Any(list) if o.extra == Extra::NewPull => (
+            all(list),
+            Some("and head has to be a branch that push of the repository permits"),
+        ),
         Needs::Any(list) => (all(list), None),
         Needs::Numbered(a) => (
             vec![format!("issue:{a}"), format!("pr:{a}")],
@@ -198,21 +202,37 @@ pub fn operations() -> Vec<Described> {
 }
 
 impl Described {
-    /// Whether these rules permit it on any repository or board at all. Which ones, and on what
-    /// terms, a call is told.
-    pub fn allowed(&self, forge: &Forge) -> bool {
-        let one = |p: &str| p == self.permission || self.or_permissions.iter().any(|o| o == p);
-        let in_repo = |want: &dyn Fn(&str) -> bool| {
+    /// Why these rules permit it on no repository or board at all; nothing if they do on one.
+    /// Which ones, and on what terms, a call is told.
+    pub fn refused(&self, forge: &Forge) -> Option<String> {
+        let in_repo = |want: &[&str]| {
             let mut all = forge.repos().iter().flat_map(|r| r.allowed());
-            all.any(|p| want(p.as_str()))
+            all.any(|p| want.contains(&p.as_str()))
+        };
+        let any: Vec<&str> = std::iter::once(&self.permission)
+            .chain(&self.or_permissions)
+            .map(String::as_str)
+            .collect();
+        let no = |what: &str, place: &str| {
+            Some(format!("the approved rules permit {what} on no {place}"))
         };
         if !self.permission.starts_with("project:") {
-            return in_repo(&one);
+            return match (in_repo(&any), any.len()) {
+                (true, _) => None,
+                (_, 1..=3) => no(&any.join(" or "), "repository"),
+                _ => no("any of this", "repository"),
+            };
         }
         let mut boards = forge.boards().iter().flat_map(|b| b.allowed());
-        let read = |p: &str| p == "issue:read" || p == "pr:read";
-        boards.any(|p| one(p.as_str()))
-            && (!self.args.iter().any(|a| a.name == "repo") || in_repo(&read))
+        if !boards.any(|p| any.contains(&p.as_str())) {
+            return no(&self.permission, "board");
+        }
+        // what goes on a board is read first
+        let read = ["issue:read", "pr:read"];
+        if self.args.iter().any(|a| a.name == "repo") && !in_repo(&read) {
+            return no(&read.join(" or "), "repository");
+        }
+        None
     }
 }
 
@@ -223,7 +243,7 @@ pub fn guide() -> String {
 Repositories and boards are given in full: repo is org/app, board is orgs/org/projects/3 or
 users/name/projects/3. `rules` says which ones there are and what is permitted on each.
 A refusal has a message that says what to do; sending the same again does not help. One of the kind
-forge_sign_in or no_credential needs the person. After maybe_done, look before you try again.
+upstream_sign_in or no_credential needs the person. After maybe_done, look before you try again.
 
 Lists come in pages: per_page up to 100, then page or after from the Link header. No Link: that was
 the last page. For project.list, project.fields and pr.threads: first, then after = endCursor.

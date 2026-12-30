@@ -22,7 +22,6 @@ use tokio::net::{TcpListener, TcpStream};
 const RULES: &str = "
 host: git.example
 api: api.example
-secret: forge
 log_hosts: [.logs.example]
 permissions:
   allow: [pr:read, pr:create, pr:merge, pr:comment, pr:comment_update, pr:comment_delete, pr:review, pr:close,

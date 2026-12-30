@@ -11,7 +11,7 @@ use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step};
 use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
 use serde_json::json;
 
-use crate::describe::{self, PROTOCOL_HEADER, Path};
+use crate::describe::{self, PROTOCOL, PROTOCOL_HEADER, Path};
 use crate::stream::timed;
 use crate::{Ask, collect, request, response, sign_in, status, status_of};
 
@@ -103,9 +103,21 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
     let own = Path::read(path);
     if own.is_some() {
         let named = head.headers.get_all(PROTOCOL_HEADER).iter().next();
-        if !describe::speaks(named.map(|v| v.to_str().unwrap_or_default())) {
-            let why = "this gateway speaks version 1 of the protocol";
-            return Err(no(StatusCode::BAD_REQUEST, "protocol", why));
+        let named = named.map(|v| v.to_str().unwrap_or_default());
+        if !describe::speaks(named) {
+            // what the zone wrote is shown only where it is a list of versions
+            let is_list = |n: &&str| {
+                (1..=40).contains(&n.len())
+                    && n.bytes().all(|b| b.is_ascii_digit() || b", ".contains(&b))
+            };
+            let named = match named.filter(is_list) {
+                Some(n) => format!("version {n}"),
+                None => "another one".into(),
+            };
+            let why = format!(
+                "the gateway speaks version {PROTOCOL} of its protocol with the zone, and this container {named}. Its files are from another version of the gateway: sending this again does not help. Ask the person to start the container anew, or to update the gateway"
+            );
+            return Err(no(StatusCode::BAD_REQUEST, "protocol", &why));
         }
         let (want, what) = match own {
             Some(Path::Call(_)) => (Method::POST, "an operation is a POST"),
@@ -181,7 +193,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                     let link = HeaderValue::from_str(&link).map_err(|_| {
                         no(
                             StatusCode::BAD_GATEWAY,
-                            "forge_reply",
+                            "upstream_reply",
                             "the next page has no address",
                         )
                     })?;
@@ -200,7 +212,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
             let why = format!(
                 "the forge's reply cannot be read: {why}. A list can be had in parts (per_page, first)"
             );
-            lost(writing, no(StatusCode::BAD_GATEWAY, "forge_reply", &why))
+            lost(writing, no(StatusCode::BAD_GATEWAY, "upstream_reply", &why))
         })?;
         let len = body.len();
         let read = move || {
@@ -261,8 +273,7 @@ pub async fn send(
     let body = full(body.unwrap_or_default().into());
     let r = request(method, &q.target, &h, body)
         .map_err(|_| bad("the request cannot be sent on".into()))?;
-    let secret = ask.relay.secret.clone();
-    let auth = Auth::Bearer { secret };
     let about = (subject, Some(q.owner.as_str()));
-    ask.send(operation, &ask.relay.api, auth, about, r).await
+    ask.send(operation, &ask.relay.api, Auth::Bearer, about, r)
+        .await
 }

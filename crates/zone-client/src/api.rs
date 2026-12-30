@@ -230,8 +230,8 @@ const REFUSALS: [&str; 14] = [
     "masked_value",
 ];
 
-/// The kinds of what the forge itself said. A gateway of before the rename says `forge`.
-const UPSTREAM: [&str; 2] = ["upstream", "forge"];
+/// The kind of what the forge itself said.
+const UPSTREAM: &str = "upstream";
 
 fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Answer, Fail> {
     if (200..300).contains(&status) {
@@ -245,7 +245,7 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
     let message = v["message"].as_str().or(v["errors"][0]["message"].as_str());
     // what the forge said has the kind `upstream`, or none from an older service
     let kind = v["kind"].as_str();
-    let mut why = match (message, kind.filter(|k| !UPSTREAM.contains(k))) {
+    let mut why = match (message, kind.filter(|k| *k != UPSTREAM)) {
         (Some(m), Some(_)) => m.to_string(),
         (Some(m), None) => {
             let mut why = format!("HTTP {status}: {m}");
@@ -274,7 +274,7 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
         why,
         status,
         refused: status == 403 && kind.is_some_and(|k| REFUSALS.contains(&k)),
-        unsure: status >= 500 && kind.is_none_or(|k| UPSTREAM.contains(&k)),
+        unsure: status >= 500 && kind.is_none_or(|k| k == UPSTREAM),
         other_version: matches!(kind, Some("no_operation" | "protocol")),
     })
 }
@@ -501,7 +501,6 @@ mod tests {
             (403, "not_own_comment", true),
             (403, "", false),
             (403, "upstream", false),
-            (403, "forge", false),
             (403, "no_credential", false),
             (403, "of_a_newer_gateway", false),
             (404, "no_ref", false),

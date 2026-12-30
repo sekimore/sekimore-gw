@@ -9,7 +9,7 @@ use sekimore_gw_forge::rules::{Mode, Signing};
 use serde_json::{Map, Value, json};
 
 /// The only version there is.
-const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 1;
 /// The header a client may name its versions in.
 pub const PROTOCOL_HEADER: &str = "sekimore-protocol";
 const NAME: &str = "github";
@@ -107,7 +107,7 @@ fn command(o: &Described, relay: &Relay) -> Value {
         "requires": requires,
         "reply": o.reply,
         "args": args,
-        "allowed": o.allowed(&relay.forge),
+        "allowed": true,
     });
     if !o.or_permissions.is_empty() {
         v["or_permissions"] = json!(o.or_permissions);
@@ -115,12 +115,8 @@ fn command(o: &Described, relay: &Relay) -> Value {
     if let Some(note) = o.permission_note {
         v["permission_note"] = note.into();
     }
-    if v["allowed"] == false {
-        let what = match o.permission.starts_with("project:") {
-            true => "board",
-            false => "repository",
-        };
-        let why = format!("the approved rules permit it on no {what}");
+    if let Some(why) = o.refused(&relay.forge) {
+        v["allowed"] = false.into();
         v["why"] = why.into();
     }
     v
