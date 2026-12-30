@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sekimore_gw_config::Tenant;
-use sekimore_gw_config::secrets::Binding;
+use sekimore_gw_config::secrets::{As, Binding};
 use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet};
 use sekimore_gw_dns::answer::{self, Plan};
 use sekimore_gw_dns::cache::Cache;
@@ -83,6 +83,31 @@ impl TenantRules {
     pub fn forge(&self, name: &str) -> Option<&Arc<Relay>> {
         self.forges.iter().find(|f| f.host == name || f.api == name)
     }
+
+    /// What judges the requests to `name`: at a host of a forge its handler, whatever else the
+    /// rules say.
+    pub fn handler(&self, name: &str) -> Option<HandlerKind> {
+        match self.forge(name) {
+            Some(_) => Some(HandlerKind::Forge),
+            None => self.handlers.get(name).copied(),
+        }
+    }
+
+    /// The same for a connection that is allowed; an error where a secret is for the name and
+    /// what would have to judge its requests is not there.
+    pub(crate) fn judged_by(&self, name: &str) -> Result<Option<HandlerKind>, String> {
+        let kind = self.handler(name);
+        let bad = match self.secrets.for_host(name) {
+            None => false,
+            Some(b) => {
+                kind.is_none() || (b.r#as == As::Forge) != (kind == Some(HandlerKind::Forge))
+            }
+        };
+        match bad {
+            true => Err(format!("{name} has a secret and not the handler for it")),
+            false => Ok(kind),
+        }
+    }
 }
 
 /// Why there is no connection.
@@ -129,7 +154,7 @@ pub enum InForce {
 impl InForce {
     fn handler(&self, name: &str) -> Option<HandlerKind> {
         match self {
-            InForce::Rules(r) => r.handlers.get(name).copied(),
+            InForce::Rules(r) => r.handler(name),
             _ => None,
         }
     }
@@ -446,8 +471,7 @@ impl Runtime {
 
     /// New rules; open connections they no longer allow are closed. False once stopped.
     ///
-    /// The hosts of a forge get its handler here, whoever made the rules: with any other one, or
-    /// none, a request would pass unjudged.
+    /// The hosts of a forge are put among the names with a handler here, for all who read those.
     pub fn set_rules(&self, mut r: TenantRules) -> bool {
         let hosts = r.forges.iter().flat_map(|f| [&f.host, &f.api]);
         let forges = hosts.map(|h| (h.clone(), HandlerKind::Forge));
@@ -846,7 +870,10 @@ impl Runtime {
         };
         let handler = match kind {
             Kind::NamedTcp => None,
-            Kind::Tls | Kind::Http => rules.handlers.get(&name).copied(),
+            Kind::Tls | Kind::Http => match rules.judged_by(&name) {
+                Ok(h) => h,
+                Err(why) => return deny(&mut rec, &why),
+            },
         };
         // rules and refused addresses may have changed while the name was read and resolved, or
         // while connecting; both ways of passing ask again at each change
