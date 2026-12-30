@@ -181,7 +181,10 @@ impl Binding {
     pub(crate) fn line(&self, trusted: bool) -> String {
         let zone = if trusted { "trusted" } else { "sandbox" };
         let what = match self.r#as {
-            As::Forge => "for what `forges` permits there".to_string(),
+            As::Forge => format!(
+                "by itself {} reaches every repository and project its owner can reach; the gateway holds the zone to what `forges` permits",
+                self.name
+            ),
             _ => format!("reads everything that {} can read", self.name),
         };
         format!(
@@ -327,7 +330,7 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(
             lines[1],
-            "gh -> api.github.com as forge, for what `forges` permits there (sandbox)"
+            "gh -> api.github.com as forge, by itself gh reaches every repository and project its owner can reach; the gateway holds the zone to what `forges` permits (sandbox)"
         );
         for (host, way, why) in [
             ("github.com", "bearer", "write as: forge"),

@@ -376,8 +376,9 @@ secrets:
 - **A host with a secret gets the handler `read-only`**: the zone can read everything there that the
   secret can read, and write nothing. The line a person approves says so. The zone needs the tenant's
   CA for it (see above).
-- **A forge's token needs `as: forge`**: it reads every private repository of its owner, so it is added only
-  to what the handler of that forge sends for a permitted operation. It goes to the git and API hosts in
+- **A forge's token needs `as: forge`.** By itself it reaches every repository and project its owner can
+  reach, not only those in `forges`. It is the gateway that holds the zone to the rules: it adds the token
+  only to what the handler of that forge sends for a permitted operation. The line a person approves says so. It goes to the git and API hosts in
   `forges`, never to `log_hosts` or a name below them, and redirects are not followed. The hosts of GitHub
   are refused in any other way. Another forge that is not in `forges` is not recognized: do not put a
   token for one here. (`forges` is refused in this version until its handler is wired in.)
