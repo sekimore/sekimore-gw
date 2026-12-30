@@ -243,7 +243,7 @@ fn no_answer(e: io::Error, limit: Duration) -> String {
             limit.as_secs()
         ),
         _ => format!(
-            "the gateway ended the connection ({e}): signing was turned off just now, or it stopped"
+            "the gateway ended the connection ({e}): commits are not signed in this zone (any more), or it stopped. If the zone's files were taken from another zone, get this zone's bundle again"
         ),
     }
 }

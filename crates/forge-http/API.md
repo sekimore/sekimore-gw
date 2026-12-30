@@ -218,7 +218,8 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 404 | `no_ref` | `ci.runs`: no branch, tag or commit has the name in `ref` |
 | 4xx, 5xx | `upstream` | The forge refuses it, or fails at something that changes nothing |
 | 429 | `rate_limited` | The forge takes no more for now. `retry_after` has the seconds, if it says so |
-| 403 | `upstream_sign_in`, `no_credential` | The person has to sign in, or the approved rules have no secret for the forge: the message says which. Sending it again does not help until then: ask them |
+| 403 | `upstream_sign_in`, `no_credential` | There is no credential that works: the person has to sign in, the approved rules have no secret for the forge, or the person's host gives none for another reason. The message says which, with the command to type if it is known. Ask the person |
+| 503 | `no_answer` | The person's host does not answer when it is asked for the credential. Nothing was sent, and nothing is known about the sign-in: try again in a minute, then ask the person to look at the host |
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
 | 403 | `host_not_allowed` | The log is at a host that is not in `log_hosts` |
 | 503 | `busy` | The gateway has too much to do for all zones together. Nothing was sent: try again later |

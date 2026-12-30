@@ -61,6 +61,11 @@ pub trait Upstream: Send + Sync {
     /// stays without its end.
     fn send(&self, r: Outgoing) -> Sending<'_>;
 
+    /// What the credential for this host is called in the rules, for a text that says how to sign in.
+    fn credential(&self, _host: &str) -> Option<String> {
+        None
+    }
+
     /// Masks the credentials in a text the handler wrote. A response of `send` is masked already.
     fn mask(&self, text: &mut Vec<u8>);
 }
@@ -83,7 +88,7 @@ pub struct Outgoing {
 }
 
 /// How the gateway writes the credential into `Authorization`.
-/// Which one it is follows from the host and the owner; a handler has neither name nor value.
+/// Which one it is follows from the host and the owner; a handler never has its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Auth {
     None,
@@ -93,8 +98,16 @@ pub enum Auth {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendError {
-    /// Nothing was sent: there is no such credential, or it is not for this host
-    NoCredential(String),
+    /// Nothing was sent: the person's host gives no credential. `hint` is what it says the person
+    /// can do, one line of plain text
+    NoCredential {
+        why: String,
+        hint: Option<String>,
+    },
+    /// Nothing was sent: the person's host does not answer now, whether there is one or not
+    NoAnswer(String),
+    /// Nothing was sent: something is wrong in the gateway itself
+    NotSent(String),
     /// Nothing was sent: the rules have no credential for this host, whoever signs in
     NotInRules(String),
     Failed(String),
@@ -102,8 +115,11 @@ pub enum SendError {
 
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (SendError::NoCredential(why) | SendError::NotInRules(why) | SendError::Failed(why)) =
-            self;
+        let (SendError::NoCredential { why, .. }
+        | SendError::NoAnswer(why)
+        | SendError::NotSent(why)
+        | SendError::NotInRules(why)
+        | SendError::Failed(why)) = self;
         f.write_str(why)
     }
 }

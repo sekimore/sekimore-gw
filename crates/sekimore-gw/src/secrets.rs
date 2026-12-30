@@ -18,7 +18,7 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use sekimore_gw_config::secrets::{As, Binding};
 use zeroize::Zeroizing;
 
-use crate::events::{Events, No, Question};
+use crate::events::{By, Events, No, Question};
 use crate::log::info;
 use crate::scan::Scan;
 
@@ -183,7 +183,7 @@ struct Slot {
 struct SlotState {
     kept: Option<Arc<Known>>,
     /// Until when not to ask again, and why there is none
-    failed: Option<(Instant, String)>,
+    failed: Option<(Instant, No)>,
     /// The last time a 401 made the gateway let go of a value
     rejected: Option<Instant>,
     /// Whether the next question is because of that
@@ -197,7 +197,7 @@ impl Slot {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn known(&self) -> Option<Result<Arc<Known>, String>> {
+    fn known(&self) -> Option<Result<Arc<Known>, No>> {
         let s = self.lock();
         if let Some(k) = &s.kept {
             return Some(Ok(k.clone()));
@@ -251,9 +251,9 @@ impl Secrets {
         q: Question,
         events: Arc<Events>,
         withdrawn: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<Arc<Known>, String> {
+    ) -> Result<Arc<Known>, No> {
         let Some(slot) = self.slots.get(&q.name).cloned() else {
-            return Err("not in the rules".into());
+            return Err("not in the rules".to_string().into());
         };
         if let Some(k) = slot.known() {
             return k;
@@ -302,16 +302,19 @@ impl Secrets {
                         Ok(k)
                     }
                     Err(no) => {
-                        let pause = if no.said { NONE_PAUSE } else { ASK_PAUSE };
-                        s.failed = Some((Instant::now() + pause, no.why.clone()));
-                        Err(no.why)
+                        let pause = match no.by {
+                            By::Host(_) => NONE_PAUSE,
+                            _ => ASK_PAUSE,
+                        };
+                        s.failed = Some((Instant::now() + pause, no.clone()));
+                        Err(no)
                     }
                 };
             }
-            Err("it changes on the host all the time".into())
+            Err("it changes on the host all the time".to_string().into())
         };
         let done = tokio::spawn(asking).await;
-        done.unwrap_or_else(|_| Err("asking the host failed".into()))
+        done.unwrap_or_else(|_| Err("asking the host failed".to_string().into()))
     }
 
     /// The server said 401 to this value: the next request asks for it again, but not each time.

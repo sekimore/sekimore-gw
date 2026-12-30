@@ -14,7 +14,7 @@ use serde_json::{Map, json};
 
 use crate::describe::{self, PROTOCOL, PROTOCOL_HEADER, Path};
 use crate::stream::kept;
-use crate::{Ask, Unread, collect, no_credential, request, response, status, status_of};
+use crate::{Ask, Unread, collect, request, response, sign_in_again, status, status_of, unsent};
 
 /// What the zone sends in one call.
 const MAX_BODY: usize = 1 << 20;
@@ -49,12 +49,8 @@ fn denied(d: Denied) -> Refusal {
 }
 
 fn failed(ask: &Ask, e: &SendError) -> Refusal {
-    match e {
-        SendError::NoCredential(_) | SendError::NotInRules(_) => {
-            no(status_of(e), "no_credential", &no_credential(&ask.relay, e))
-        }
-        SendError::Failed(why) => no(status_of(e), "failed", why),
-    }
+    let (kind, says) = unsent(&ask.relay, e).unwrap_or_else(|| ("failed", e.to_string()));
+    no(status_of(e), kind, &says)
 }
 
 pub async fn judge(
@@ -241,8 +237,9 @@ async fn call(
         };
         let (head, body) = reply
             .map_err(|e| match e {
-                SendError::NoCredential(_) | SendError::NotInRules(_) => failed(ask, &e),
-                e => lost(writing, failed(ask, &e)),
+                SendError::Failed(_) => lost(writing, failed(ask, &e)),
+                // nothing was sent
+                e => failed(ask, &e),
             })?
             .into_parts();
         let most = if is_log { MAX_LOG } else { MAX_REPLY };
@@ -283,7 +280,12 @@ async fn call(
         });
         let (back, next) = next.map_err(|d| lost(writing, denied(d)))?;
         exchange = back;
-        step = next.map_err(denied)?;
+        step = next.map_err(|mut d| {
+            if d.kind == "upstream_sign_in" {
+                d.message = sign_in_again(ask, &ask.relay.api);
+            }
+            denied(d)
+        })?;
     }
 }
 

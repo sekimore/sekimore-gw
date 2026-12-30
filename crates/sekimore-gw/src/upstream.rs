@@ -21,6 +21,7 @@ use sekimore_gw_forge::relay::Relay;
 use sekimore_gw_handler::{Auth, Body, BoxError, Outgoing, SendError, Sending, Upstream};
 use tokio::task::JoinSet;
 
+use crate::events::{By, No};
 use crate::record::{Requests, Sending as Record};
 use crate::secrets::Known;
 use crate::tenant::{Runtime, TenantRules, read};
@@ -128,10 +129,15 @@ fn failed(why: String) -> Not {
     }
 }
 
-fn no_credential(why: String) -> Not {
+fn no_value(name: &str, no: No) -> Not {
+    let why = format!("secret {name}: {}", no.why);
     Not {
         full: why.clone(),
-        error: SendError::NoCredential(why),
+        error: match no.by {
+            By::Host(hint) => SendError::NoCredential { why, hint },
+            By::Silence => SendError::NoAnswer(why),
+            By::Gateway => SendError::NotSent(why),
+        },
     }
 }
 
@@ -173,7 +179,7 @@ impl Own {
                 rec.end(None, 0, 0, Some(&why));
                 return Err(match o.auth {
                     Auth::None => SendError::Failed(why),
-                    _ => SendError::NoCredential(why),
+                    _ => SendError::NotInRules(why),
                 });
             }
         };
@@ -233,7 +239,7 @@ impl Own {
             }
             (auth, Some(b)) => {
                 let value = self.rt.secret(rules, &b.name).await;
-                let value = value.map_err(|e| no_credential(format!("secret {}: {e}", b.name)))?;
+                let value = value.map_err(|no| no_value(&b.name, no))?;
                 let how = match auth {
                     Auth::Basic { user } => As::Basic(user.into()),
                     _ => As::Bearer,
@@ -314,6 +320,11 @@ impl Own {
 impl Upstream for Own {
     fn send(&self, o: Outgoing) -> Sending<'_> {
         Box::pin(self.go(o))
+    }
+
+    fn credential(&self, host: &str) -> Option<String> {
+        let rules = self.rt.rules();
+        rules.secrets.for_host(host).map(|b| b.name.clone())
     }
 
     fn mask(&self, text: &mut Vec<u8>) {
@@ -962,8 +973,7 @@ mod tests {
             ("sub.git.example", GIT),
         ] {
             let e = own.send(out(host, auth, "/", empty())).await.unwrap_err();
-            let no =
-                SendError::NoCredential(format!("{host} is no host of the forge in the rules"));
+            let no = SendError::NotInRules(format!("{host} is no host of the forge in the rules"));
             assert_eq!(e, no);
         }
         let e = own
@@ -973,7 +983,7 @@ mod tests {
         // without a forge in the rules a handler has nowhere to go
         s.rt.set_rules(rules("allow_domains: [git.example]"));
         let e = s.own().send(out("git.example", GIT, "/", empty())).await;
-        assert!(matches!(e, Err(SendError::NoCredential(_))));
+        assert!(matches!(e, Err(SendError::NotInRules(_))));
         // and what was judged under the rules before is not sent
         let e = own.send(out("git.example", GIT, "/", empty())).await;
         assert!(e.unwrap_err().to_string().contains("rules changed"));
@@ -990,7 +1000,7 @@ mod tests {
     async fn without_a_value_nothing_is_sent() {
         let s = stage("none", RULES, &[None]).await;
         let e = s.own().send(out("git.example", GIT, "/", empty())).await;
-        let SendError::NoCredential(why) = e.unwrap_err() else {
+        let SendError::NoCredential { why, hint: None } = e.unwrap_err() else {
             panic!()
         };
         assert_eq!(why, "secret forge: not set on the host");

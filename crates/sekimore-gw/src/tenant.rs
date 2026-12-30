@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout};
 use tokio_rustls::rustls::ClientConfig;
 
-use crate::events::{Events, Question as Ask};
+use crate::events::{Events, No, Question as Ask};
 use crate::log::{info, warning};
 use crate::login::Logins;
 use crate::record::{self, Conn, Question};
@@ -378,7 +378,7 @@ impl Runtime {
         &self,
         rules: &Arc<TenantRules>,
         name: &str,
-    ) -> Result<Arc<Known>, String> {
+    ) -> Result<Arc<Known>, No> {
         let memory = self.shared.memory.ready();
         memory.map_err(|e| format!("this gateway cannot keep secrets: {e}"))?;
         let ask = Ask {
@@ -401,7 +401,7 @@ impl Runtime {
             .get(ask, self.shared.events.clone(), withdrawn)
             .await?;
         if !self.rules.borrow().are(rules) {
-            return Err("the rules changed meanwhile".into());
+            return Err("the rules changed meanwhile".to_string().into());
         }
         Ok(value)
     }

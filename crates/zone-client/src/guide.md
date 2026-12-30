@@ -56,5 +56,8 @@ Where `whoami` shows `tags`, a tag that fits may be pushed. The tag goes first, 
   cannot be verified: the gateway was started anew and this container has its old files. Tell the
   person that the gateway's files have to be put into the container again. Do not turn off the check
   of certificates. After that, start programs again that were running: some keep the old one.
-- "sign in": the person's sign-in is missing or has ended.
+- "sign in", or "gives no credential": the person's sign-in is missing or has ended. The message has what
+  the person can do on the host. It is for them to type, not for you.
+- "does not answer when it is asked for the credential": the person may well be signed in. Try it again in
+  a minute, then ask them to look at the host.
 - `services.json` is missing, or a name cannot be found: the approved rules have no service here.

@@ -30,6 +30,7 @@ use http::header::{CONTENT_TYPE, HOST};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use sekimore_gw_forge::Denied;
+use sekimore_gw_forge::api::ASK;
 use sekimore_gw_forge::relay::Relay;
 use sekimore_gw_handler::{
     self as handler, Auth, Body, Handler, Judging, Outgoing, Refusal, SendError, Upstream, Verdict,
@@ -250,25 +251,54 @@ fn status(d: &Denied) -> StatusCode {
     }
 }
 
-/// Nothing was sent, because there is no credential: what the person can do about it. What the
-/// gateway knows of the reason besides is for the record.
-fn no_credential(relay: &Relay, e: &SendError) -> String {
+/// Nothing was sent: the kind of the refusal, and what the person can do about it. None: it failed on
+/// the way. What the gateway knows of the reason besides is for the record.
+fn unsent(relay: &Relay, e: &SendError) -> Option<(&'static str, String)> {
     let host = &relay.host;
-    match e {
-        SendError::NotInRules(_) => format!(
-            "the approved rules have no secret for {host}, so nothing was sent, and signing in does not help. The person has to name one in `secrets` of the project's config.yml and approve that (with `mode: standalone` the gateway has no secrets). {}",
-            sekimore_gw_forge::api::ASK
+    Some(match e {
+        SendError::NotInRules(_) => (
+            "no_credential",
+            format!(
+                "the approved rules have no secret for {host}, so nothing was sent, and signing in does not help. The person has to name one in `secrets` of the project's config.yml and approve that (with `mode: standalone` the gateway has no secrets). {ASK}"
+            ),
         ),
-        _ => format!(
-            "the person has to sign in to {host} first. {}",
-            sekimore_gw_forge::api::ASK
+        SendError::NoCredential { hint: None, .. } => (
+            "no_credential",
+            format!("the person has to sign in to {host} first, on the host. {ASK}"),
         ),
-    }
+        // it can be anything the person has to do or to wait for
+        SendError::NoCredential { hint: Some(h), .. } => (
+            "no_credential",
+            format!(
+                "nothing was sent, as the person's machine (the host) gives no credential for {host}. Tell the person what it says: {h}"
+            ),
+        ),
+        SendError::NoAnswer(_) => (
+            "no_answer",
+            format!(
+                "nothing was sent, as the person's machine (the host) does not answer when it is asked for the credential for {host}. This does not mean that nobody is signed in. Try it again in a minute. If it stays so, ask the person to look at `sekimore-vm status` on the host"
+            ),
+        ),
+        SendError::NotSent(why) => ("failed", format!("nothing was sent: {why}")),
+        SendError::Failed(_) => return None,
+    })
+}
+
+/// The forge says 401 to the credential.
+fn sign_in_again(ask: &Ask, host: &str) -> String {
+    let how = match ask.up.credential(host) {
+        Some(name) => format!("on the host, run sekimore-vm login {name}"),
+        None => "on the host".into(),
+    };
+    format!(
+        "{host} does not accept the person's credential any more. The person has to sign in again: {how}. {ASK}"
+    )
 }
 
 fn status_of(e: &SendError) -> StatusCode {
     match e {
-        SendError::NoCredential(_) | SendError::NotInRules(_) => StatusCode::FORBIDDEN,
-        SendError::Failed(_) => StatusCode::BAD_GATEWAY,
+        SendError::NoCredential { .. } | SendError::NotInRules(_) => StatusCode::FORBIDDEN,
+        SendError::NoAnswer(_) => StatusCode::SERVICE_UNAVAILABLE,
+        SendError::NotSent(_) | SendError::Failed(_) => StatusCode::BAD_GATEWAY,
     }
 }

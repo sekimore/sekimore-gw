@@ -65,6 +65,7 @@ class Host:
 
     def __init__(self):
         self.asked = []
+        self.no = None  # what it says instead of the token
         self.s = socket.socket(socket.AF_UNIX)
         self.s.connect(SOCK)
         self.s.sendall(b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -74,12 +75,16 @@ class Host:
         self.f.readline()
         threading.Thread(target=self.run, daemon=True).start()
 
+    def close(self):
+        self.s.shutdown(socket.SHUT_RDWR)
+        time.sleep(0.5)
+
     def run(self):
         for line in self.f:
             e = json.loads(line)
             if e["event"] == "secret":
                 self.asked.append((e["tenant"], e["name"]))
-                api("POST", "/v1/events/%s/answer" % e["id"], {"tenant": e["tenant"], "name": e["name"], "value_base64": b64(TOKEN)})
+                api("POST", "/v1/events/%s/answer" % e["id"], {"tenant": e["tenant"], "name": e["name"], **(self.no or {"value_base64": b64(TOKEN)})})
 
 
 HOSTS = "allow_domains: [%s, %s]\n" % (GITS, API)
@@ -142,7 +147,7 @@ c.done("a person is shown where the credential goes and that the hosts are judge
 # --- forge.git
 c = Checks("forge.git")
 p = zone("git", "clone", "-q", "https://%s/org/app.git" % GITS, D + "/work")
-c("without the host", (p[0] != 0, "has to sign in to " + GITS in p[2]), (True, True))
+c("without the host", (p[0] != 0, "does not answer when it is asked for the credential for " + GITS in p[2]), (True, True))
 c("nothing sent", reached(), [])
 host = Host()
 api("POST", "/v1/secrets/github/forget")  # nobody was there a moment ago: ask again at once
@@ -216,6 +221,38 @@ c("is told as that", p[0] != 0 and "signing in does not help" in p[2] or p, True
 c("applied again", apply("a", HOSTS + FORGE + SECRET)[0], 200)
 c("works again", curl("https://%s/repos/org/app/pulls" % API)[0], "200")
 c.done("a call the rules do not permit, other repositories, raw GraphQL, paths with dots, other methods and hosts, no TLS: refused, and the forge sees nothing of it; with one host cut by the ceiling the other is closed as well")
+
+# --- forge.unsigned: what git and the command say when there is no credential
+c = Checks("forge.unsigned")
+LOGIN = "on the host, run sekimore-vm login github"
+SAYS_NO = "gives no credential for %s. Tell the person what it says: " % GITS
+SILENT = "does not answer when it is asked for the credential for %s. This does not mean that nobody is signed in" % GITS
+
+
+def both_say(what, text, *not_):
+    """Asked anew: what a clone and a list of the pull requests print."""
+    api("POST", "/v1/secrets/github/forget")
+    n = len(reached())
+    for how, p in (("git", zone("git", "clone", "-q", "https://%s/org/app.git" % GITS, D + "/no")), ("the command", gh("pr", "list"))):
+        c("%s: %s" % (what, how), p[0] != 0 and text in p[2] and not [x for x in not_ + ("\x1b", "\u202e") if x in p[2]] or p, True)
+    return len(reached()) - n
+
+
+host.close()
+c("sent", both_say("the host stopped", SILENT, "sign in", "login"), 0)
+host = Host()
+for what, hint, text in [("never signed in, or logged out", LOGIN, SAYS_NO + LOGIN), ("no hint", None, "has to sign in to %s first, on the host" % GITS),
+                         ("a hint with escapes", "run\x1b[31m\r\nthis \u202enow" + "x" * 300, SAYS_NO + "run [31m this nowx"),
+                         ("cannot be read there", "the host cannot read it", SAYS_NO + "the host cannot read it")]:
+    host.no = {"missing": True, **({"hint": hint} if hint else {})}
+    c("sent", both_say(what, text), 0)
+host.no = None
+open(D + "/revoked", "w").close()
+both_say("revoked", "does not accept the person's credential any more. The person has to sign in again: " + LOGIN)
+os.unlink(D + "/revoked")
+api("POST", "/v1/secrets/github/forget")
+c("and works again", gh("pr", "list")[0], 0)
+c.done("a clone and `sekimore github pr list`: the host does not answer, and nobody is told to sign in; the host's hint in one line, without escapes; no hint; the forge takes the credential no more: the command to type")
 
 # --- forge.token
 c = Checks("forge.token")
