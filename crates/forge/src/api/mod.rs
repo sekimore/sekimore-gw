@@ -26,6 +26,7 @@ mod graphql;
 mod ops;
 mod own;
 mod redact;
+pub mod size;
 mod tasks;
 
 use std::sync::Arc;

@@ -236,7 +236,6 @@ struct World {
     forge: Arc<Forge>,
     handler: Arc<ForgeHandler>,
     /// Of other zones
-    others: [Arc<ForgeHandler>; 2],
     url: String,
 }
 
@@ -268,7 +267,6 @@ impl World {
         let relay = Arc::new(Relay::new(&doc).unwrap());
         let room = Room::new(room);
         let handler = Arc::new(ForgeHandler::new(relay.clone(), room.clone()));
-        let others = [0; 2].map(|_| Arc::new(ForgeHandler::new(relay.clone(), room.clone())));
         // the gateway's part: here without TLS, so git knows the host by another name
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -299,7 +297,6 @@ impl World {
             dir,
             forge,
             handler,
-            others,
             url,
         };
         ok(git(&w.forge.root)
@@ -558,13 +555,13 @@ async fn a_push_for_which_there_is_no_room_is_told_to_come_again() {
     }
     w.run("work", &["add", "."]).await;
     w.run("work", &["commit", "-q", "-S", "-m", "many"]).await;
-    // 192 MiB for all: a push begins with 68, and these leave 80
+    // 64 MiB for this zone: eight of these leave less than the push comes to
     let mut kept = Vec::new();
-    for i in 0..16 {
+    for _ in 0..8 {
         let r = Request::get("/repos/org/app/pulls").header("host", "api.example");
         let r = r.body(full(Bytes::new())).unwrap();
         let up = Arc::new(Up(w.forge.clone()));
-        let (r, why) = done(w.others[i % 2].judge(r, up).await);
+        let (r, why) = done(w.handler.judge(r, up).await);
         assert_eq!(why, None);
         kept.push(r);
     }
