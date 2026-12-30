@@ -560,10 +560,11 @@ async fn tell(
         )),
         (d, _) => d,
     };
-    if let Err(why) = &done
-        && turn.replaced.is_terminated()
-    {
-        let _ = line(json!({"event": "failed", "why": why})).await;
+    match &done {
+        Err(why) if turn.replaced.is_terminated() => {
+            let _ = line(json!({"event": "failed", "why": why})).await;
+        }
+        _ => {}
     }
     let _ = w.into_inner().shutdown().await;
     done
@@ -862,9 +863,10 @@ mod tests {
         let client = async {
             let mut lines = BufReader::new(mine).lines();
             let mut got = Vec::new();
-            while got.len() < leave
-                && let Ok(Some(l)) = lines.next_line().await
-            {
+            while got.len() < leave {
+                let Ok(Some(l)) = lines.next_line().await else {
+                    break;
+                };
                 got.extend(serde_json::from_str::<Value>(&l).ok());
             }
             got
