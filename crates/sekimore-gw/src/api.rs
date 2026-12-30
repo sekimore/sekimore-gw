@@ -239,11 +239,13 @@ fn ca(state: &State, name: &str) -> Result<Value, Refused> {
 
 fn bundle(state: &State, name: &str) -> Result<Value, Refused> {
     let (rt, pem) = with_ca(state, name)?;
+    let program = bundle::program().map_err(|e| Refused(500, e))?;
     let r = rt.rules();
     Ok(bundle::of(
         name,
         rt.instance.as_deref(),
         &pem,
+        &program,
         &r.set,
         &r.handlers,
     ))
@@ -290,6 +292,8 @@ fn status(state: &State) -> Value {
         "tenants": {"total": ts.len(), "up": up, "stopped": stopped, "failed": failed},
         "approval_keys": keys,
         "records": records,
+        // whether the host has given a way to the agent of the person
+        "signing": {"agent": state.shared.signer.is_there()},
         "last_reload": reload.map(|(at, r)| json!({"at_unix": at, "ok": r.is_ok(), "error": r.err()})),
     })
 }
@@ -373,6 +377,10 @@ async fn row(t: &TenantState) -> Value {
         TenantState::Failed(c, _, _) => Some(&c.domain_handlers),
         _ => in_force.as_ref().map(|r| &r.handlers),
     };
+    let git_signing = match t {
+        TenantState::Failed(c, _, _) => c.git_signing,
+        _ => in_force.as_ref().and_then(|r| r.git_signing),
+    };
     let handlers: serde_json::Map<_, _> = handlers
         .into_iter()
         .flatten()
@@ -406,6 +414,7 @@ async fn row(t: &TenantState) -> Value {
         "allow_domains": names,
         "allow_tcp": tcp,
         "domain_handlers": handlers,
+        "git_signing": git_signing.map(|k| k.to_string()),
         "guard": guard,
     })
 }

@@ -97,7 +97,14 @@ fn lines(relays: &[Arc<Relay>]) -> Lines {
     for r in relays {
         let h = &r.host;
         let mut add = |s: String, d: Does| out.insert((format!("{h} {s}"), d));
-        add(format!("api {}", r.api), Does::Names);
+        add(JUDGED.into(), Does::Restricts);
+        add(
+            match h.as_str() {
+                "github.com" => format!("api {}", r.api),
+                _ => format!("api {}: the credential goes to {h} and {}", r.api, r.api),
+            },
+            Does::Names,
+        );
         for p in r.log_hosts.patterns() {
             add(format!("log_hosts {p}"), Does::Grants);
         }
@@ -116,7 +123,23 @@ fn lines(relays: &[Arc<Relay>]) -> Lines {
 }
 
 const WRITE: &str = "git-push";
-const ANY_BASE: &str = "bases (any)";
+/// As a pattern cannot be written, so that none looks like it.
+const ANY_BASE: &str = "bases: any";
+const ANY_SIGNER: &str = "signers: any key, and a PGP signature is not verified";
+/// Without it a host that is allowed passes as any other does.
+const JUDGED: &str = "judged by these rules";
+
+/// A pattern as it is shown: nothing that changes how the rest reads.
+fn shown(p: &str) -> String {
+    let mut out = String::new();
+    for c in p.chars() {
+        match c.is_ascii_graphic() || c.is_alphanumeric() {
+            true => out.push(c),
+            false => out.extend(c.escape_unicode()),
+        }
+    }
+    out
+}
 
 fn of_repo(r: &Repo) -> Vec<(String, Does)> {
     use Does::{Grants, Restricts};
@@ -127,7 +150,7 @@ fn of_repo(r: &Repo) -> Vec<(String, Does)> {
     }
     out.push((WRITE.into(), Grants));
     let each = |what: &'static str, list: &[String]| -> Vec<(String, Does)> {
-        let line = |p: &String| (format!("{what} {p}"), Grants);
+        let line = |p: &String| (format!("{what} {}", shown(p)), Grants);
         list.iter().map(line).collect()
     };
     out.extend(each("push", &r.push));
@@ -154,7 +177,7 @@ fn of_repo(r: &Repo) -> Vec<(String, Does)> {
     }
     out.extend(r.signers.names().map(|k| (format!("signers {k}"), Grants)));
     if r.signers.is_empty() {
-        out.push(("signers (any)".into(), Grants));
+        out.push((ANY_SIGNER.into(), Grants));
     }
     out
 }
@@ -163,7 +186,16 @@ fn of_repo(r: &Repo) -> Vec<(String, Does)> {
 ///
 /// An added line of what is permitted counts as opening even where another pattern covers it
 /// already: what is shown to a person may be too careful and never too little.
-pub fn changes(old: &[Arc<Relay>], new: &[Arc<Relay>]) -> (Vec<Change>, Vec<Change>) {
+/// `open` says whether the new rules allow a host.
+pub fn changes(
+    old: &[Arc<Relay>],
+    new: &[Arc<Relay>],
+    open: impl Fn(&str) -> bool,
+) -> (Vec<Change>, Vec<Change>) {
+    let hosts = |h: &str| {
+        let api = old.iter().find(|r| r.host == h).map(|r| r.api.clone());
+        open(h) || api.is_some_and(|a| open(&a))
+    };
     let (old, new) = (lines(old), lines(new));
     let differ = |from: &Lines, to: &Lines, added: bool| {
         let one = |(entry, does): &(String, Does)| {
@@ -177,11 +209,28 @@ pub fn changes(old: &[Arc<Relay>], new: &[Arc<Relay>]) -> (Vec<Change>, Vec<Chan
             let rest = parts.next().unwrap_or_default();
             let there =
                 |set: &Lines, what: &str| set.contains(&(format!("{of} {what}"), Does::Grants));
-            let list = rest.split(' ').next().unwrap_or_default();
             // one of a list does not open what "any" had open already
-            let narrows =
-                matches!(list, "bases" | "signers") && there(to, &format!("{list} (any)"));
+            let narrows = match rest.split(' ').next() {
+                Some("bases") => there(to, ANY_BASE),
+                Some("signers") => there(to, ANY_SIGNER),
+                _ => false,
+            };
+            // a merge deletes no branch that pull requests go into
+            let kept = !added && rest.starts_with("bases ") && there(to, "delete_merged_branch");
+            let host = entry.split(' ').next().unwrap_or_default();
             let effect = match (does, added) {
+                (Does::Restricts, true) if entry.ends_with(JUDGED) => Effect::Closes,
+                (Does::Restricts, false) if entry.ends_with(JUDGED) => match hosts(host) {
+                    true => Effect::Opens,
+                    false => Effect::None,
+                },
+                (Does::Grants, false) if kept => Effect::Opens,
+                // the whole forge goes, and nothing comes in its place
+                (Does::Names, false)
+                    if !to.iter().any(|(e, _)| e.starts_with(&format!("{host} "))) =>
+                {
+                    Effect::Closes
+                }
                 (Does::Grants, _) if narrows => Effect::None,
                 (Does::Grants, true) | (Does::Names, _) => Effect::Opens,
                 (Does::Grants, false) => Effect::Closes,
@@ -219,7 +268,7 @@ mod tests {
     #[test]
     fn a_forge_is_listed_once_and_its_hosts_are_allowed() {
         let e = |y: &str| {
-            let allowed = |h: &str| h.ends_with("github.com");
+            let allowed = |h: &str| h.ends_with("github.com") || h.ends_with("example.com");
             read(&docs(y), allowed).unwrap_err().0
         };
         let one = "{host: github.com}";
@@ -227,13 +276,14 @@ mod tests {
             e(&format!("[{one}, {one}]")),
             "forges: github.com is listed twice"
         );
-        let clash = "{host: git.github.com, api: api.github.com}";
+        let clash = "{host: git.example.com, api: api.example.com}";
+        let first = "{host: x.example.com, api: api.example.com}";
         assert_eq!(
-            e(&format!("[{one}, {clash}]")),
-            "forges: api.github.com is listed twice"
+            e(&format!("[{first}, {clash}]")),
+            "forges: api.example.com is listed twice"
         );
         assert_eq!(
-            e("[{host: github.com, api: api.example}]"),
+            e("[{host: x.example.com, api: api.example}]"),
             "forges: api.example is not in allow_domains"
         );
         assert!(e("[{host: github.com, repos: [{name: x}]}]").contains("not org/repo"));
@@ -261,7 +311,7 @@ mod tests {
             "" => vec![],
             repo => relays(&format!("[{{host: github.com, {repo}}}]")),
         };
-        let (removed, added) = changes(&of(old), &of(new));
+        let (removed, added) = changes(&of(old), &of(new), |_| true);
         let show = |sign: &str, c: Change| {
             let effect = match c.effect {
                 Effect::Opens => "!",
@@ -291,7 +341,7 @@ mod tests {
             ),
             (
                 rw("bases: []"),
-                vec!["- o/r bases main", "+!o/r bases (any)"],
+                vec!["- o/r bases main", "+!o/r bases: any"],
             ),
             (rw("bases: [main, dev]"), vec!["+!o/r bases dev"]),
             (
@@ -305,10 +355,6 @@ mod tests {
             (
                 rw("bases: [main], signing: required"),
                 vec!["+.o/r signing required"],
-            ),
-            (
-                format!("{base}, api: x.example"),
-                vec!["-!api api.github.com", "+!api x.example"],
             ),
             (
                 format!("{base}, log_hosts: [.x.example]"),
@@ -327,7 +373,7 @@ mod tests {
                     "-.o/r git-push",
                     "-.o/r push a",
                     "- o/r signed_tags",
-                    "-.o/r signers (any)",
+                    "-.o/r signers: any key, and a PGP signature is not verified",
                 ],
             ),
         ] {
@@ -336,7 +382,7 @@ mod tests {
         // the other way round
         assert_eq!(
             diff(&rw("bases: []"), &base),
-            ["-.o/r bases (any)", "+ o/r bases main"]
+            ["-.o/r bases: any", "+ o/r bases main"]
         );
         assert_eq!(
             diff(&rw("bases: [main], signing: required"), &base),
@@ -353,8 +399,42 @@ mod tests {
         let come = diff("", &base);
         assert!(come.contains(&"+!o/r git-fetch".to_string()), "{come:?}");
         assert!(come.contains(&"+ o/r signed_tags".to_string()), "{come:?}");
-        assert!(come.iter().all(|l| !l.starts_with("+.")), "{come:?}");
+        let closing: Vec<_> = come.iter().filter(|l| l.starts_with("+.")).collect();
+        assert_eq!(closing, ["+.judged by these rules"]);
         let gone = diff(&base, "");
         assert!(gone.contains(&"-.o/r push a".to_string()), "{gone:?}");
+        assert!(
+            gone.contains(&"-!judged by these rules".to_string()),
+            "{gone:?}"
+        );
+        // the hosts go with it
+        let old = relays("[{host: github.com}]");
+        let (gone, _) = changes(&old, &[], |_| false);
+        assert!(gone.iter().all(|c| c.effect != Effect::Opens), "{gone:?}");
+        let (gone, _) = changes(&old, &[], |h| h == "api.github.com");
+        assert!(gone.iter().any(|c| c.effect == Effect::Opens), "{gone:?}");
+    }
+
+    #[test]
+    fn what_a_list_hides_is_shown() {
+        let rw =
+            |more: &str| format!("repos: [{{name: o/r, mode: read-write, push: [a], {more}}}]");
+        // main can be deleted after a merge now
+        let both = |b: &str| rw(&format!("bases: [{b}], delete_merged_branch: true"));
+        assert_eq!(diff(&both("main, '*'"), &both("'*'")), ["-!o/r bases main"]);
+        // a pattern that looks like no list at all
+        assert_eq!(
+            diff(&rw("bases: ['(any)']"), &rw("bases: []")),
+            ["- o/r bases (any)", "+!o/r bases: any"]
+        );
+        let c = diff(&rw("bases: [main]"), &rw(r#"bases: [main, "a\u202eb"]"#));
+        assert_eq!(c, ["+!o/r bases a\\u{202e}b"]);
+        let other = |api: &str| relays(&format!("[{{host: git.example, api: {api}}}]"));
+        let (_, come) = changes(&other("api.example"), &other("x.example"), |_| true);
+        let want = "git.example api x.example: the credential goes to git.example and x.example";
+        assert_eq!(
+            (come[0].line.entry.as_str(), come[0].effect),
+            (want, Effect::Opens)
+        );
     }
 }

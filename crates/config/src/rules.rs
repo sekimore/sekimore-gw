@@ -13,6 +13,7 @@
 //! trusted:                             # what differs for the trusted zone
 //!   add: ["*.cloud.example", "deploy.example:22"]
 //!   remove: [pypi.org]
+//! git_signing: true                    # git in the sandbox can have its commits signed
 //! ```
 //!
 //! ```yaml
@@ -23,6 +24,7 @@
 //! projects:
 //!   shop:
 //!     trusted: { add: [status.example], remove: [] }
+//! git_signing: { key: "SHA256:..." }   # with this key of the person's ssh-agent; none: no signatures
 //! ```
 
 use std::collections::BTreeMap;
@@ -30,6 +32,7 @@ use std::sync::Arc;
 
 use sekimore_gw_core::{AllowList, Layer, RuleSet};
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
+use sekimore_gw_signing::Fingerprint;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
@@ -48,8 +51,14 @@ pub const MAX_ENTRIES: usize = 2000;
 pub const MAX_BRACKETS: usize = 250;
 pub const MAX_PROJECT_NAME: usize = 64;
 
-pub(crate) const PROJECT_KEYS: &[&str] =
-    &["schema", "allow_domains", "allow_tcp", "forges", "trusted"];
+pub(crate) const PROJECT_KEYS: &[&str] = &[
+    "schema",
+    "allow_domains",
+    "allow_tcp",
+    "forges",
+    "trusted",
+    "git_signing",
+];
 /// Keys of the format this version cannot enforce. Skipping one could open more than was meant
 /// (or promise what does not happen), so a document with one is refused.
 pub(crate) const NOT_YET: &[&str] = &[
@@ -86,6 +95,8 @@ pub struct Project {
     pub forges: Vec<RelayDoc>,
     #[serde(default)]
     pub trusted: Diff,
+    #[serde(default)]
+    pub git_signing: bool,
 }
 
 /// A person's gateway settings.
@@ -98,6 +109,14 @@ pub struct Settings {
     pub ceiling: Ceiling,
     #[serde(default)]
     pub projects: BTreeMap<String, OwnProject>,
+    #[serde(default)]
+    git_signing: Option<GitSigning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitSigning {
+    key: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -285,7 +304,15 @@ impl Settings {
             check_project_name(name)?;
             p.trusted.layer(&format!("projects.{name}.trusted"))?;
         }
+        s.signing_key()?;
         Ok(s)
+    }
+
+    pub(crate) fn signing_key(&self) -> Result<Option<Fingerprint>, ConfigError> {
+        let key = self.git_signing.as_ref();
+        key.map(|g| Fingerprint::parse(&g.key))
+            .transpose()
+            .map_err(|e| ConfigError(format!("git_signing.key: {e}")))
     }
 
     pub(crate) fn deny(&self) -> Result<AllowList, ConfigError> {
@@ -308,6 +335,9 @@ pub fn check_project_name(n: &str) -> Result<(), ConfigError> {
 
 /// The rules in effect for one tenant of `project`: the project's base; for the trusted zone
 /// the project's difference, then the person's own; all of it cut by the ceiling.
+///
+/// A forge is judged at both of its hosts or at none. Where one of them is cut away the other one
+/// is closed too, or it would pass with nobody to judge it.
 pub fn effective(
     p: &Project,
     s: &Settings,
@@ -321,7 +351,30 @@ pub fn effective(
             layers.push(own.trusted.layer("trusted")?);
         }
     }
-    Ok(RuleSet::new(layers, s.deny()?))
+    let deny = s.deny()?;
+    let set = RuleSet::new(layers.clone(), deny.clone());
+    let alone: Vec<String> = p
+        .relays()?
+        .iter()
+        .filter(|f| set.allows_name(&f.host) != set.allows_name(&f.api))
+        .flat_map(|f| [f.host.clone(), f.api.clone()])
+        .collect();
+    if alone.is_empty() {
+        return Ok(set);
+    }
+    let all: Vec<String> = deny.patterns().iter().map(|p| p.to_string()).collect();
+    let deny = list(&[all, alone].concat(), "ceiling.deny_domains")?;
+    Ok(RuleSet::new(layers, deny))
+}
+
+/// The key git in one tenant of `project` can sign with. Not in the trusted zone: that one asks the
+/// host for signatures itself, not the gateway.
+pub fn git_signing(
+    p: &Project,
+    s: &Settings,
+    trusted: bool,
+) -> Result<Option<Fingerprint>, ConfigError> {
+    Ok(s.signing_key()?.filter(|_| p.git_signing && !trusted))
 }
 
 /// The forges a tenant with these rules reaches: those of which no host is cut away.
@@ -394,6 +447,8 @@ forges:
         let hosts = |p: &Project, settings: &str, trusted| {
             let s = Settings::read(settings.as_bytes()).unwrap();
             let set = effective(p, &s, "shop", trusted).unwrap();
+            let open = ["github.com", "api.github.com"].map(|h| set.allows_name(h));
+            assert_eq!(open[0], open[1], "one of them is judged by nobody");
             forges_of(p, &set).unwrap().len()
         };
         assert_eq!((hosts(&p, "{}", false), hosts(&p, "{}", true)), (1, 1));
@@ -659,5 +714,39 @@ forges:
     #[test]
     fn both_spellings_of_an_entry_are_the_same_entry() {
         assert!(e("trusted: {add: [A.example], remove: [a.example]}\n").contains("both"));
+    }
+
+    #[test]
+    fn git_signing_takes_the_project_and_the_person() {
+        const KEY: &str = "SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k";
+        let key = format!("git_signing: {{ key: \"{KEY}\" }}");
+        let on = |p: &str, s: &str, trusted| {
+            let p = Project::read(p.as_bytes(), &[]).unwrap();
+            let s = Settings::read(s.as_bytes()).unwrap();
+            git_signing(&p, &s, trusted).unwrap().map(|k| k.to_string())
+        };
+        assert_eq!(on("git_signing: true", &key, false).as_deref(), Some(KEY));
+        assert_eq!(on("git_signing: true", &key, true), None);
+        assert_eq!(on("git_signing: true", "{}", false), None);
+        assert_eq!(on("git_signing: false", &key, false), None);
+        assert_eq!(on("{}", &key, false), None);
+
+        for bad in [
+            "git_signing: \"yes\"",
+            "git_signing: 1",
+            "git_signing: { key: x }",
+        ] {
+            assert!(Project::read(bad.as_bytes(), &[]).is_err(), "{bad}");
+        }
+        let callers = ["git_signing".to_string()];
+        assert!(Project::read(b"git_signing: true", &callers).is_err());
+        for bad in [
+            "git_signing: true",
+            "git_signing: {}",
+            "git_signing: { key: \"SHA256:x\" }",
+            "git_signing: { key: \"\" }",
+        ] {
+            assert!(Settings::read(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }
