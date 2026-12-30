@@ -47,9 +47,9 @@ def hup():
     gw.send_signal(signal.SIGHUP)
     for _ in range(1000):
         if reloads() > n:
-            break
+            return api("GET", "/v1/status")[1]
         time.sleep(0.01)
-    return api("GET", "/v1/status")[1]
+    raise SystemExit("the service said nothing of a reload within 10 s of the signal")
 
 
 before = {}
