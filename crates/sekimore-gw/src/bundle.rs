@@ -6,43 +6,72 @@
 //! is run by whoever works in the container. It is of one making of the tenant and of the rules in
 //! force then.
 
-use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use sekimore_gw_core::{HandlerKind, RuleSet};
 use serde_json::{Value, json};
+
+use crate::tenant::TenantRules;
 
 /// Where the files are in the container. Programs are told absolute paths.
 pub const FOLDER: &str = "/opt/sekimore/gateway";
 const FORMAT: u64 = 1;
 const CA: &str = "ca.crt";
+/// The command of the zone, in the folder. Git signs with it, too.
 const PROGRAM: &str = "sekimore";
 
-/// The command for the zone, which the package has next to this program.
-pub fn program() -> Result<Vec<u8>, String> {
+const LICENSES: &str = "sekimore.licenses.txt";
+
+/// The command for the zone and its licences.
+pub struct Program {
+    pub code: Vec<u8>,
+    pub licenses: Vec<u8>,
+}
+
+/// As the package has them, next to this program.
+pub fn program() -> Result<Program, String> {
     let exe = std::env::current_exe().and_then(|p| p.canonicalize());
     let mut path = exe.map_err(|e| e.to_string())?;
     path.set_file_name("zone");
-    path.push(PROGRAM);
-    std::fs::read(&path).map_err(|e| {
-        let path = path.display();
-        format!("{path}: {e}. The package has it: packaging/deb/build.sh")
+    let read = |name: &str| {
+        let path = path.join(name);
+        std::fs::read(&path).map_err(|e| {
+            let path = path.display();
+            format!("{path}: {e}. The package has it: packaging/deb/build.sh")
+        })
+    };
+    Ok(Program {
+        code: read(PROGRAM)?,
+        licenses: read(LICENSES)?,
     })
+}
+
+/// The processor a program is for, by its own header, in Debian's words.
+fn arch(elf: &[u8]) -> Option<&'static str> {
+    if !elf.starts_with(b"\x7fELF") {
+        return None;
+    }
+    match elf.get(18..20)? {
+        [62, 0] => Some("amd64"),
+        [183, 0] => Some("arm64"),
+        _ => None,
+    }
 }
 
 pub fn of(
     name: &str,
     instance: Option<&str>,
     ca_pem: &str,
-    program: &[u8],
-    rules: &RuleSet,
-    handlers: &BTreeMap<String, HandlerKind>,
+    program: &Program,
+    gateway: Ipv4Addr,
+    rules: &TenantRules,
 ) -> Value {
     let file = |path: &str, mode: &str, content: &[u8]| json!({"path": path, "mode": mode, "content_base64": BASE64_STANDARD.encode(content)});
+    let services = json!({"format": FORMAT, "gateway": gateway, "services": []});
     json!({
         "format": FORMAT,
         "name": name,
@@ -50,9 +79,14 @@ pub fn of(
         "folder": FOLDER,
         "files": [
             file(CA, "0444", ca_pem.as_bytes()),
-            file("gitconfig", "0444", gitconfig(rules, handlers).as_bytes()),
-            file(PROGRAM, "0555", program),
+            file("gitconfig", "0444", gitconfig(rules).as_bytes()),
+            // for the program
+            file("services.json", "0444", services.to_string().as_bytes()),
+            file(PROGRAM, "0555", &program.code),
+            file(LICENSES, "0444", &program.licenses),
         ],
+        // for who puts it into a container: with another processor it does not run there
+        "program": {"path": PROGRAM, "arch": arch(&program.code), "version": crate::VERSION},
         // only what the approved rules name, and they have no key for that yet
         "env": [],
     })
@@ -62,16 +96,23 @@ pub fn of(
 ///
 /// Only names with a handler are in it: every other name shows its real certificate, and a
 /// remote there stays what it is.
-fn gitconfig(rules: &RuleSet, handlers: &BTreeMap<String, HandlerKind>) -> String {
+fn gitconfig(rules: &TenantRules) -> String {
     let mut out = String::from("# From the gateway: replaced as a whole, do not edit.\n");
-    for host in handlers.keys() {
+    for host in rules.handlers.keys() {
         out += &format!("[http \"https://{host}/\"]\n\tsslCAInfo = {FOLDER}/{CA}\n");
         // where the rules open SSH to the host, that is the way the person chose
-        if !rules.allows_tcp(host, 22) {
+        if !rules.set.allows_tcp(host, 22) {
             out += &format!(
                 "[url \"https://{host}/\"]\n\tinsteadOf = git@{host}:\n\tinsteadOf = ssh://git@{host}/\n\tinsteadOf = ssh://git@{host}:22/\n"
             );
         }
+    }
+    if rules.git_signing.is_some() {
+        // not tag.gpgSign: with it a plain `git tag x` wants a message
+        out += &format!(
+            "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = {FOLDER}/{PROGRAM}\n\tdefaultKeyCommand = {FOLDER}/{PROGRAM} -Y key\n\
+             [commit]\n\tgpgSign = true\n[tag]\n\tforceSignAnnotated = true\n"
+        );
     }
     out
 }
@@ -119,21 +160,35 @@ pub fn write(bundle: &Value, dir: &Path) -> Result<(), String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use sekimore_gw_core::AllowList;
+    use sekimore_gw_core::{AllowList, HandlerKind, RuleSet};
+    use sekimore_gw_signing::Fingerprint;
 
     fn made(handlers: &[&str], tcp: &[(&str, u16)]) -> Value {
+        made_with(handlers, tcp, None)
+    }
+
+    fn made_with(handlers: &[&str], tcp: &[(&str, u16)], key: Option<Fingerprint>) -> Value {
         let tcp = tcp.iter().map(|(h, p)| (h.to_string(), *p)).collect();
-        let rules = RuleSet::flat(AllowList::parse(handlers).unwrap(), tcp);
+        let set = RuleSet::flat(AllowList::parse(handlers).unwrap(), tcp);
         let handlers = handlers
             .iter()
             .map(|h| (h.to_string(), HandlerKind::ReadOnly));
+        let rules = TenantRules {
+            set,
+            handlers: handlers.collect(),
+            git_signing: key,
+            ..TenantRules::default()
+        };
         of(
             "a",
             Some("5f"),
             "PEM\n",
-            b"\x7fELF\0\xff",
+            &Program {
+                code: b"\x7fELF\0\xff".to_vec(),
+                licenses: b"L\n".to_vec(),
+            },
+            [10, 0, 0, 1].into(),
             &rules,
-            &handlers.collect(),
         )
     }
 
@@ -158,6 +213,38 @@ mod tests {
              [http \"https://ssh.example/\"]\n\tsslCAInfo = /opt/sekimore/gateway/ca.crt\n"
         );
         assert_eq!(text(&made(&[], &[]), "gitconfig").lines().count(), 1);
+    }
+
+    #[test]
+    fn git_signs_only_where_the_rules_name_a_key() {
+        let b = made_with(&[], &[], Some(Fingerprint::of(b"k")));
+        let g = text(&b, "gitconfig");
+        assert!(
+            g.contains("\tprogram = /opt/sekimore/gateway/sekimore\n"),
+            "{g}"
+        );
+        assert!(g.contains("[commit]\n\tgpgSign = true\n"), "{g}");
+        assert!(!text(&made(&["git.example"], &[]), "gitconfig").contains("gpg"));
+        let s: Value = serde_json::from_str(&text(&b, "services.json")).unwrap();
+        assert_eq!(
+            s,
+            json!({"format": 1, "gateway": "10.0.0.1", "services": []})
+        );
+    }
+
+    #[test]
+    fn the_processor_is_the_programs_own() {
+        let elf = |machine: u8| [b"\x7fELF\x02\x01".as_slice(), &[0; 12], &[machine, 0]].concat();
+        assert_eq!(arch(&elf(62)), Some("amd64"));
+        assert_eq!(arch(&elf(183)), Some("arm64"));
+        assert_eq!(
+            (
+                arch(&elf(8)),
+                arch(b"\x7fELF"),
+                arch(b"#!/bin/sh and more text")
+            ),
+            (None, None, None)
+        );
     }
 
     #[test]

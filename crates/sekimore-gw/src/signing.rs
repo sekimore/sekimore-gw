@@ -61,7 +61,8 @@ const IDLE: Duration = Duration::from_secs(60);
 /// For the host to answer. It gives a person 30 s.
 const ANSWER: Duration = Duration::from_secs(40);
 /// Requests of a tenant at once, and a second after that; below what the host takes from all (400
-/// and 10). A signed commit is two: git's ssh-keygen lists the keys first.
+/// and 10). A signed commit is three: git asks for the key, and its ssh-keygen lists the keys
+/// before it signs.
 const BURST: u32 = 200;
 const RATE: u32 = 4;
 /// Signatures of a tenant in `DAY`, and of all.

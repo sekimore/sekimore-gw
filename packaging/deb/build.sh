@@ -12,8 +12,10 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 [ -n "$version" ] || { echo "build.sh: no version in Cargo.toml" >&2; exit 1; }
 # 0.5.0-dev sorts before 0.5.0 in Debian as 0.5.0~dev
 debver=${version/-/\~}
+# the builder's folders are not in the programs. Encoded: a folder can have a space in its name
+flags=$(printf '%s\037' "--remap-path-prefix=$root=/sekimore-gw" "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo")
 if [ -z "${BIN:-}" ]; then
-  cargo build --release --locked -p sekimore-gw
+  CARGO_ENCODED_RUSTFLAGS=${flags%$'\037'} cargo build --release --locked -p sekimore-gw
   BIN=target/release/sekimore-gw
 fi
 case $(uname -m) in
@@ -26,7 +28,7 @@ if [ -z "${ZONE_BIN:-}" ]; then
   # static, so that it runs in a container of any distribution; --target keeps the flag from
   # programs that only run during the build
   host=$(rustc -vV | sed -n 's/^host: //p')
-  RUSTFLAGS="-C target-feature=+crt-static" CARGO_PROFILE_RELEASE_STRIP=symbols \
+  CARGO_ENCODED_RUSTFLAGS="${flags}-Ctarget-feature=+crt-static" CARGO_PROFILE_RELEASE_STRIP=symbols \
     cargo build --release --locked -p sekimore-gw-zone-client --target "$host"
   ZONE_BIN=target/$host/release/sekimore
 fi
@@ -35,6 +37,14 @@ if grep -E 'NEEDED|INTERP' <<<"$elf" >&2; then
   echo "build.sh: $ZONE_BIN is not static" >&2; exit 1
 fi
 arch=${ARCH:-$arch}
+case $arch in
+  amd64) machine='X86-64' ;;
+  arm64) machine='AArch64' ;;
+  *) echo "build.sh: unsupported ARCH $arch" >&2; exit 1 ;;
+esac
+for f in "$BIN" "$ZONE_BIN"; do
+  readelf -h "$f" | grep -q "Machine:.*$machine" || { echo "build.sh: $f is not for $arch" >&2; exit 1; }
+done
 # the newest glibc symbol version the binary needs
 glibc=$(objdump -T "$BIN" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1 || true)
 glibc=${glibc:-2.34}
@@ -43,6 +53,11 @@ stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
 d=$stage/pkg
 install -D -m 0755 "$BIN" "$d/usr/lib/sekimore-gw/$version/sekimore-gw"
 install -D -m 0755 "$ZONE_BIN" "$d/usr/lib/sekimore-gw/$version/zone/sekimore"
+# it goes to other machines without this package, so its licences go with it
+lgpl=/usr/share/common-licenses/LGPL-2.1
+[ -s "$lgpl" ] || { echo "build.sh: no $lgpl" >&2; exit 1; }
+cat packaging/deb/copyright LICENSE "$lgpl" THIRD-PARTY.md > "$stage/licenses"
+install -D -m 0644 "$stage/licenses" "$d/usr/lib/sekimore-gw/$version/zone/sekimore.licenses.txt"
 mkdir -p "$d/usr/bin"
 ln -s "../lib/sekimore-gw/$version/sekimore-gw" "$d/usr/bin/sekimore-gw"
 install -D -m 0644 packaging/systemd/sekimore-gw.service "$d/usr/lib/systemd/system/sekimore-gw.service"

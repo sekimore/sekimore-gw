@@ -1,30 +1,45 @@
 //! What the forge relays of all zones may use of the gateway at once, so that no zone can stop
 //! the others.
 //!
-//! Memory is taken before it is filled, by what it can come to at most. Two rules keep takers
-//! from waiting for each other: who has something and needs more does not wait for it, and work
-//! that has begun waits for nothing.
+//! Memory is taken before it is filled. Two rules keep takers from waiting for each other: who
+//! has something and needs more does not wait for it, and work that has begun waits for nothing.
+//!
+//! Half of the bound is for what is held (requests, replies, what is kept of a push, and answers
+//! that the zone has not read), half for the work on it (a tree of JSON is many times its text).
+//! One zone gets no more than half of either. Of what is held a part is kept for each zone that
+//! the others cannot take.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sekimore_gw_forge::Denied;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
 
-/// For work on what is held: a tree of JSON is many times its text.
-const WORK: usize = 192 << 20;
-/// Work under this is not counted. Each zone has only a few such at a time.
-const SMALL: usize = 4 << 20;
+const MIB: usize = 1 << 20;
+/// The bound is never less, and never more.
+const LEAST: usize = 256 * MIB;
+const MOST: usize = 1024 * MIB;
+/// Work under this is not counted: what each call and push begins with has room for it.
+const SMALL: usize = MIB;
 /// How long a zone waits for others to give something back.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// One for the whole gateway.
 pub struct Room {
-    all: Arc<Semaphore>,
-    /// The most that one zone may hold of it
-    share: usize,
+    /// For what is held
+    all: usize,
+    book: Mutex<Book>,
+    changed: Notify,
     work: Arc<Semaphore>,
+}
+
+/// What each zone holds, by its number.
+#[derive(Default)]
+struct Book {
+    zones: BTreeMap<u64, usize>,
+    next: u64,
 }
 
 fn units(bytes: usize) -> usize {
@@ -32,29 +47,65 @@ fn units(bytes: usize) -> usize {
 }
 
 impl Room {
-    /// `bytes` for everything the relays hold and work on. Half of what is held can be one zone's.
+    /// `bytes` is the bound for everything the relays hold and work on, not less than 256 MiB and
+    /// not more than 1 GiB.
     pub fn new(bytes: usize) -> Arc<Room> {
-        let all = units(bytes.saturating_sub(WORK).max(WORK));
+        let all = bytes.clamp(LEAST, MOST) / 2;
         Arc::new(Room {
-            all: Arc::new(Semaphore::new(all)),
-            share: all / 2,
-            work: Arc::new(Semaphore::new(units(WORK))),
+            all,
+            book: Mutex::default(),
+            changed: Notify::new(),
+            work: Arc::new(Semaphore::new(units(all))),
         })
+    }
+
+    /// For a machine with so much memory: 35 % of it.
+    pub fn of_machine(bytes: u64) -> Arc<Room> {
+        Room::new(usize::try_from(bytes / 100 * 35).unwrap_or(MOST))
+    }
+
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn try_take(&self, zone: u64, bytes: usize) -> bool {
+        let mut book = self.book();
+        // one zone can still have its half: what is kept for all is the other half
+        let kept = self.all / 2 / book.zones.len().max(1);
+        let own = book.zones.get(&zone).copied().unwrap_or_default() + bytes;
+        let others = || book.zones.iter().filter(|(z, _)| **z != zone);
+        // what is kept for this zone is not there yet if zones came after the others took theirs
+        let taken: usize = match own <= kept {
+            true => others().map(|(_, held)| *held).sum(),
+            false => others().map(|(_, held)| *held.max(&kept)).sum(),
+        };
+        let ok = own <= self.all / 2 && taken + own <= self.all;
+        if ok {
+            book.zones.insert(zone, own);
+        }
+        ok
+    }
+
+    fn give(&self, zone: u64, bytes: usize) {
+        if let Some(held) = self.book().zones.get_mut(&zone) {
+            *held = held.saturating_sub(bytes);
+        }
+        self.changed.notify_waiters();
     }
 }
 
 /// A zone's part of the room.
 pub struct ZoneRoom {
     room: Arc<Room>,
-    own: Arc<Semaphore>,
+    zone: u64,
     /// Large work of one zone goes one after the other
     large: Arc<Semaphore>,
 }
 
 /// Memory in use. Given back when dropped.
 pub struct Held {
-    own: OwnedSemaphorePermit,
-    all: OwnedSemaphorePermit,
+    zone: Arc<ZoneRoom>,
+    bytes: usize,
 }
 
 pub fn busy() -> Denied {
@@ -64,48 +115,52 @@ pub fn busy() -> Denied {
     }
 }
 
+/// It would not fit either if nothing else were there.
+fn never() -> Denied {
+    Denied {
+        kind: "too_large",
+        message: "this needs more memory than the gateway has for one zone. Do it in smaller parts, or give the gateway more memory".into(),
+    }
+}
+
 impl ZoneRoom {
-    pub fn new(room: Arc<Room>) -> ZoneRoom {
-        ZoneRoom {
-            own: Arc::new(Semaphore::new(room.share)),
+    pub fn new(room: Arc<Room>) -> Arc<ZoneRoom> {
+        let mut book = room.book();
+        let zone = book.next;
+        book.next += 1;
+        book.zones.insert(zone, 0);
+        drop(book);
+        Arc::new(ZoneRoom {
             large: Arc::new(Semaphore::new(1)),
             room,
-        }
+            zone,
+        })
     }
 
-    /// The most that can be held at once.
+    /// The most that can be held at once, and the most that one piece of work can take.
     pub fn share(&self) -> usize {
-        self.room.share * 1024
+        self.room.all / 2
     }
 
     /// Waits until there is room. Only for who holds nothing yet.
-    pub async fn take(&self, bytes: usize) -> Result<Held, Denied> {
-        let n = u32::try_from(units(bytes)).map_err(|_| busy())?;
-        let both = async {
-            // the zone's own first: what waits then for others is within its share
-            let own = self.own.clone().acquire_many_owned(n).await.ok()?;
-            let all = self.room.all.clone().acquire_many_owned(n).await.ok()?;
-            Some(Held { own, all })
+    pub async fn take(self: &Arc<Self>, bytes: usize) -> Result<Held, Denied> {
+        let one = async {
+            loop {
+                let changed = self.room.changed.notified();
+                tokio::pin!(changed);
+                // before the look, so that nothing given back in between is missed
+                changed.as_mut().enable();
+                if self.room.try_take(self.zone, bytes) {
+                    return;
+                }
+                changed.await;
+            }
         };
-        timeout(PATIENCE, both)
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(busy)
-    }
-
-    /// Makes `held` as much as `bytes`, or says that there is no room.
-    pub fn grow(&self, held: &mut Held, bytes: usize) -> Result<(), Denied> {
-        let more = units(bytes).saturating_sub(held.own.num_permits());
-        let more = u32::try_from(more).map_err(|_| busy())?;
-        let own = self.own.clone().try_acquire_many_owned(more);
-        let all = self.room.all.clone().try_acquire_many_owned(more);
-        let (Ok(own), Ok(all)) = (own, all) else {
-            return Err(busy());
-        };
-        held.own.merge(own);
-        held.all.merge(all);
-        Ok(())
+        timeout(PATIENCE, one).await.map_err(|_| busy())?;
+        Ok(Held {
+            zone: self.clone(),
+            bytes,
+        })
     }
 
     /// Does `f` off the threads that serve connections. `cost` is what it needs of memory besides
@@ -115,8 +170,11 @@ impl ZoneRoom {
         cost: usize,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Denied> {
+        if cost > self.share() {
+            return Err(never());
+        }
         let turn = if cost > SMALL {
-            let n = u32::try_from(units(cost.min(WORK))).map_err(|_| busy())?;
+            let n = u32::try_from(units(cost)).map_err(|_| never())?;
             let one = self.large.clone().acquire_owned().await;
             let room = self.room.work.clone().acquire_many_owned(n).await;
             Some((one, room))
@@ -136,13 +194,38 @@ impl ZoneRoom {
     }
 }
 
+impl Drop for ZoneRoom {
+    fn drop(&mut self) {
+        self.room.book().zones.remove(&self.zone);
+        self.room.changed.notify_waiters();
+    }
+}
+
 impl Held {
+    /// Makes it as much as `bytes`, or says that there is no room.
+    pub fn grow(&mut self, bytes: usize) -> Result<(), Denied> {
+        let more = bytes.saturating_sub(self.bytes);
+        if bytes > self.zone.share() {
+            return Err(never());
+        }
+        if more > 0 && !self.zone.room.try_take(self.zone.zone, more) {
+            return Err(busy());
+        }
+        self.bytes += more;
+        Ok(())
+    }
+
     /// Gives back what is over `bytes`.
     pub fn shrink(&mut self, bytes: usize) {
-        for p in [&mut self.own, &mut self.all] {
-            let over = p.num_permits().saturating_sub(units(bytes));
-            drop(p.split(over));
-        }
+        let over = self.bytes.saturating_sub(bytes);
+        self.bytes -= over;
+        self.zone.room.give(self.zone.zone, over);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.shrink(0);
     }
 }
 
@@ -151,35 +234,46 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    const MIB: usize = 1 << 20;
+    #[test]
+    fn the_bound_comes_from_the_machine() {
+        for (gib, mib) in [(0, 256), (1, 358), (2, 716), (4, 1024), (64, 1024)] {
+            let room = Room::of_machine(gib << 30);
+            assert_eq!(room.all * 2 / MIB, mib, "{gib}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_zone_has_its_share_and_all_have_the_whole() {
-        // 192 MiB can be held, 96 by one zone
+        // 128 MiB can be held, 64 by one zone; 21 are kept for each of three
         let room = Room::new(0);
-        let zones: Vec<ZoneRoom> = (0..3).map(|_| ZoneRoom::new(room.clone())).collect();
-        assert_eq!(zones[0].share(), 96 * MIB);
-        let mut a = zones[0].take(90 * MIB).await.unwrap();
+        let zones: Vec<_> = (0..3).map(|_| ZoneRoom::new(room.clone())).collect();
+        assert_eq!(zones[0].share(), 64 * MIB);
+        let mut a = zones[0].take(60 * MIB).await.unwrap();
+        assert_eq!(a.grow(65 * MIB).unwrap_err().kind, "too_large");
         // no more for the same zone, and enough for another
-        assert_eq!(zones[0].take(10 * MIB).await.err(), Some(busy()));
-        let b = zones[1].take(96 * MIB).await.unwrap();
-        assert!(zones[0].grow(&mut a, 97 * MIB).is_err());
-        zones[0].grow(&mut a, 96 * MIB).unwrap();
-        // the whole is used up; a third zone waits until something is given back
-        assert!(zones[2].take(1).await.is_err());
-        let third = zones[2].take(50 * MIB);
+        assert_eq!(zones[0].take(5 * MIB).await.err(), Some(busy()));
+        a.grow(64 * MIB).unwrap();
+        // the second cannot have what is kept for the third
+        assert_eq!(zones[1].take(43 * MIB).await.err(), Some(busy()));
+        let b = zones[1].take(42 * MIB).await.unwrap();
+        let mut c = zones[2].take(21 * MIB).await.unwrap();
+        // the third waits for more until something is given back
+        assert_eq!(c.grow(23 * MIB).err(), Some(busy()));
+        let more = zones[2].take(3 * MIB);
         let give = async {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            a.shrink(46 * MIB);
+            a.shrink(50 * MIB);
         };
-        let (mut third, ()) = tokio::join!(third, give);
-        assert!(zones[2].grow(third.as_mut().unwrap(), 51 * MIB).is_err());
-        // what failed to grow has taken nothing
-        drop(b);
-        let third = third.as_mut().unwrap();
-        zones[2].grow(third, 96 * MIB).unwrap();
-        // nobody gets more than a share, also when nothing else is held
-        assert!(zones[1].take(97 * MIB).await.is_err());
+        let (more, ()) = tokio::join!(more, give);
+        more.unwrap();
+        drop((a, b));
+        c.grow(64 * MIB).unwrap();
+        drop(c);
+        // a zone that is gone keeps nothing from the others
+        drop(zones);
+        let zones: Vec<_> = (0..2).map(|_| ZoneRoom::new(room.clone())).collect();
+        let all = [zones[0].take(64 * MIB).await, zones[1].take(64 * MIB).await];
+        assert!(all.iter().all(Result::is_ok));
     }
 
     #[tokio::test]
@@ -201,15 +295,15 @@ mod tests {
             }
         };
         // one zone alone does one at a time, also when there is room for more
-        let own = (0..4).map(|_| zones[0].work(64 * MIB, job()));
+        let own = (0..4).map(|_| zones[0].work(50 * MIB, job()));
         futures_all(own).await;
         assert_eq!(most.swap(0, SeqCst), 1);
-        let all = (0..9).map(|i| zones[i % 3].work(90 * MIB, job()));
+        let all = (0..9).map(|i| zones[i % 3].work(60 * MIB, job()));
         futures_all(all).await;
         assert_eq!(most.swap(0, SeqCst), 2);
         // small work does not wait for large
         let (gone, wait) = std::sync::mpsc::channel::<()>();
-        let large = zones[0].work(WORK, move || {
+        let large = zones[0].work(64 * MIB, move || {
             let _ = wait.recv_timeout(Duration::from_secs(20));
         });
         let small = async {
@@ -222,11 +316,13 @@ mod tests {
         };
         let (_, sent) = tokio::join!(large, small);
         assert!(sent.elapsed().as_secs() < 10);
+        let e = zones[0].work(65 * MIB, || ()).await.unwrap_err();
+        assert_eq!(e.kind, "too_large");
         // what fails there fails alone
-        let e = zones[0].work(WORK, || panic!("on purpose")).await;
+        let e = zones[0].work(64 * MIB, || panic!("on purpose")).await;
         let e: Result<(), Denied> = e;
         assert_eq!(e.unwrap_err().kind, "failed");
-        zones[0].work(WORK, || ()).await.unwrap();
+        zones[0].work(64 * MIB, || ()).await.unwrap();
     }
 
     async fn futures_all<F: Future<Output = Result<(), Denied>>>(all: impl Iterator<Item = F>) {

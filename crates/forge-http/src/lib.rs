@@ -25,7 +25,7 @@ mod stream;
 
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HOST};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
@@ -37,7 +37,7 @@ use sekimore_gw_handler::{
 use tokio::sync::Semaphore;
 
 pub use room::Room;
-use room::ZoneRoom;
+use room::{Held, ZoneRoom};
 
 /// Pushes judged at once.
 const PUSHES: usize = 2;
@@ -53,7 +53,7 @@ pub struct ForgeHandler {
 }
 
 struct Turns {
-    room: ZoneRoom,
+    room: Arc<ZoneRoom>,
     pushes: Semaphore,
     refs: Semaphore,
     calls: Semaphore,
@@ -169,19 +169,52 @@ fn response(status: StatusCode, content_type: &str, body: Body) -> Response<Body
     r
 }
 
-/// All of a body, if it is not longer than `max`.
-async fn collect(mut body: Body, max: usize) -> Result<Bytes, String> {
-    let mut all = BytesMut::new();
+/// Why a body was not read to its end.
+enum Unread {
+    Bad(String),
+    /// There is no memory for it
+    Room(Denied),
+}
+
+/// All of a body, if it is not longer than `max`. `held` has `base` bytes besides, and becomes as
+/// much more as is read; also what is there twice while it moves to a larger place.
+async fn collect(
+    mut body: Body,
+    max: usize,
+    held: &mut Held,
+    base: usize,
+) -> Result<Bytes, Unread> {
+    let mut all: Vec<u8> = Vec::new();
     while let Some(f) = body.frame().await {
-        let f = f.map_err(|e| format!("it ends early: {e}"))?;
-        if let Some(d) = f.data_ref() {
-            if all.len() + d.len() > max {
-                return Err(format!("it is longer than {} MiB", max >> 20));
-            }
-            all.extend_from_slice(d);
+        let f = f.map_err(|e| Unread::Bad(format!("it ends early: {e}")))?;
+        let Some(d) = f.data_ref() else { continue };
+        let len = all.len() + d.len();
+        if len > max {
+            let why = format!("it is longer than {} MiB", max >> 20);
+            return Err(Unread::Bad(why));
+        }
+        if len > all.capacity() {
+            let larger = len.max(2 * all.capacity()).min(max);
+            held.grow(base + all.capacity() + larger)
+                .map_err(Unread::Room)?;
+            all.reserve_exact(larger - all.len());
+            held.shrink(base + larger);
+        }
+        all.extend_from_slice(d);
+    }
+    Ok(all.into())
+}
+
+/// At least the first `enough` bytes of a body, if there are so many: what was read when it broke.
+async fn beginning(mut body: Body, enough: usize) -> Vec<u8> {
+    let mut all = Vec::new();
+    while let Some(Ok(f)) = body.frame().await {
+        all.extend_from_slice(f.data_ref().map_or(&[], |d| d));
+        if all.len() >= enough {
+            break;
         }
     }
-    Ok(all.freeze())
+    all
 }
 
 /// The status a refusal has for the zone.
@@ -191,6 +224,7 @@ fn status(d: &Denied) -> StatusCode {
         "upstream_reply" | "redirect" | "maybe_done" => StatusCode::BAD_GATEWAY,
         "no_ref" => StatusCode::NOT_FOUND,
         "busy" => StatusCode::SERVICE_UNAVAILABLE,
+        "too_large" => StatusCode::PAYLOAD_TOO_LARGE,
         "failed" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::FORBIDDEN,
     }

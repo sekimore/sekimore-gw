@@ -105,14 +105,19 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
            {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
-           {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
+           {"path": "services.json", "mode": "0444", "content_base64": "..."},
+           {"path": "sekimore", "mode": "0555", "content_base64": "..."},
+           {"path": "sekimore.licenses.txt", "mode": "0444", "content_base64": "..."}],
+ "program": {"path": "sekimore", "arch": "arm64", "version": "0.5.0"},
  "env": []}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
 would be followed.
 
-`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB.
+`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB,
+and `program` says for which processor (`amd64` or `arm64`) and of which version. In a container with
+another processor it does not run; the other files are of use there too.
 
 No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
 approved rules name; they cannot name any yet.
@@ -161,12 +166,13 @@ the container: `sekimore github pr list`. It is **for the evaluation** and only 
   `sgw-agent github …`: pull requests, issues, CI, milestones and boards. The others, such as releases,
   are still made of the description and print JSON.
 - Text of others is shown without control characters and without those that hide or turn text.
+- Git calls it to sign, with `-Y` first: see [Signed commits](#signed-commits).
 - Exit codes: 0 done, 1 refused or failed, 2 a mistake in the command line. A failed or pending check is
   in the output of `pr status`, not in its exit code.
 
 The package has it as a static program for any container of the same processor, in
-`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle has no `services.json`
-yet: until then the command says that it is missing.
+`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle's
+`services.json` names no service yet.
 
 ## Managed mode
 
@@ -405,8 +411,12 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
   anything signed that git calls a commit or a tag, for any repository, also under another name. Use a
   key for this only, and add it with `ssh-add -c` to be asked each time.
 - A tenant with `trusted: true` does not get the port.
-- `ssh-keygen` wants a unix socket in `SSH_AUTH_SOCK`: something in the zone has to join one with the
-  port. This is not in the package yet.
+- In the container the [bundle](#the-bundle-for-a-zones-container) sets git up: every commit is signed,
+  and every tag with a message (`git tag -m`; with `-a` git wants `-s` as well). No setting and no variable
+  of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian)
+  and git 2.34 or later; 2.34 itself (Ubuntu 22.04) signs with Ed25519 and RSA keys only. A repository or a
+  user can turn it off with `commit.gpgSign = false`, or name a key of the zone's own as a file.
+- **When it cannot be signed, `git commit` fails** and says why.
 
 The agent is reached over a stream that the host opens: a program there connects to
 `/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
@@ -420,7 +430,7 @@ Each tenant has
 
 - one request at a time with the agent or waiting for it, in turn with the other tenants. When those are
   slow it waits, and is not refused
-- 200 requests at once and then 4 a second (a commit is two), and 2,000 signatures in the 24 hours
+- 200 requests at once and then 4 a second (a commit is three), and 2,000 signatures in the 24 hours
   from the first one; all tenants together have 8,000. The counts are in memory: that of a tenant
   starts anew when it is created again, and all do when the service restarts. A bound that holds has to
   be in the program on the host
