@@ -419,13 +419,15 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
 - A tenant with `trusted: true` does not get the port.
 - In the container the [bundle](#the-bundle-for-a-zones-container) sets git up: every commit is signed,
   and every tag with a message (`git tag -m`; with `-a` git wants `-s` as well). No setting and no variable
-  of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian)
+  of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian;
+  without it, one in `/opt/sekimore/libexec` is used)
   and git 2.34 or later; 2.34 itself (Ubuntu 22.04) signs with Ed25519 and RSA keys only. A repository or a
   user can turn it off with `commit.gpgSign = false`.
 - **A `.gitconfig` that came from the host is no obstacle.** `user.signingKey` often names what the
   container does not have: a `.pub` file, a GPG key, a key as text. The gateway's key signs then. A key
   the container does have is used instead: a private key in a file, or one in an agent at
-  `SSH_AUTH_SOCK` there.
+  `SSH_AUTH_SOCK` there. Which key signed a commit: `git log --show-signature -1` prints its
+  fingerprint. The gateway's is the one in the person's gateway settings.
 - Without the bundle's `env` three settings of a person still win and make commits fail: take
   `gpg.format`, `gpg.ssh.program` (1Password sets it) and `gpg.ssh.defaultKeyCommand` out of the
   container's `~/.gitconfig` then. With `env` a GPG key of the container's own needs
