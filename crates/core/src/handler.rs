@@ -10,9 +10,13 @@ pub enum HandlerKind {
     ReadOnly,
     /// Every request
     Forward,
+    /// What the rules permit of git and the API of a forge. The hosts in `forges` have it, always,
+    /// and no other name can.
+    Forge,
 }
 
 impl HandlerKind {
+    /// Those that can be written for a name.
     pub const ALL: [HandlerKind; 2] = [HandlerKind::ReadOnly, HandlerKind::Forward];
 
     pub fn parse(s: &str) -> Option<HandlerKind> {
@@ -23,6 +27,7 @@ impl HandlerKind {
         match self {
             HandlerKind::ReadOnly => "read-only",
             HandlerKind::Forward => "forward",
+            HandlerKind::Forge => "forge",
         }
     }
 }

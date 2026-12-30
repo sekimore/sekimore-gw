@@ -43,15 +43,6 @@ pub fn read(
     Ok(out)
 }
 
-/// Until the service judges them: rules with a forge are refused there, or its hosts would pass
-/// unjudged.
-pub fn wired(count: usize) -> Result<(), ConfigError> {
-    match count {
-        0 => Ok(()),
-        _ => err("this version of the gateway cannot enforce it yet".into()),
-    }
-}
-
 /// Where the credential of a forge may go: git and the API, and never where logs are kept.
 pub fn credential_hosts(relays: &[Arc<Relay>]) -> impl Iterator<Item = &str> {
     relays.iter().flat_map(|r| [&r.host[..], &r.api[..]])

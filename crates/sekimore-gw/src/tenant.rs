@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sekimore_gw_config::Tenant;
-use sekimore_gw_config::secrets::Binding;
+use sekimore_gw_config::secrets::{As, Binding};
 use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet};
 use sekimore_gw_dns::answer::{self, Plan};
 use sekimore_gw_dns::cache::Cache;
@@ -19,6 +19,7 @@ use sekimore_gw_egress::judge::{self, Kind, Rules, Verdict};
 use sekimore_gw_egress::tls::Ca;
 use sekimore_gw_egress::{Peek, host, sni};
 use sekimore_gw_forge::relay::Relay;
+use sekimore_gw_forge_http::{Room, Turns};
 use sekimore_gw_net::sock::{self, Listeners};
 use sekimore_gw_records::Kind::Refused;
 use sekimore_gw_records::Tenant as Streams;
@@ -83,6 +84,31 @@ impl TenantRules {
     pub fn forge(&self, name: &str) -> Option<&Arc<Relay>> {
         self.forges.iter().find(|f| f.host == name || f.api == name)
     }
+
+    /// What judges the requests to `name`: at a host of a forge its handler, whatever else the
+    /// rules say.
+    pub fn handler(&self, name: &str) -> Option<HandlerKind> {
+        match self.forge(name) {
+            Some(_) => Some(HandlerKind::Forge),
+            None => self.handlers.get(name).copied(),
+        }
+    }
+
+    /// The same for a connection that is allowed; an error where a secret is for the name and
+    /// what would have to judge its requests is not there.
+    pub(crate) fn judged_by(&self, name: &str) -> Result<Option<HandlerKind>, String> {
+        let kind = self.handler(name);
+        let bad = match self.secrets.for_host(name) {
+            None => false,
+            Some(b) => {
+                kind.is_none() || (b.r#as == As::Forge) != (kind == Some(HandlerKind::Forge))
+            }
+        };
+        match bad {
+            true => Err(format!("{name} has a secret and not the handler for it")),
+            false => Ok(kind),
+        }
+    }
 }
 
 /// Why there is no connection.
@@ -129,7 +155,7 @@ pub enum InForce {
 impl InForce {
     fn handler(&self, name: &str) -> Option<HandlerKind> {
         match self {
-            InForce::Rules(r) => r.handlers.get(name).copied(),
+            InForce::Rules(r) => r.handler(name),
             _ => None,
         }
     }
@@ -176,6 +202,8 @@ pub struct Shared {
     pub logins: Arc<Logins>,
     /// The way to the ssh-agent of the person
     pub signer: Arc<signing::Signer>,
+    /// The memory for what the handlers of the forges hold
+    pub room: Arc<Room>,
 }
 
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
@@ -210,6 +238,8 @@ pub struct Runtime {
     refused_log: Arc<Mutex<LogBudget>>,
     pub(crate) records: Streams,
     pub(crate) signing: signing::Zone,
+    /// Made when the first request to a forge comes
+    turns: OnceLock<Arc<Turns>>,
     /// Made when it is first asked for
     ca: OnceLock<Result<Ca, String>>,
     /// The number of the next connection
@@ -330,6 +360,7 @@ impl Runtime {
             refused_log: LogBudget::new(),
             records,
             signing: signing::Zone::default(),
+            turns: OnceLock::new(),
             ca: OnceLock::new(),
             conns: AtomicU64::new(1),
             guard_seen: Default::default(),
@@ -382,6 +413,12 @@ impl Runtime {
 
     pub(crate) fn is_denied(&self, ip: Ipv4Addr) -> bool {
         self.shared.filter.borrow().is_denied(ip)
+    }
+
+    /// What this tenant can do at once with all of its forges.
+    pub(crate) fn turns(&self) -> Arc<Turns> {
+        let new = || Turns::new(self.shared.room.clone());
+        self.turns.get_or_init(new).clone()
     }
 
     pub(crate) fn shared(&self) -> &Shared {
@@ -449,7 +486,12 @@ impl Runtime {
     }
 
     /// New rules; open connections they no longer allow are closed. False once stopped.
-    pub fn set_rules(&self, r: TenantRules) -> bool {
+    ///
+    /// The hosts of a forge are put among the names with a handler here, for all who read those.
+    pub fn set_rules(&self, mut r: TenantRules) -> bool {
+        let hosts = r.forges.iter().flat_map(|f| [&f.host, &f.api]);
+        let forges = hosts.map(|h| (h.clone(), HandlerKind::Forge));
+        r.handlers.extend(forges.collect::<Vec<_>>());
         self.rules.send_if_modified(|now| {
             if matches!(now, InForce::Stopped) {
                 return false;
@@ -844,7 +886,10 @@ impl Runtime {
         };
         let handler = match kind {
             Kind::NamedTcp => None,
-            Kind::Tls | Kind::Http => rules.handlers.get(&name).copied(),
+            Kind::Tls | Kind::Http => match rules.judged_by(&name) {
+                Ok(h) => h,
+                Err(why) => return deny(&mut rec, &why),
+            },
         };
         // rules and refused addresses may have changed while the name was read and resolved, or
         // while connecting; both ways of passing ask again at each change
@@ -1386,6 +1431,7 @@ pub(crate) mod tests {
                 memory: Memory::new(),
                 logins: Arc::default(),
                 signer: Arc::default(),
+                room: Room::new(0),
             })
         }
     }

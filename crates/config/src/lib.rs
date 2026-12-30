@@ -106,6 +106,9 @@ pub struct Config {
     pub approval_keys: Vec<Key>,
     /// Ranges no name may resolve to or be connected to, on top of the built-in ones
     pub deny: Vec<(Ipv4Addr, u8)>,
+    /// The most memory that what the forges' handlers hold and work on may take, in MiB; by the
+    /// machine's when it is left out
+    pub forge_memory_mib: Option<u64>,
     pub tenants: Vec<Tenant>,
 }
 
@@ -267,6 +270,8 @@ struct RawConfig {
     #[serde(default)]
     deny: Vec<String>,
     #[serde(default)]
+    forge_memory_mib: Option<u64>,
+    #[serde(default)]
     tenants: Vec<RawTenant>,
 }
 
@@ -363,12 +368,7 @@ struct RawPeer {
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let bytes = std::fs::read(path).map_err(|e| ConfigError(format!("{}: {e}", path.display())))?;
     let at = |e: ConfigError| ConfigError(format!("{}: {e}", path.display()));
-    let c = parse_bytes(&bytes).map_err(at)?;
-    for t in &c.tenants {
-        forges::wired(t.forges.len())
-            .map_err(|e| at(ConfigError(format!("tenant {}: {e}", t.name))))?;
-    }
-    Ok(c)
+    parse_bytes(&bytes).map_err(at)
 }
 
 pub fn parse_bytes(bytes: &[u8]) -> Result<Config, ConfigError> {
@@ -441,6 +441,12 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
             })
         })
         .collect::<Result<_, _>>()?;
+    if raw
+        .forge_memory_mib
+        .is_some_and(|m| !(256..=1024).contains(&m))
+    {
+        return Err(ConfigError("forge_memory_mib: 256 to 1024".into()));
+    }
     if raw.tenants.len() > MAX_TENANTS {
         return Err(ConfigError(format!("tenants: more than {MAX_TENANTS}")));
     }
@@ -457,6 +463,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         records,
         approval_keys,
         deny,
+        forge_memory_mib: raw.forge_memory_mib,
         tenants,
     })
 }
@@ -694,7 +701,7 @@ tenants:
     }
 
     #[test]
-    fn a_file_with_a_forge_is_read_and_not_used_yet() {
+    fn a_file_with_a_forge_is_read() {
         let own = "    allow_domains: [.github.com]\n";
         let with = |more: &str| {
             GOOD.replace(
@@ -708,17 +715,12 @@ tenants:
         assert!(
             err(&with(&format!("{forge}{handled}"))).contains("in domain_handlers and in forges")
         );
-        let path = std::env::temp_dir().join(format!("sekimore-gw-forges-{}", std::process::id()));
-        std::fs::write(&path, with(forge)).unwrap();
-        let refused = load(&path).unwrap_err().0;
-        std::fs::write(&path, with("")).unwrap();
-        let fine = load(&path).is_ok();
-        std::fs::remove_file(&path).unwrap();
-        assert!(
-            refused.contains("tenant trusted: forges: this version"),
-            "{refused}"
-        );
-        assert!(fine);
+        let bound = |m: u64| parse(&format!("forge_memory_mib: {m}\n{}", with(forge)));
+        assert_eq!(bound(512).unwrap().forge_memory_mib, Some(512));
+        assert_eq!(parse(GOOD).unwrap().forge_memory_mib, None);
+        for m in [0, 255, 1025] {
+            assert!(bound(m).unwrap_err().0.contains("256 to 1024"), "{m}");
+        }
     }
 
     #[test]
