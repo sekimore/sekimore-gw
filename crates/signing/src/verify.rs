@@ -69,7 +69,8 @@ fn check(key: &[u8], algorithm: &str, data: &[u8], signature: &[u8]) -> Option<b
 pub(crate) fn rsa_size_fits(key: &[u8]) -> bool {
     let mut k = Reader(key);
     let n = k.string().and_then(|_| k.mpint()).and_then(|_| k.mpint());
-    n.is_some_and(|n| (256..=1024).contains(&n.len()))
+    // `ring` counts in whole bytes, so it takes some that are a few bits short
+    n.is_some_and(|n| (256..=1024).contains(&n.len()) && (n.len() > 256 || n[0] >= 0x80))
 }
 
 fn verify(how: &'static dyn VerificationAlgorithm, key: &[u8], data: &[u8], value: &[u8]) -> bool {
