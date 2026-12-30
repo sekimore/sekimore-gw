@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::api::{FAILED, Fail, USAGE, fail};
+use crate::api::{FAILED, Fail, MAYBE_DONE, USAGE, fail};
 use crate::args::{Args, commas, pair};
 use crate::github::{milestone, needed, needed_text, pull};
 use crate::go::{Go, object};
@@ -57,7 +57,7 @@ pub const COMMANDS: [(&str, &str, &str); 37] = [
     ),
     (
         "pr merge",
-        "--number <N> [--method merge|squash|rebase] [--title <TEXT>] [--message <TEXT>] [--delete-branch]",
+        "--number <N> [--method merge|squash|rebase] [--title <TEXT>] [--message <TEXT>] [--delete-branch] [--sha <COMMIT>]",
         "Merge a pull request",
     ),
     (
@@ -224,11 +224,7 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
             let body = body()?;
             let id = needed(args, "comment-id")?;
             if args.flag("inline")? {
-                done(
-                    "pr.comment_edit",
-                    json!({"number": n, "id": id, "body": body}),
-                    "ok",
-                )?
+                done("pr.comment_edit", json!({"id": id, "body": body}), "ok")?
             } else {
                 done("issue.comment_edit", json!({"id": id, "body": body}), "ok")?
             }
@@ -236,7 +232,7 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
         "pr comment-delete" | "issue comment-delete" => {
             let id = needed(args, "comment-id")?;
             if args.flag("inline")? {
-                done("pr.comment_delete", json!({"number": n, "id": id}), "ok")?
+                done("pr.comment_delete", json!({"id": id}), "ok")?
             } else {
                 done("issue.comment_delete", json!({"id": id}), "ok")?
             }
@@ -247,6 +243,13 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
                 fields["body"] = b.into();
             }
             let comments = review_comments(args)?;
+            let approves = raw(&fields, "/event").eq_ignore_ascii_case("APPROVE");
+            if comments.is_empty() && fields["body"].is_null() && !approves {
+                return fail(
+                    USAGE,
+                    "pr review needs --body, --comment or --comments-file",
+                );
+            }
             if !comments.is_empty() {
                 fields["comments"] = comments.into();
             }
@@ -452,8 +455,31 @@ fn review_comments(args: &mut Args) -> Result<Vec<Value>, Fail> {
     if let Some(path) = args.text("comments-file")?.filter(|p| !p.is_empty()) {
         let text = std::fs::read_to_string(&path)
             .or_else(|e| fail(FAILED, format!("reading {path}: {e}")))?;
+        // the gateway takes no larger request
+        if text.len() > 1 << 20 {
+            return fail(FAILED, format!("{path} is larger than 1 MiB"));
+        }
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let fits = |c: &Value| c["path"].is_string() && c["line"].is_u64() && c["body"].is_string();
+        let known = ["path", "line", "body", "start_line"];
+        let keys = |c: &Value| {
+            c.as_object()
+                .into_iter()
+                .flat_map(|o| o.keys().cloned())
+                .collect::<Vec<_>>()
+        };
+        let other = v.as_array().into_iter().flatten().flat_map(keys);
+        if let Some(k) = other.into_iter().find(|k| !known.contains(&k.as_str())) {
+            return fail(
+                FAILED,
+                format!("{path}: {k} is not known; there is path, line, body and start_line"),
+            );
+        }
+        let fits = |c: &Value| {
+            c["path"].is_string()
+                && c["line"].is_u64()
+                && c["body"].is_string()
+                && (c["start_line"].is_null() || c["start_line"].is_u64())
+        };
         match v {
             Value::Array(v) if v.iter().all(fits) => all.extend(v),
             _ => {
@@ -513,17 +539,42 @@ async fn pr_merge(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         }
     }
     let delete = args.flag("delete-branch")?;
+    let mut head = args.text("sha")?.unwrap_or_default();
     args.end()?;
+    let whole = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    if !head.is_empty() && !whole {
+        return fail(USAGE, "--sha is a whole commit, not a part of its name");
+    }
     let mut branch = String::new();
+    if delete || head.is_empty() {
+        match pull(go, number).await {
+            Ok(p) => {
+                branch = at(&p, "/head/ref");
+                if head.is_empty() {
+                    head = raw(&p, "/head/sha").into();
+                }
+            }
+            // to merge without reading is permitted
+            Err(e) if e.refused && !delete => {}
+            Err(e) => return Err(e),
+        }
+    }
     if delete {
         fields["delete_branch"] = true.into();
-        branch = at(&pull(go, number).await?, "/head/ref");
+    }
+    // so that the commit named below is the one that was merged, or nothing is
+    if !head.is_empty() {
+        fields["sha"] = head.as_str().into();
     }
     let v = go.send("pr.merge", fields).await?;
     if v["merged"] != true {
+        let said = match at(&v, "/message") {
+            m if m.is_empty() => m,
+            m => format!(": {m}"),
+        };
         return fail(
             FAILED,
-            format!("#{number} is not merged: {}", at(&v, "/message")),
+            format!("the answer does not say that #{number} is merged{said}{MAYBE_DONE}"),
         );
     }
     let how = if method.is_empty() {
@@ -537,6 +588,14 @@ async fn pr_merge(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         String::new()
     };
     go.out.say(format!("merged #{number}{how}{gone}"))?;
+    let made = at(&v, "/sha");
+    if !made.is_empty() {
+        let of = match line(&head) {
+            h if h.is_empty() => h,
+            h => format!(" at {h},"),
+        };
+        go.out.note(format!("sekimore: merged{of} as {made}"));
+    }
     if delete && gone.is_empty() {
         go.out.note(format!(
             "sekimore: {branch} is not deleted: {}",
@@ -584,7 +643,10 @@ async fn check(go: &mut Go<'_, '_>, args: &mut Args, words: &str) -> Result<(), 
     fields["checked"] = want.into();
     let v = go.send("issue.check", fields).await?;
     if v["task"]["checked"] != want {
-        return fail(FAILED, "issue.check: the answer cannot be read");
+        return fail(
+            FAILED,
+            format!("issue.check: the answer cannot be read{MAYBE_DONE}"),
+        );
     }
     let already = if v["changed"] == true { "" } else { "already " };
     let mark = if want { "[x]" } else { "[ ]" };
@@ -755,9 +817,7 @@ impl Go<'_, '_> {
         if int(&v, "/number") == 0 || raw(&v, "/html_url").is_empty() {
             return fail(
                 FAILED,
-                format!(
-                    "{op}: the answer cannot be read. It may have been carried out: look before you send it again"
-                ),
+                format!("{op}: the answer cannot be read{MAYBE_DONE}"),
             );
         }
         Ok(v)

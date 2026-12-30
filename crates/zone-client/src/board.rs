@@ -5,14 +5,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::api::{FAILED, Fail, USAGE, fail};
+use crate::api::{FAILED, Fail, MAYBE_DONE, USAGE, fail};
 use crate::args::{Args, commas};
 use crate::github::{needed, needed_text};
 use crate::go::Go;
 use crate::show::{self, at, int, list, raw};
 use crate::text::line;
 
-const FILTERS: &str = "[--status <VALUE>] [--field <NAME=VALUE>]… [--iteration current|next|previous] [--assignee <LOGIN|none>] [--milestone <TITLE|none>] [--labels a,b] [--repository <ORG/REPO>] [--state open|closed|all] [--type issue|pr|draft] [--since <DATE>]";
+const FILTERS: &str = "[--status <VALUE>] [--field <NAME=VALUE>]… [--iteration current|next|previous] [--assignee <LOGIN|none>] [--milestone <TITLE|none>] [--labels a,b] [--repository <ORG/REPO>] [--state open|closed|all] [--type issue|pr|draft] [--since <DATE>] [--archived|--include-archived]";
 
 /// Words, options and what it does.
 pub const COMMANDS: [(&str, &str, &str); 7] = [
@@ -67,6 +67,18 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
     })
 }
 
+/// The board's own items, or with `--archived` those put away, or with `--include-archived` both.
+fn items_of(board: String, args: &mut Args) -> Result<Value, Fail> {
+    let mut fields = json!({"board": board});
+    match (args.flag("archived")?, args.flag("include-archived")?) {
+        (true, true) => return fail(USAGE, "--archived does not go with --include-archived"),
+        (true, _) => fields["archived"] = "only".into(),
+        (_, true) => fields["archived"] = "include".into(),
+        _ => {}
+    }
+    Ok(fields)
+}
+
 /// `--board`: a number or a whole name; without it the only one there is.
 fn board(rules: &Value, args: &mut Args) -> Result<String, Fail> {
     if args.has("project-id") {
@@ -103,10 +115,8 @@ async fn update(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     );
     let value = needed_text(args, "value")?;
     args.end()?;
-    let value = match serde_json::from_str(&value) {
-        Ok(Value::Object(o)) => Value::Object(o),
-        _ => json!({"text": value}),
-    };
+    // what is no JSON is a text, as in 0.3
+    let value = serde_json::from_str(&value).unwrap_or_else(|_| json!({"text": value}));
     go.send(
         "project.update_item",
         json!({"board": board, "item_id": item, "field_id": field, "value": value}),
@@ -145,7 +155,7 @@ async fn add(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         Some(id) => go.out.say(format!("item: {id}")),
         None => fail(
             FAILED,
-            "project.add_item: the answer cannot be read. It may have been carried out: look at the board",
+            format!("project.add_item: the answer cannot be read{MAYBE_DONE}"),
         ),
     }
 }
@@ -271,7 +281,7 @@ fn text_of(v: &Value) -> String {
 }
 
 async fn list_items(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
-    let board = board(&go.description.rules, args)?;
+    let of = items_of(board(&go.description.rules, args)?, args)?;
     let f = Filter::read(args)?;
     let first = args.number("first")?;
     let (after, all, json) = (args.text("after")?, args.flag("all")?, args.flag("json")?);
@@ -286,10 +296,10 @@ async fn list_items(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     }
     let mut more = None;
     let nodes = if all || sorted || !f.0.is_empty() {
-        go.every("project.list", json!({"board": board})).await?
+        go.every("project.list", of).await?
     } else {
-        let mut fields =
-            json!({"board": board, "first": first.filter(|n| *n > 0).unwrap_or(20).min(100)});
+        let mut fields = of;
+        fields["first"] = json!(first.filter(|n| *n > 0).unwrap_or(20).min(100));
         if let Some(a) = after {
             fields["after"] = a.into();
         }
@@ -322,14 +332,11 @@ async fn list_items(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
 }
 
 async fn summary(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
-    let board = board(&go.description.rules, args)?;
+    let of = items_of(board(&go.description.rules, args)?, args)?;
     let by = args.text("by")?.unwrap_or_else(|| "Status".into());
     let f = Filter::read(args)?;
     args.end()?;
-    let rows = f.pick(
-        go.every("project.list", json!({"board": board})).await?,
-        &today(),
-    );
+    let rows = f.pick(go.every("project.list", of).await?, &today());
     go.out.say(summary_of(&rows, &by))
 }
 
@@ -378,14 +385,6 @@ struct Filter(Vec<(&'static str, String)>);
 
 impl Filter {
     fn read(args: &mut Args) -> Result<Filter, Fail> {
-        for gone in ["archived", "include-archived"] {
-            if args.flag(gone)? {
-                return fail(
-                    FAILED,
-                    format!("this client does not list archived items yet (--{gone})"),
-                );
-            }
-        }
         let mut all = Vec::new();
         for f in args.all("field")? {
             if f.split_once('=').is_none_or(|(k, _)| k.trim().is_empty()) {
@@ -531,6 +530,20 @@ fn today() -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_board_is_meant_by_its_whole_number() {
+        let rules = json!({"boards": [{"name": "orgs/o/projects/13"}, {"name": "orgs/o/projects/3"}, {"name": "users/u/projects/4"}, {"name": "orgs/o/projects/4"}]});
+        let of = |a: &str| {
+            let argv = ["x".to_string(), format!("--board={a}")];
+            super::board(&rules, &mut Args::read(&argv).unwrap().1).map_err(|e| e.code)
+        };
+        assert_eq!(of("3").unwrap(), "orgs/o/projects/3");
+        assert_eq!(of("orgs/o/projects/4").unwrap(), "orgs/o/projects/4");
+        for not_one in ["4", "1", "33", "projects/3", ""] {
+            assert_eq!(of(not_one), Err(USAGE), "{not_one}");
+        }
+    }
 
     #[test]
     fn dates() {

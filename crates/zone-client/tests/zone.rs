@@ -1,7 +1,7 @@
 //! The client against a stand-in for the gateway, over TLS with a tenant's CA: what a user of the
 //! command sees. The stand-in refuses arguments that the description does not have, and pages as
-//! the service says it does. `github.json` is made from the service's document, and the answers of
-//! the forge are written from memory: both have to be compared with the real ones.
+//! the service says it does. `github.json` is the service's own description (sekimore/sekimore-gw#59); the
+//! answers of the forge are written from memory and have to be compared with the real ones.
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
@@ -374,8 +374,10 @@ async fn pull_requests_are_narrowed_here_and_no_page_is_lost() {
     );
 }
 
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
 fn pull(n: u64) -> Value {
-    json!({"number": n, "title": "a\u{1b}[2J", "state": "open", "user": {"login": "ann"}, "base": {"ref": "main"}, "head": {"ref": "b", "sha": "c0ffee"},
+    json!({"number": n, "title": "a\u{1b}[2J", "state": "open", "user": {"login": "ann"}, "base": {"ref": "main"}, "head": {"ref": "b", "sha": HEAD},
         "changed_files": 1, "additions": 2, "deletions": 1, "comments": 3, "review_comments": 4, "html_url": "https://git.example/org/app/pull/5",
         "body": "one\r\ntwo\u{202e}", "merged": false, "mergeable": true})
 }
@@ -385,7 +387,7 @@ async fn a_failed_or_pending_check_is_seen_also_on_the_last_page() {
     let z = zone(None, |op, a| match op {
         "pr.view" => ok(pull(a["number"].as_u64().unwrap())),
         "ci.checks" => {
-            assert_eq!(a["ref"], "c0ffee");
+            assert_eq!(a["ref"], HEAD);
             let check = |n: u64| json!({"name": format!("c{n}"), "status": "completed", "conclusion": if n == 120 { "failure" } else { "success" }});
             page(a, "check_runs", &(1..=120).map(check).collect::<Vec<_>>())
         }
@@ -412,7 +414,7 @@ async fn a_failed_or_pending_check_is_seen_also_on_the_last_page() {
             v["head_sha"].as_str(),
             v["mergeable"].as_bool()
         ),
-        (Some("failure"), Some("c0ffee"), Some(true))
+        (Some("failure"), Some(HEAD), Some(true))
     );
     assert_eq!(
         z.good(&format!("github pr view --number 5 {R}")).await,
@@ -805,7 +807,7 @@ async fn changes_are_sent_as_the_service_takes_them_and_said_as_0_3_did() {
     let z = zone(None, |op, a| match op {
         "pr.create" | "issue.create" => ok(json!({"number": 9, "html_url": "https://git.example/org/app/9"})),
         "pr.view" => ok(pull(a["number"].as_u64().unwrap())),
-        "pr.merge" => ok(json!({"merged": true, "sha": "x", "branch_deleted": true})),
+        "pr.merge" => ok(json!({"merged": true, "branch_deleted": true})),
         "pr.reply" => ok(json!({"id": 50, "in_reply_to_id": 40})),
         "issue.milestones" => page(a, "", &[json!({"number": 3, "title": "1.0", "state": "open", "due_on": "2027-01-02T00:00:00Z", "open_issues": 1, "closed_issues": 2})]),
         "issue.check" => ok(json!({"changed": a["checked"] == true, "task": {"id": "x", "text": "do it", "checked": a["checked"]}})),
@@ -834,13 +836,13 @@ async fn changes_are_sent_as_the_service_takes_them_and_said_as_0_3_did() {
         (
             "pr comment-edit --number 5 --comment-id 7 --body x --inline",
             "pr.comment_edit",
-            json!({"number": 5, "id": 7, "body": "x"}),
+            json!({"id": 7, "body": "x"}),
             "ok",
         ),
         (
             "pr comment-delete --number 5 --comment-id 7 --inline",
             "pr.comment_delete",
-            json!({"number": 5, "id": 7}),
+            json!({"id": 7}),
             "ok",
         ),
         (
@@ -870,13 +872,13 @@ async fn changes_are_sent_as_the_service_takes_them_and_said_as_0_3_did() {
         (
             "pr merge --number 5 --method squash --delete-branch",
             "pr.merge",
-            json!({"number": 5, "merge_method": "squash", "delete_branch": true}),
+            json!({"number": 5, "merge_method": "squash", "delete_branch": true, "sha": HEAD}),
             "merged #5 (squash), deleted b",
         ),
         (
-            "pr merge --number 5",
+            "pr merge --number 5 --title T --message M",
             "pr.merge",
-            json!({"number": 5}),
+            json!({"number": 5, "commit_title": "T", "commit_message": "M", "sha": HEAD}),
             "merged #5",
         ),
         (
@@ -997,13 +999,164 @@ async fn changes_are_sent_as_the_service_takes_them_and_said_as_0_3_did() {
         sent["repo"] = "org/app".into();
         let last = z.asked.lock().unwrap().last().cloned();
         assert_eq!(last, Some((op.to_string(), sent)), "{line}");
+        // with an option that nobody knows nothing is sent, not even a question
+        let before = z.asked.lock().unwrap().len();
+        let (code, err) = z.bad(&format!("github {line} --nobody x {R}")).await;
+        assert_eq!(
+            (code, err.as_str()),
+            (2, "sekimore: unexpected argument \"--nobody\"\n"),
+            "{line}"
+        );
+        assert_eq!(z.asked.lock().unwrap().len(), before, "{line}");
     }
+}
+
+/// Every command that changes something, sent once whatever the answer is, and in doubt it says so.
+#[tokio::test]
+async fn a_change_is_sent_once_and_in_doubt_it_says_so() {
+    let changes = [
+        "pr create --head b --base main --title t",
+        "pr comment --number 5 --body x",
+        "pr comment-edit --number 5 --comment-id 4 --body x --inline",
+        "pr comment-delete --number 5 --comment-id 4",
+        "pr reply --number 5 --comment-id 4 --body x",
+        "pr review --number 5 --body x",
+        "pr resolve --number 5 --thread-id T",
+        "pr merge --number 5",
+        "pr merge --number 5 --delete-branch",
+        "pr close --number 5",
+        "pr draft --number 5",
+        "pr update --number 5 --title t",
+        "pr request-review --number 5 --reviewers a",
+        "issue create --title t",
+        "issue create --title t --parent 6",
+        "issue close --number 5",
+        "issue label --number 5 --labels x",
+        "issue unlabel --number 5 --labels a",
+        "issue assign --number 5 --assignees a",
+        "issue check --number 5 --match x",
+        "issue sub add --number 5 --sub 6",
+        "issue sub remove --number 5 --sub 6",
+        "issue milestone --number 5 --milestone m",
+        "ci dispatch --workflow w --ref main",
+        "ci rerun --run-id 5",
+        "ci cancel --run-id 5",
+        "project add-item --number 5",
+        "project update-item --item-id I --field-id F --value v",
+        "project archive --item-id I",
+    ];
+    let forge = json!({"message": "Server Error", "kind": "forge"}).to_string();
+    let said = json!({"message": "sekimore-gw: no answer. It may have been carried out: look before you send it again", "kind": "maybe_done"}).to_string();
+    for (status, body) in [
+        (0, ""),
+        (200, "<html>"),
+        (201, "{"),
+        (502, &forge),
+        (500, "oh"),
+        (504, &said),
+    ] {
+        let answer = body.to_string();
+        let z = zone(None, move |op, a| match op {
+            "pr.view" => ok(pull(5)),
+            "issue.view" => ok(issue(a["number"].as_u64().unwrap(), false)),
+            "issue.milestones" => page(a, "", &[json!({"number": 3, "title": "m"})]),
+            _ => text(status, &answer),
+        })
+        .await;
+        for line in changes {
+            z.asked.lock().unwrap().clear();
+            let line = if line.starts_with("project") && !line.contains("add-item") {
+                format!("github {line}")
+            } else {
+                format!("github {line} {R}")
+            };
+            let (code, err) = z.bad(&line).await;
+            assert!(
+                code == 1 && err.matches("may have been carried out").count() == 1,
+                "{status} {body} {line}: {err}"
+            );
+            let reads = ["pr.view", "issue.view", "issue.milestones"];
+            let sent = z
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|x| !reads.contains(&x.0.as_str()))
+                .count();
+            assert_eq!(sent, 1, "{status} {body} {line}");
+        }
+    }
+    // read, and no doubt about it
+    let z = zone(None, |_, _| text(502, "oh")).await;
+    let (_, err) = z.bad(&format!("github issue view --number 5 {R}")).await;
+    assert_eq!(err, "sekimore: HTTP 502: oh\n");
+}
+
+#[tokio::test]
+async fn a_merge_names_the_commit_it_was_of() {
+    let z = zone(None, |op, a| match op {
+        "pr.view" if a["number"] == 7 => text(
+            403,
+            &json!({"message": "no", "kind": "not_permitted"}).to_string(),
+        ),
+        "pr.view" => ok(pull(a["number"].as_u64().unwrap())),
+        "pr.merge" if a["number"] == 6 => ok(json!({"message": "queued"})),
+        _ => ok(json!({"merged": true, "sha": "c0ffee"})),
+    })
+    .await;
+    let sent = || {
+        z.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|x| (x.0.clone(), x.1["sha"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let line = |more: &str| format!("github pr merge {R} --number {more}");
+    let note = |h: &str| {
+        (
+            0,
+            "merged #5\n".to_string(),
+            format!("sekimore: merged at {h}, as c0ffee\n"),
+        )
+    };
+    assert_eq!(z.sh(&line("5")).await, note(HEAD));
+    // the one that was reviewed: it is not looked up
+    let other = "b".repeat(40);
+    z.asked.lock().unwrap().clear();
+    assert_eq!(z.sh(&line(&format!("5 --sha {other}"))).await, note(&other));
+    assert_eq!(sent(), [("pr.merge".to_string(), json!(other))]);
+    // half a name of a commit is never the head: said here, not as "it has moved"
+    z.asked.lock().unwrap().clear();
+    let (code, err) = z.bad(&line("5 --sha bbbbbbb")).await;
+    assert!(
+        code == 2 && err.contains("--sha is a whole commit"),
+        "{err}"
+    );
+    assert!(sent().is_empty());
+    // merging without reading is permitted
+    assert_eq!(
+        z.sh(&line("7")).await,
+        (
+            0,
+            "merged #7\n".into(),
+            "sekimore: merged as c0ffee\n".into()
+        )
+    );
+    let (code, err) = z.bad(&line("6")).await;
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            1,
+            "sekimore: the answer does not say that #6 is merged: queued. It may have been carried out: look before you send it again\n"
+        )
+    );
 }
 
 #[tokio::test]
 async fn a_change_that_is_not_made_or_not_known_is_said() {
     let z = zone(None, |op, a| match op {
-        "pr.view" => ok(pull(5)),
+        "pr.view" => ok(pull(a["number"].as_u64().unwrap())),
         "pr.merge" if a["number"] == 5 => ok(
             json!({"merged": true, "branch_deleted": false, "branch_message": "it is protected"}),
         ),
@@ -1069,10 +1222,61 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
         ("issue sub add --number 5", 2),
         ("issue sub add --number 5 --sub x", 1),
         ("ci dispatch --workflow a --ref b --input k", 2),
+        ("issue close --number 0", 2),
+        ("pr comment-delete --number 5 --comment-id 0", 2),
+        ("pr review --number 5", 2),
+        ("pr review --number 5 --event request_changes", 2),
     ] {
         assert_eq!(z.bad(&format!("github {line} {R}")).await.0, code, "{line}");
     }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let big = format!(
+        r#"[{{"path":"a","line":1,"body":"{}"}}]"#,
+        "x".repeat(1 << 20)
+    );
+    for (name, content, why) in [
+        ("big.json", big.as_str(), "is larger than 1 MiB"),
+        (
+            "side.json",
+            r#"[{"path":"a","line":1,"body":"x","side":"LEFT"}]"#,
+            "side is not known",
+        ),
+        (
+            "start.json",
+            r#"[{"path":"a","line":3,"body":"x","start_line":"1"}]"#,
+            "is not [{path",
+        ),
+    ] {
+        let file = dir.join(name);
+        std::fs::write(&file, content).unwrap();
+        let (code, err) = z
+            .bad(&format!(
+                "github pr review --number 5 --comments-file {} {R}",
+                file.display()
+            ))
+            .await;
+        assert!(code == 1 && err.contains(why), "{name}: {err}");
+    }
     assert!(z.asked.lock().unwrap().is_empty());
+    // approving needs no words
+    z.good(&format!("github pr review --number 5 --event APPROVE {R}"))
+        .await;
+}
+
+#[tokio::test]
+async fn what_may_not_be_read_is_not_called_none() {
+    let z = zone(None, |op, _| match op {
+        "repo.labels" => text(
+            403,
+            &json!({"message": "not permitted", "kind": "not_permitted"}).to_string(),
+        ),
+        _ => ok(json!([])),
+    })
+    .await;
+    assert_eq!(
+        z.good(&format!("github repo vocabulary {R}")).await,
+        "labels:     (not read: not permitted)\nassignees:  (none)\nmilestones: (none)\n"
+    );
 }
 
 #[tokio::test]
@@ -1235,10 +1439,28 @@ async fn a_board_is_read_page_by_page_and_as_a_whole_when_it_is_narrowed() {
         last,
         json!({"board": "orgs/org/projects/3", "item_id": "I", "field_id": "F", "value": {"singleSelectOptionId": "o"}})
     );
-    assert_eq!(
-        z.good("github project archive --item-id I").await,
-        "archived I\n"
-    );
+    // as in 0.3: what is JSON goes as it is, all else is a text
+    for (given, sent) in [
+        ("5", json!(5)),
+        ("v", json!({"text": "v"})),
+        ("{bad", json!({"text": "{bad"})),
+    ] {
+        z.good(&format!(
+            "github project update-item --item-id I --field-id F --value {given}"
+        ))
+        .await;
+        assert_eq!(z.asked.lock().unwrap().last().unwrap().1["value"], sent);
+    }
+    for (words, op) in [
+        ("archive", "project.archive"),
+        ("unarchive", "project.unarchive"),
+    ] {
+        assert_eq!(
+            z.good(&format!("github project {words} --item-id I")).await,
+            format!("{words}d I\n")
+        );
+        assert_eq!(z.asked.lock().unwrap().last().unwrap().0, op);
+    }
     assert_eq!(
         z.bad("github project list --board 4").await,
         (
@@ -1247,7 +1469,14 @@ async fn a_board_is_read_page_by_page_and_as_a_whole_when_it_is_narrowed() {
         )
     );
     assert_eq!(z.bad("github project list --all --first 3").await.0, 2);
-    assert_eq!(z.bad("github project list --archived").await.0, 1);
+    for (option, want) in [("archived", "only"), ("include-archived", "include")] {
+        z.good(&format!("github project list --{option} --all"))
+            .await;
+        let last = z.asked.lock().unwrap().last().cloned().unwrap().1;
+        assert_eq!(last["archived"], want);
+    }
+    let both = "github project list --archived --include-archived";
+    assert_eq!(z.bad(both).await.0, 2);
 }
 
 fn a_run(n: u64, workflow: &str) -> Value {

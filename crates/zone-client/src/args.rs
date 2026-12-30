@@ -77,7 +77,12 @@ impl Args {
     }
 
     pub fn number(&mut self, name: &str) -> Result<Option<u64>, Fail> {
-        self.text(name)?.map(|t| number(name, &t)).transpose()
+        let n = self.text(name)?.map(|t| number(name, &t)).transpose()?;
+        let of_a_thing = name == "number" || name.ends_with("-id");
+        if of_a_thing && n == Some(0) {
+            return fail(USAGE, format!("--{name}: there is no 0"));
+        }
+        Ok(n)
     }
 
     /// `--json`, and `--json=false`.
