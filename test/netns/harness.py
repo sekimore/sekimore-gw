@@ -213,7 +213,9 @@ def start():
     unit = open("/usr/lib/systemd/system/sekimore-gw.service").read()
     caps = next(l for l in unit.splitlines() if l.startswith("CapabilityBoundingSet=")).split("=")[1]
     caps = ",".join("+" + c.lower().replace("cap_", "") for c in caps.split())
-    p = subprocess.Popen(["setpriv", "--bounding-set", "-all," + caps, "--groups", str(GID),
+    # without the capabilities the service cannot raise this limit itself
+    limit = ["prlimit", "--memlock=unlimited"] if "LimitMEMLOCK=infinity" in unit.splitlines() else []
+    p = subprocess.Popen([*limit, "setpriv", "--bounding-set", "-all," + caps, "--groups", str(GID),
                           "/usr/bin/sekimore-gw", "serve"], stdout=open(LOG, "a"), stderr=subprocess.STDOUT)
     for _ in range(100):
         try:
