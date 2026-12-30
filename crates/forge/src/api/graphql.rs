@@ -37,6 +37,12 @@ const UPDATE: &str = "mutation($project:ID!,$item:ID!,$field:ID!,$value:ProjectV
 const ARCHIVE: &str = "mutation($project:ID!,$item:ID!){ archiveProjectV2Item(input:{projectId:$project,itemId:$item}){ item{ id } } }";
 const UNARCHIVE: &str = "mutation($project:ID!,$item:ID!){ unarchiveProjectV2Item(input:{projectId:$project,itemId:$item}){ item{ id } } }";
 
+/// Which board an item and a field are on. The forge is not known to refuse those of another
+/// board than the one named with them.
+pub const PARTS: &str = "query($item:ID!,$field:ID!){ item: node(id:$item){ ... on ProjectV2Item { project{ id } } } field: node(id:$field){ ... on ProjectV2FieldCommon { project{ id } } } }";
+pub const PART: &str =
+    "query($item:ID!){ item: node(id:$item){ ... on ProjectV2Item { project{ id } } } }";
+
 /// What the operation is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum About {

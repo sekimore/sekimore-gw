@@ -47,7 +47,8 @@ pub enum Extra {
     OwnComment,
     /// The tag of a new release exists: the forge would make one, past the rules for tags
     NewRelease,
-    /// Taking a draft out of draft needs `release:publish`
+    /// Taking a draft out of draft needs `release:publish`, and so does moving `latest` to a
+    /// release that is out already
     EditRelease,
     /// The list has pull requests among the issues
     IssueList,
@@ -349,7 +350,8 @@ pub const OPS: &[Op] = &[
             AFTER,
         ],
     ),
-    // CI
+    // CI. A dispatch takes any branch and any inputs: with `ci:dispatch` a zone can start what
+    // the workflows of the repository do, deployments included
     get("ci.workflows", "/actions/workflows", CI_READ, PAGED),
     get(
         "ci.runs",

@@ -821,6 +821,17 @@ fn boards_by_name_with_the_gateways_own_queries() {
         if b["query"]
             .as_str()
             .unwrap()
+            .contains("item: node(id:$item)")
+        {
+            let on = |v: &Value| {
+                v.as_str().map(|v| json!({"project": {"id": if v.contains("OTHER") { "PVT_2" } else { "PVT_1" }}}))
+            };
+            let v = &b["variables"];
+            return ok(json!({"data": {"item": on(&v["item"]), "field": on(&v["field"])}}));
+        }
+        if b["query"]
+            .as_str()
+            .unwrap()
             .contains("projectV2(number:$number)")
         {
             return ok(json!({"data": {"owner": {"projectV2": {"id": "PVT_1"}}}}));
@@ -847,8 +858,9 @@ fn boards_by_name_with_the_gateways_own_queries() {
 
     let set = json!({"board": "orgs/org/projects/3", "item_id": "PVTI_1", "field_id": "F", "value": {"singleSelectOptionId": "o"}});
     let r = named(&f, "project.update_item", set.clone(), say);
+    assert_eq!(r.sent.len(), 3);
     assert_eq!(
-        r.sent[1].body.as_ref().unwrap()["variables"],
+        r.sent[2].body.as_ref().unwrap()["variables"],
         json!({"project": "PVT_1", "item": "PVTI_1", "field": "F", "value": {"singleSelectOptionId": "o"}})
     );
     let r = named(
@@ -992,4 +1004,264 @@ fn the_kinds_of_objects_a_push_builds_on() {
     ] {
         assert!(say(status, v.clone()).is_err(), "{v}");
     }
+}
+
+#[test]
+fn an_item_or_field_of_another_board_is_not_touched() {
+    let f = forge("project:update_item", "");
+    let run = |op: &str, item: &str, field: Option<&str>, parts: Value| {
+        let mut fields = json!({"board": "orgs/org/projects/3", "item_id": item});
+        if let Some(field) = field {
+            fields["field_id"] = json!(field);
+            fields["value"] = json!({"text": "x"});
+        }
+        let r = named(&f, op, fields, move |_, b| {
+            let q = b.unwrap()["query"].as_str().unwrap();
+            if q.contains("projectV2(number") {
+                return ok(json!({"data": {"owner": {"projectV2": {"id": "PVT_1"}}}}));
+            }
+            if q.starts_with("mutation") {
+                ok(json!({"data": {}}))
+            } else {
+                ok(json!({"data": parts}))
+            }
+        });
+        (r.sent.len(), r.kind().to_string())
+    };
+    let on = |b: &str| json!({"project": {"id": b}});
+    let refused = (2, "not_on_board".to_string());
+    let done = (3, "answered".to_string());
+    let update = |parts| run("project.update_item", "I", Some("F"), parts);
+    assert_eq!(
+        update(json!({"item": on("PVT_1"), "field": on("PVT_1")})),
+        done
+    );
+    assert_eq!(
+        update(json!({"item": on("PVT_2"), "field": on("PVT_1")})),
+        refused
+    );
+    assert_eq!(
+        update(json!({"item": on("PVT_1"), "field": on("PVT_2")})),
+        refused
+    );
+    // an id of something else, or of nothing
+    assert_eq!(update(json!({"item": {}, "field": on("PVT_1")})), refused);
+    assert_eq!(update(json!({"item": on("PVT_1"), "field": null})), refused);
+    assert_eq!(update(Value::Null), refused);
+    for op in ["project.archive", "project.unarchive"] {
+        assert_eq!(run(op, "I", None, json!({"item": on("PVT_1")})), done);
+        assert_eq!(run(op, "I", None, json!({"item": on("PVT_2")})), refused);
+    }
+}
+
+#[test]
+fn a_head_never_names_a_fork() {
+    let y = "permissions: {allow: [pr:create]}\nrepos: [{name: org/app, mode: read-write, push: ['*'], bases: [main]}]";
+    let f = Forge::new(&serde_yaml_ng::from_str::<ForgeDoc>(y).unwrap()).unwrap();
+    let head = |h: &str| {
+        let r = http(
+            &f,
+            "POST",
+            "/repos/org/app/pulls",
+            json!({"title": "t", "head": h, "base": "main"}),
+            |_, _| Canned(201, None, "{}".into()),
+        );
+        let sent = r.sent.first().map(|s| {
+            s.body.clone().unwrap()["head"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        });
+        (r.kind().to_string(), sent)
+    };
+    for (h, sent) in [("x", "x"), ("org:x", "x"), ("ORG:me/x", "me/x")] {
+        assert_eq!(head(h), ("answered".into(), Some(sent.into())), "{h}");
+    }
+    for h in [
+        "evil:x",
+        "org:evil:x",
+        "org:evil:app:x",
+        "org:org:x",
+        ":x",
+        "org:",
+        "",
+        "me/../main",
+        "x\ny",
+        "a b",
+        "org:x:",
+    ] {
+        assert_eq!(head(h), ("head_not_allowed".into(), None), "{h:?}");
+    }
+}
+
+#[test]
+fn a_reply_that_cannot_be_read_is_no_answer() {
+    let f = forge(
+        "issue:read, repo:read, ci:read, issue:comment, project:read",
+        "",
+    );
+    let list = json!([issue(1, false), issue(2, true)]).to_string();
+    let deep = format!(
+        "[{{\"pull_request\":{{}},\"x\":{}{}}}]",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    for body in [
+        &list[..list.len() - 1],
+        &deep,
+        "",
+        "<html>",
+        "{\"temp_clone_token\":\"AAAB\"",
+    ] {
+        for t in ["/repos/org/app/issues", "/repos/org/app"] {
+            let r = http(&f, "GET", t, Value::Null, |_, _| {
+                Canned(200, None, body.into())
+            });
+            assert_eq!(r.kind(), "forge_reply", "{t} {body}");
+        }
+    }
+    let r = named(
+        &f,
+        "project.list",
+        json!({"board": "orgs/org/projects/3"}),
+        |_, _| Canned(200, None, "{\"data\":".into()),
+    );
+    assert_eq!(r.kind(), "forge_reply");
+    // what has nothing to say may be empty, and a log is a text
+    let f = forge("ci:rerun, ci:read", "");
+    let r = http(
+        &f,
+        "POST",
+        "/repos/org/app/actions/runs/1/cancel",
+        Value::Null,
+        |_, _| Canned(202, None, String::new()),
+    );
+    assert_eq!(r.end.unwrap().status, 202);
+    let r = http(
+        &f,
+        "GET",
+        "/repos/org/app/actions/jobs/1/logs",
+        Value::Null,
+        |_, _| Canned(200, None, "{ not json".into()),
+    );
+    assert_eq!(r.end.unwrap().body, b"{ not json");
+}
+
+#[test]
+fn a_reply_about_something_else_decides_nothing() {
+    let own = json!({"full_name": "org/app"});
+    let mut other = pull("me/x", own, "main");
+    other["number"] = json!(8);
+    let f = forge(
+        "pr:merge, pr:create, project:add_item, issue:read, pr:read, release:create",
+        "",
+    );
+    let say = |v: Value| move |_: &str, _: Option<&Value>| ok(v.clone());
+    let r = http(
+        &f,
+        "PUT",
+        "/repos/org/app/pulls/7/merge",
+        json!({}),
+        say(other.clone()),
+    );
+    assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"));
+    for op in ["pr.ready", "pr.draft"] {
+        let r = named(
+            &f,
+            op,
+            json!({"repo": "org/app", "number": 7}),
+            say(other.clone()),
+        );
+        assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"), "{op}");
+    }
+    let add = json!({"board": "orgs/org/projects/3", "repo": "org/app", "number": 7});
+    let r = named(&f, "project.add_item", add, say(issue(9, false)));
+    assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"));
+    for tag in ["refs/tags/v1.1", "refs/heads/v1", ""] {
+        let r = http(
+            &f,
+            "POST",
+            "/repos/org/app/releases",
+            json!({"tag_name": "v1"}),
+            say(json!({"ref": tag})),
+        );
+        assert_eq!((r.sent.len(), r.kind()), (1, "no_tag"), "{tag}");
+    }
+}
+
+#[test]
+fn only_what_may_be_read_goes_on_a_board() {
+    let add = |allow: &str, is_pull| {
+        let f = forge(&format!("project:add_item, {allow}"), "");
+        let r = named(
+            &f,
+            "project.add_item",
+            json!({"board": "orgs/org/projects/3", "repo": "org/app", "number": 7}),
+            move |what, _| {
+                if what.starts_with("GET") {
+                    ok(issue(7, is_pull))
+                } else {
+                    ok(json!({"data": {"owner": {"projectV2": {"id": "P"}}}}))
+                }
+            },
+        );
+        (r.sent.len(), r.kind().to_string())
+    };
+    let (done, refused) = (
+        (3, "answered".to_string()),
+        (1, "not_permitted".to_string()),
+    );
+    assert_eq!(
+        (add("issue:read", false), add("issue:read", true)),
+        (done.clone(), refused.clone())
+    );
+    assert_eq!(
+        (add("pr:read", false), add("pr:read", true)),
+        (refused, done)
+    );
+    assert_eq!(add("repo:read", false), (0, "not_permitted".into()));
+}
+
+#[test]
+fn a_comment_of_nobody_is_not_the_persons() {
+    let f = forge("issue:comment_update, pr:comment_update", "");
+    for (author, me) in [("", ""), ("me", ""), ("", "me")] {
+        let r = http(
+            &f,
+            "PATCH",
+            "/repos/org/app/issues/comments/5",
+            json!({"body": "x"}),
+            move |what, _| match what {
+                "GET /user" => ok(json!({"login": me})),
+                _ => ok(
+                    json!({"user": {"login": author}, "issue_url": "https://api.github.com/repos/org/app/issues/7"}),
+                ),
+            },
+        );
+        assert_eq!(
+            (r.sent.len(), r.kind()),
+            (2, "not_own_comment"),
+            "{author:?} {me:?}"
+        );
+    }
+}
+
+#[test]
+fn latest_moves_only_with_publish() {
+    let edit = |allow: &str| {
+        let f = forge(allow, "");
+        let r = http(
+            &f,
+            "PATCH",
+            "/repos/org/app/releases/9",
+            json!({"make_latest": "true"}),
+            |_, _| ok(json!({"id": 9, "draft": false, "tag_name": "v1"})),
+        );
+        (r.sent.len(), r.kind().to_string())
+    };
+    assert_eq!(edit("release:create"), (0, "not_permitted".into()));
+    assert_eq!(
+        edit("release:create, release:publish"),
+        (2, "answered".into())
+    );
 }
