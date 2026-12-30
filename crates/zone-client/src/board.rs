@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 
 use crate::api::{FAILED, Fail, MAYBE_DONE, USAGE, fail};
-use crate::args::{Args, commas};
+use crate::args::Args;
 use crate::github::{needed, needed_text};
 use crate::go::Go;
 use crate::show::{self, at, int, list, raw};
@@ -39,7 +39,7 @@ pub const COMMANDS: [(&str, &str, &str); 7] = [
     (
         "project update-item",
         "--item-id <ID> --field-id <ID> --value '{\"singleSelectOptionId\": \"…\"}' [--board <N>]",
-        "Set a field of an item",
+        "Set a field of an item; {\"text\": \"\"} empties a text",
     ),
     (
         "project archive",
@@ -153,11 +153,15 @@ async fn add(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     let v = go
         .send(
             "project.add_item",
-            json!({"board": board, "number": number}),
+            json!({"board": &board, "number": number}),
         )
         .await?;
     match find_id(&v) {
-        Some(id) => go.out.say(format!("item: {id}")),
+        Some(id) => {
+            // somebody else's board can have the number that was meant
+            go.out.note(format!("sekimore: on {}", line(&board)));
+            go.out.say(format!("item: {id}"))
+        }
         None => fail(
             FAILED,
             format!("project.add_item: the answer cannot be read{MAYBE_DONE}"),
@@ -289,7 +293,11 @@ async fn list_items(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     let of = items_of(board(&go.description.rules, args)?, args)?;
     let f = Filter::read(args)?;
     let first = args.number("first")?;
-    let (after, all, json) = (args.text("after")?, args.flag("all")?, args.flag("json")?);
+    let (after, all, json) = (
+        args.loose("after")?.filter(|a| !a.is_empty()),
+        args.flag("all")?,
+        args.flag("json")?,
+    );
     let sorted = match args.text("sort")?.as_deref() {
         None => false,
         Some("updated") => true,
@@ -392,7 +400,9 @@ impl Filter {
     fn read(args: &mut Args) -> Result<Filter, Fail> {
         let mut all = Vec::new();
         for f in args.all("field")? {
-            if f.split_once('=').is_none_or(|(k, _)| k.trim().is_empty()) {
+            if f.split_once('=')
+                .is_none_or(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
+            {
                 return fail(FAILED, format!("--field {f:?}: write Name=value"));
             }
             all.push(("field", f));
@@ -412,7 +422,7 @@ impl Filter {
             }
             all.push((k, v));
         }
-        for l in commas(&args.text("labels")?.unwrap_or_default()) {
+        for l in args.list("labels")? {
             all.push(("label", l));
         }
         if let Some(s) = args.text("since")? {

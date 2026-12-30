@@ -76,7 +76,8 @@ impl Part {
         };
         let part = Part {
             limit: limit as usize,
-            after: args.text("after")?,
+            // a loop begins with an empty one
+            after: args.loose("after")?.filter(|a| !a.is_empty()),
             all: args.flag("all")?,
             json: args.flag("json")?,
         };

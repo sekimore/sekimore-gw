@@ -11,6 +11,11 @@ Copyright: See /usr/share/doc/sekimore-gw/THIRD-PARTY.md
 License: See /usr/share/doc/sekimore-gw/THIRD-PARTY.md
  Each crate's licence and notices are reproduced in THIRD-PARTY.md.
 
+Files: The Rust standard library, linked into the same two programs
+Copyright: See /usr/share/doc/sekimore-gw/rust-library.copyright
+License: See /usr/share/doc/sekimore-gw/rust-library.copyright
+ Its notices, and those of what it contains, are reproduced there.
+
 Files: Parts of the GNU C Library linked into /usr/lib/sekimore-gw/*/zone/sekimore
 Copyright: The Free Software Foundation and the contributors of the GNU C Library
 License: LGPL-2.1-or-later
