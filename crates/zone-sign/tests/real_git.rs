@@ -141,9 +141,12 @@ impl Zone {
         self.git(&["commit", "-q", "--allow-empty", "-m", "x"])
     }
 
+    /// Git 2.47 leaves files of its own there.
     fn nothing_left(&self) {
-        let left: Vec<_> = fs::read_dir(self.dir.join("tmp")).unwrap().collect();
-        assert!(left.is_empty(), "{left:?}");
+        let all = fs::read_dir(self.dir.join("tmp")).unwrap();
+        let names = all.map(|f| f.unwrap().file_name().into_string().unwrap());
+        let ours: Vec<_> = names.filter(|n| n.starts_with("sekimore")).collect();
+        assert!(ours.is_empty(), "{ours:?}");
     }
 }
 
