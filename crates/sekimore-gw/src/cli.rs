@@ -163,6 +163,11 @@ fn status_line(v: &Value) -> String {
     if v["approval_keys"].as_array().is_some_and(Vec::is_empty) {
         l.push_str(", no approval key: rules are refused");
     }
+    if v["mode"] == "managed" {
+        if let Some(e) = v["secrets"]["error"].as_str() {
+            l.push_str(&format!(", no secrets ({})", one_line(&e)));
+        }
+    }
     if let Some(e) = v["last_reload"]["error"].as_str() {
         l.push_str(&format!(", last reload failed ({})", one_line(&e)));
     }

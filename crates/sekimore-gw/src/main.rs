@@ -8,6 +8,7 @@ mod http;
 mod log;
 mod manage;
 mod record;
+mod scan;
 mod secrets;
 mod serve;
 mod tenant;
