@@ -20,8 +20,8 @@ use hyper::{Method, Request, Response, StatusCode, Uri, Version, client, server}
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sekimore_gw_core::HandlerKind;
 use sekimore_gw_handler::{
-    self as handler, Body, BoxError, Forward, Outgoing, Refusal, Secret, SendError, Sending,
-    Upstream, Verdict, full,
+    self as handler, Body, BoxError, Forward, Outgoing, Refusal, SendError, Sending, Upstream,
+    Verdict, full,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -203,7 +203,7 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             .boxed_unsync()
         });
         checked.map_err(Stop::Refused)?;
-        let judged = handler.judge(r, &NoUpstream).await;
+        let judged = handler.judge(r, Arc::new(NoUpstream)).await;
         let Forward { operation, request } = match judged {
             Verdict::Refuse(why) => return Err(Stop::Refused(why)),
             Verdict::Forward(f) => f,
@@ -271,9 +271,7 @@ impl Upstream for NoUpstream {
         Box::pin(std::future::ready(Err(SendError::Failed(why.into()))))
     }
 
-    fn credential(&self) -> Option<Arc<Secret>> {
-        None
-    }
+    fn mask(&self, _: &mut Vec<u8>) {}
 }
 
 /// The request as it goes on: to `name`, whatever the handler made of it.

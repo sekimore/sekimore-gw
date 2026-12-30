@@ -44,7 +44,7 @@ pub type Judging<'a> = Pin<Box<dyn Future<Output = Verdict> + Send + 'a>>;
 pub trait Handler: Send + Sync {
     /// Judges one request. It has passed `target::check`. Dropped when the client goes away or
     /// the rules change.
-    fn judge<'a>(&'a self, request: Request<Body>, up: &'a dyn Upstream) -> Judging<'a>;
+    fn judge<'a>(&'a self, request: Request<Body>, up: Arc<dyn Upstream>) -> Judging<'a>;
 
     /// Whether it takes a path apart before it undoes the escapes. `target::check` then lets an
     /// encoded `/` pass, as APIs have it for a `/` in a name.
@@ -60,8 +60,8 @@ pub trait Upstream: Send + Sync {
     /// stays without its end.
     fn send(&self, r: Outgoing) -> Sending<'_>;
 
-    /// The credential as it is now, to find it in what comes back. `None`: there is none.
-    fn credential(&self) -> Option<Arc<Secret>>;
+    /// Masks the credentials in a text the handler wrote. A response of `send` is masked already.
+    fn mask(&self, text: &mut Vec<u8>);
 }
 
 pub type Sending<'a> = Pin<Box<dyn Future<Output = Result<Response<Body>, SendError>> + Send + 'a>>;
@@ -69,8 +69,8 @@ pub type Sending<'a> = Pin<Box<dyn Future<Output = Result<Response<Body>, SendEr
 pub struct Outgoing {
     /// For the record, as in `Forward`
     pub operation: Cow<'static, str>,
-    /// Without a credential any name, also one the zone may not reach: the address filter and the
-    /// check of the certificate hold for all. With one, a name the rules tie the credential to.
+    /// A name in the tenant's rules: in `allow_domains`, or named by the rule the handler is for.
+    /// With a credential, one the rules tie that credential to.
     pub host: String,
     pub auth: Auth,
     /// Of its URI only the path and query count
@@ -78,16 +78,22 @@ pub struct Outgoing {
 }
 
 /// How the gateway writes the credential into `Authorization`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `secret` is its name in the rules: a handler never has the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Auth {
     None,
-    Bearer,
-    Basic { user: &'static str },
+    Bearer {
+        secret: Arc<str>,
+    },
+    Basic {
+        user: &'static str,
+        secret: Arc<str>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendError {
-    /// Nothing was sent: there is no credential, or it is not for this host
+    /// Nothing was sent: there is no such credential, or it is not for this host
     NoCredential(String),
     Failed(String),
 }
@@ -100,25 +106,6 @@ impl fmt::Display for SendError {
 }
 
 impl std::error::Error for SendError {}
-
-/// A value that is shown to nobody.
-pub struct Secret(String);
-
-impl Secret {
-    pub fn new(value: String) -> Secret {
-        Secret(value)
-    }
-
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(…)")
-    }
-}
 
 pub enum Verdict {
     Refuse(Refusal),
