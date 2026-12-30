@@ -5,14 +5,17 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD as STANDARD;
 
 struct Zone {
     dir: PathBuf,
@@ -181,6 +184,45 @@ fn a_key_of_the_zones_own_does_not_go_to_the_gateway() {
     ok(&mut z.git(&["verify-commit", "HEAD"]));
 }
 
+/// A gateway that shows a key, signs nothing and says why; without a key it says that.
+#[test]
+fn what_the_gateway_says_reaches_the_person() {
+    let ip = "127.0.0.6";
+    let z = Zone::new(ip, "ed25519");
+    let public = fs::read_to_string(z.dir.join("key.pub")).unwrap();
+    let l = TcpListener::bind((ip, 15002)).unwrap();
+    let blob = STANDARD.decode(public.split(' ').nth(1).unwrap()).unwrap();
+    let framed = |b: &[u8]| [&(b.len() as u32).to_be_bytes(), b].concat();
+    let shown = [vec![12, 0, 0, 0, 1], framed(&blob), framed(b"")].concat();
+    let empty = Arc::new(AtomicBool::new(false));
+    let none = empty.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            let mut n = [0; 4];
+            while c.read_exact(&mut n).is_ok() {
+                let mut m = vec![0; u32::from_be_bytes(n) as usize];
+                c.read_exact(&mut m).unwrap();
+                let a = match m[0] {
+                    11 if none.load(Ordering::SeqCst) => vec![12, 0, 0, 0, 0],
+                    11 => shown.clone(),
+                    27 => [vec![6], framed(b"because\x1b of this")].concat(),
+                    _ => vec![5],
+                };
+                c.write_all(&framed(&a)).unwrap();
+            }
+        }
+    });
+    let e = fails(&mut z.commit());
+    assert!(
+        e.contains("sekimore: not signed: because  of this\n"),
+        "{e}"
+    );
+    empty.store(true, Ordering::SeqCst);
+    let e = fails(&mut z.commit());
+    assert!(e.contains("sekimore: because  of this\n"), "{e}");
+}
+
 #[test]
 fn a_commit_that_is_not_signed_fails_and_says_why() {
     let z = Zone::new("127.0.0.5", "ed25519");
@@ -196,7 +238,7 @@ fn a_commit_that_is_not_signed_fails_and_says_why() {
         .args(["-q", "-N", "", "-t", "ed25519", "-f", &again]));
     ok(z.host("ssh-add").args(["-q", "-D"]));
     let e = fails(&mut z.commit());
-    assert!(e.contains("ssh-add has not added it"), "{e}");
+    assert!(e.contains("does not show a key"), "{e}");
     ok(z.host("ssh-add").args(["-q", &again]));
 
     // the key goes between the list and the signature

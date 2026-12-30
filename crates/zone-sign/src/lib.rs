@@ -11,12 +11,13 @@
 //! No names are looked up, so it can be linked statically.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use base64::Engine;
@@ -27,8 +28,10 @@ const PORT: u16 = 15002;
 const CONNECT: Duration = Duration::from_secs(5);
 /// For the list of keys: other requests of the zone may be before it.
 const LIST: Duration = Duration::from_secs(100);
-/// The longest list the gateway sends has one key.
-const MAX_LIST: usize = 64 << 10;
+/// The longest message of either side has one key.
+const MAX: usize = 64 << 10;
+/// Asks the gateway why the last request was refused or the list was empty.
+const WHY: &[u8] = b"\x1b\0\0\0\x0fwhy@sekimore-gw";
 
 /// Does what git asks, with the arguments after the program's name; the exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -82,29 +85,17 @@ fn connect(to: SocketAddrV4) -> Result<TcpStream, String> {
 
 /// The one key the gateway shows, as git takes it.
 fn key(mut g: TcpStream) -> Result<String, String> {
-    let lost = |e: io::Error| format!("the gateway did not list the key: {e}");
-    let list = (|| {
-        g.set_read_timeout(Some(LIST))?;
-        g.write_all(&[0, 0, 0, 1, 11])?;
-        let mut n = [0; 4];
-        g.read_exact(&mut n)?;
-        let n = u32::from_be_bytes(n) as usize;
-        if n > MAX_LIST {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let mut m = vec![0; n];
-        g.read_exact(&mut m)?;
-        Ok(m)
-    })()
-    .map_err(lost)?;
-    if list.first() != Some(&12) {
-        return Err(
-            "the gateway cannot reach the ssh-agent on the host now: see sekimore-vm status there"
-                .into(),
-        );
-    }
-    let blob = list.get(5..).and_then(string);
-    let blob = blob.ok_or("the ssh-agent on the host does not show the key: it is locked, or ssh-add has not added it")?;
+    let list = g
+        .set_read_timeout(Some(LIST))
+        .and_then(|_| exchange(&mut g, &[11]))
+        .map_err(|e| format!("the gateway did not list the key: {e}"))?;
+    let blob = match list.first() {
+        Some(12) => list.get(5..).and_then(string),
+        _ => None,
+    };
+    let blob = blob.ok_or_else(|| {
+        why(&mut g).unwrap_or_else(|| "the gateway does not show a key to sign with".into())
+    })?;
     let kind = string(blob).and_then(|k| std::str::from_utf8(k).ok());
     let kind = kind.ok_or("the gateway sent no key")?;
     // the oldest git with ssh signatures knows no `key::`, and needs none for these
@@ -114,6 +105,36 @@ fn key(mut g: TcpStream) -> Result<String, String> {
         "key::"
     };
     Ok(format!("{prefix}{kind} {}", BASE64_STANDARD.encode(blob)))
+}
+
+/// One message and its answer, each after its length.
+fn exchange(g: &mut TcpStream, m: &[u8]) -> io::Result<Vec<u8>> {
+    send(g, m)?;
+    receive(g)
+}
+
+fn send(w: &mut impl Write, m: &[u8]) -> io::Result<()> {
+    w.write_all(&[&(m.len() as u32).to_be_bytes(), m].concat())
+}
+
+fn receive(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut n = [0; 4];
+    r.read_exact(&mut n)?;
+    let n = u32::from_be_bytes(n) as usize;
+    if n > MAX {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut m = vec![0; n];
+    r.read_exact(&mut m)?;
+    Ok(m)
+}
+
+/// `None` if there is no reason, or from an older gateway.
+fn why(g: &mut TcpStream) -> Option<String> {
+    let a = exchange(g, WHY).ok()?;
+    let text = a.strip_prefix(&[6]).and_then(string)?;
+    let text = String::from_utf8_lossy(text).replace(char::is_control, " ");
+    (!text.is_empty()).then_some(text)
 }
 
 /// The first string of `m`: its length in 4 bytes, and the bytes.
@@ -163,11 +184,12 @@ fn sign(args: &[String], g: TcpStream) -> Result<i32, String> {
     let path = dir.0.join("agent");
     let l = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let left = Dir(dir.0.clone());
+    let (reason, said) = channel();
     // ssh-keygen connects once. If it never does, this thread ends with the process
     std::thread::spawn(move || {
         if let Ok((c, _)) = l.accept() {
             drop(dir);
-            join(c, g);
+            let _ = reason.send(pass_on(c, g));
         }
     });
     let mut c = Command::new("ssh-keygen");
@@ -175,25 +197,28 @@ fn sign(args: &[String], g: TcpStream) -> Result<i32, String> {
     drop(left);
     let s = s.map_err(|e| format!("ssh-keygen: {e} (package openssh-client)"))?;
     if !s.success() {
-        eprintln!(
-            "sekimore: not signed: the person or the ssh-agent on the host declined, or a limit is reached. The gateway's records say which"
-        );
+        let why = said.recv_timeout(CONNECT).ok().flatten();
+        let why = why.unwrap_or_else(|| "the gateway's records may say why".into());
+        eprintln!("sekimore: not signed: {why}");
     }
     Ok(s.code().unwrap_or(1))
 }
 
-fn join(c: UnixStream, g: TcpStream) {
-    let (Ok(mut c2), Ok(mut g2)) = (c.try_clone(), g.try_clone()) else {
-        return;
-    };
-    let (mut c, mut g) = (c, g);
-    let up = std::thread::spawn(move || {
-        let _ = io::copy(&mut c2, &mut g2);
-        let _ = g2.shutdown(Shutdown::Write);
-    });
-    let _ = io::copy(&mut g, &mut c);
-    let _ = c.shutdown(Shutdown::Both);
-    let _ = up.join();
+/// Requests to the gateway and answers to ssh-keygen, until that is done. Why the last one was
+/// refused.
+fn pass_on(mut c: UnixStream, mut g: TcpStream) -> Option<String> {
+    let mut refused = false;
+    while let Ok(m) = receive(&mut c) {
+        let a = match exchange(&mut g, &m) {
+            Ok(a) => a,
+            Err(e) => return Some(format!("the gateway ended the connection: {e}")),
+        };
+        refused = a == [5];
+        if send(&mut c, &a).is_err() {
+            break;
+        }
+    }
+    if refused { why(&mut g) } else { None }
 }
 
 #[cfg(test)]
