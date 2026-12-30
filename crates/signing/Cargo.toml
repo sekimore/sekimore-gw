@@ -1,0 +1,16 @@
+[package]
+name = "sekimore-gw-signing"
+description = "What a zone may ask of the ssh-agent of a person: signatures of git, with one key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ring.workspace = true
+
+[lints]
+workspace = true
