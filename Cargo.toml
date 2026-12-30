@@ -18,8 +18,14 @@ sekimore-gw-net = { path = "crates/net" }
 sekimore-gw-dns = { path = "crates/dns" }
 sekimore-gw-egress = { path = "crates/egress" }
 sekimore-gw-records = { path = "crates/records" }
+sekimore-gw-forge = { path = "crates/forge" }
 base64 = "0.22"
+# the zlib streams of git packs, inflated in Rust; without its default features the lock file holds
+# no backend that is not built
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
+# signatures: the crate rustls uses as well
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
