@@ -327,6 +327,14 @@ impl Exchange {
         ))
     }
 
+    /// The operation's name, for the record.
+    pub fn operation(&self) -> &'static str {
+        match &self.what {
+            What::Rest { call, .. } => call.op.name,
+            What::Graph { op, .. } => op.name,
+        }
+    }
+
     /// Takes the reply to the last step and gives the next one.
     pub fn reply(&mut self, r: Reply<'_>, redactor: &Redactor<'_>) -> Result<Step, Denied> {
         let wait = std::mem::replace(&mut self.wait, Wait::Main);

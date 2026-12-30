@@ -21,6 +21,7 @@ sekimore-gw-egress = { path = "crates/egress" }
 sekimore-gw-records = { path = "crates/records" }
 sekimore-gw-handler = { path = "crates/handler" }
 sekimore-gw-forge = { path = "crates/forge" }
+sekimore-gw-forge-http = { path = "crates/forge-http" }
 sekimore-gw-signing = { path = "crates/signing" }
 base64 = "0.22"
 bytes = "1"

@@ -1,0 +1,153 @@
+//! The forge relay as a handler: what `sekimore_gw_forge` decides, carried out over HTTP.
+//!
+//! One [`ForgeHandler`] serves both hosts of a forge. On the git host only git's own requests
+//! pass; on the API host only the operations the rules permit. Everything the forge gets is
+//! written here from what was understood, and no header of the zone goes on but `Git-Protocol`
+//! and the encoding of a fetch.
+//!
+//! On the API host the gateway has a path of its own, for operations that are no single request
+//! of the forge's REST API:
+//!
+//! - `GET /sekimore/v1/operations`: the names of all operations
+//! - `POST /sekimore/v1/operations/<name>`: does one; its fields are a JSON object
+
+mod api;
+mod git;
+
+use std::sync::Arc;
+
+use bytes::{Bytes, BytesMut};
+use http::header::{CONTENT_TYPE, HOST};
+use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use sekimore_gw_forge::Denied;
+use sekimore_gw_forge::relay::Relay;
+use sekimore_gw_handler::{
+    Auth, Body, Handler, Judging, Outgoing, Refusal, SendError, Upstream, Verdict,
+};
+
+pub struct ForgeHandler {
+    relay: Arc<Relay>,
+}
+
+impl ForgeHandler {
+    pub fn new(relay: Arc<Relay>) -> Self {
+        ForgeHandler { relay }
+    }
+}
+
+impl Handler for ForgeHandler {
+    fn judge<'a>(&'a self, request: Request<Body>, up: Arc<dyn Upstream>) -> Judging<'a> {
+        // held to the connection's server name before this
+        let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
+        let host = host.unwrap_or_default().to_ascii_lowercase();
+        let is_api = host.strip_suffix(":443").unwrap_or(&host) == self.relay.api;
+        let ask = Ask {
+            relay: self.relay.clone(),
+            up,
+        };
+        Box::pin(async move {
+            let done = if is_api {
+                api::judge(&ask, request).await
+            } else {
+                git::judge(&ask, request).await
+            };
+            done.unwrap_or_else(Verdict::Refuse)
+        })
+    }
+
+    fn reads_escaped_slashes(&self) -> bool {
+        true
+    }
+}
+
+/// A forge, and the way to it.
+#[derive(Clone)]
+struct Ask {
+    relay: Arc<Relay>,
+    up: Arc<dyn Upstream>,
+}
+
+impl Ask {
+    async fn send(
+        &self,
+        operation: &'static str,
+        host: &str,
+        auth: Auth,
+        request: Request<Body>,
+    ) -> Result<Response<Body>, SendError> {
+        self.up
+            .send(Outgoing {
+                operation: operation.into(),
+                host: host.into(),
+                auth,
+                request,
+            })
+            .await
+    }
+}
+
+/// A request with only these headers.
+fn request(
+    method: Method,
+    target: &str,
+    headers: &[(HeaderName, &str)],
+    body: Body,
+) -> Result<Request<Body>, Refusal> {
+    let bad = |_| Refusal::new(StatusCode::BAD_REQUEST, "the request cannot be sent on");
+    let mut r = Request::new(body);
+    *r.method_mut() = method;
+    *r.uri_mut() = target
+        .parse()
+        .map_err(|_| Refusal::new(StatusCode::BAD_REQUEST, "the path cannot be sent on"))?;
+    let agent = (http::header::USER_AGENT, "sekimore-gw");
+    for (k, v) in headers.iter().chain([&agent]) {
+        r.headers_mut()
+            .insert(k, HeaderValue::from_str(v).map_err(bad)?);
+    }
+    Ok(r)
+}
+
+fn response(status: StatusCode, content_type: &str, body: Body) -> Response<Body> {
+    let mut r = Response::new(body);
+    *r.status_mut() = status;
+    // `content_type` is a fixed text everywhere
+    if let Ok(v) = HeaderValue::from_str(content_type) {
+        r.headers_mut().insert(CONTENT_TYPE, v);
+    }
+    let no_cache = HeaderValue::from_static("no-cache");
+    r.headers_mut()
+        .insert(http::header::CACHE_CONTROL, no_cache);
+    r
+}
+
+/// All of a body, if it is not longer than `max`.
+async fn collect(mut body: Body, max: usize) -> Result<Bytes, String> {
+    let mut all = BytesMut::new();
+    while let Some(f) = body.frame().await {
+        let f = f.map_err(|e| format!("it ends early: {e}"))?;
+        if let Some(d) = f.data_ref() {
+            if all.len() + d.len() > max {
+                return Err(format!("it is longer than {} MiB", max >> 20));
+            }
+            all.extend_from_slice(d);
+        }
+    }
+    Ok(all.freeze())
+}
+
+/// The status a refusal has for the zone.
+fn status(d: &Denied) -> StatusCode {
+    match d.kind {
+        "bad_request" | "malformed" => StatusCode::BAD_REQUEST,
+        "forge_reply" | "forge_silent" | "redirect" => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::FORBIDDEN,
+    }
+}
+
+fn status_of(e: &SendError) -> StatusCode {
+    match e {
+        SendError::NoCredential(_) => StatusCode::FORBIDDEN,
+        SendError::Failed(_) => StatusCode::BAD_GATEWAY,
+    }
+}
