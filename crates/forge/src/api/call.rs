@@ -113,7 +113,7 @@ pub(super) fn unescape(s: &str, plus: bool) -> Option<String> {
 }
 
 /// Checks a field and gives it back as it goes into a body.
-fn check(name: &str, kind: Kind, v: &Value) -> Result<Value, Denied> {
+pub(super) fn check(name: &str, kind: Kind, v: &Value) -> Result<Value, Denied> {
     let ok = match kind {
         Kind::Text => v.is_string(),
         Kind::Int => v.is_u64(),
