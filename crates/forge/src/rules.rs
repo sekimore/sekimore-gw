@@ -127,6 +127,9 @@ pub struct RepoDoc {
     /// Merge a pull request whose head is not a branch a push may write, or is in a fork
     #[serde(default)]
     pub merge_any_head: bool,
+    /// Delete the branch of a pull request together with merging it
+    #[serde(default)]
+    pub delete_merged_branch: bool,
     /// A tag goes up as a signed tag object
     #[serde(default = "yes")]
     pub signed_tags: bool,
@@ -157,6 +160,7 @@ pub struct Repo {
     pub delete: bool,
     pub force_push: bool,
     pub merge_any_head: bool,
+    pub delete_merged_branch: bool,
     pub signed_tags: bool,
     pub signing: Signing,
     pub signers: Signers,
@@ -314,6 +318,7 @@ impl Forge {
                 delete: r.delete,
                 force_push: r.force_push,
                 merge_any_head: r.merge_any_head,
+                delete_merged_branch: r.delete_merged_branch,
                 signed_tags: r.signed_tags,
                 signing: r.signing,
                 signers: Signers::parse(&r.signers).map_err(at)?,

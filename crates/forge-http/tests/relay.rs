@@ -591,7 +591,7 @@ async fn calls_of_the_api() {
         rules["repos"][0],
         json!({
             "name": "org/app", "mode": "read-write", "push": ["me/*"], "tags": [], "bases": ["main"],
-            "delete": false, "force_push": false, "merge_any_head": false, "signed_tags": true,
+            "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": false, "signed_tags": true,
             "signing": "required",
             "permissions": ["ci:read", "issue:read", "pr:create", "pr:merge", "pr:read", "project:read", "repo:read"],
         })

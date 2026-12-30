@@ -23,7 +23,9 @@
 mod call;
 mod graphql;
 mod ops;
+mod own;
 mod redact;
+mod tasks;
 
 use std::sync::Arc;
 
@@ -37,6 +39,7 @@ use crate::rules::{Authorized, Board, Denied, Forge, GitAuthorized, Repo, plain}
 use call::{Call, escape, unescape};
 use graphql::{About, GRAPH_OPS, GraphOp};
 use ops::{Extra, Needs, OPS};
+use own::{OWN_OPS, Own};
 pub use redact::{MASK, Redactor};
 
 /// A request for the forge's API.
@@ -108,6 +111,12 @@ enum Wait {
     BoardId,
     /// The boards an item and a field are on
     Parts,
+    /// The pull request a conversation is on
+    Thread,
+    /// The branch of a merged pull request; the answer to the merge
+    Merged(Answer),
+    /// Its deletion
+    Deleted(Answer),
 }
 
 enum What {
@@ -122,6 +131,7 @@ enum What {
         number: u64,
         variables: Map<String, Value>,
     },
+    Own(Own),
 }
 
 /// One operation on its way.
@@ -129,6 +139,8 @@ pub struct Exchange {
     forge: Forge,
     what: What,
     wait: Wait,
+    /// The branch to delete after the merge; its commit once that is known
+    delete: Option<(String, String)>,
 }
 
 fn perm(name: &str) -> Result<Permission, Denied> {
@@ -158,6 +170,15 @@ pub struct Field {
     pub values: &'static [&'static str],
     /// The gateway refuses the operation without it. The forge may want others too
     pub required: bool,
+}
+
+/// The kinds without a list of values.
+fn plain_kind(k: ops::Kind) -> &'static str {
+    match k {
+        ops::Kind::Int => "int",
+        ops::Kind::Flag => "flag",
+        _ => "text",
+    }
 }
 
 /// All operations.
@@ -201,7 +222,7 @@ pub fn operations() -> Vec<Described> {
     });
     let graph = GRAPH_OPS.iter().map(|o| {
         let about: &[&'static str] = match o.about {
-            About::Pull => &["repo", "number"],
+            About::Pull | About::PullByName | About::Thread => &["repo", "number"],
             About::Board => &["board"],
             About::BoardAndIssue => &["board", "repo", "number"],
         };
@@ -224,7 +245,16 @@ pub fn operations() -> Vec<Described> {
             fields: about.chain(own).collect(),
         }
     });
-    rest.chain(graph).collect()
+    let own = OWN_OPS.iter().map(|o| Described {
+        name: o.name,
+        permission: o.permission.into(),
+        fields: o
+            .fields
+            .iter()
+            .map(|(n, k, required)| field(n, plain_kind(*k), *required))
+            .collect(),
+    });
+    rest.chain(graph).chain(own).collect()
 }
 
 impl Exchange {
@@ -250,6 +280,16 @@ impl Exchange {
         name: &str,
         fields: &Map<String, Value>,
     ) -> Result<(Self, Step), Denied> {
+        if let Some(op) = OWN_OPS.iter().find(|o| o.name == name) {
+            let (own, first) = Own::new(forge, op, fields)?;
+            let exchange = Exchange {
+                forge: forge.clone(),
+                what: What::Own(own),
+                wait: Wait::Main,
+                delete: None,
+            };
+            return Ok((exchange, Step::Send(first)));
+        }
         let mut fields = fields.clone();
         let mut take = |k: &str| match fields.remove(k) {
             Some(Value::String(s)) => Ok(s),
@@ -265,7 +305,7 @@ impl Exchange {
                 format!("{} is not an operation the gateway knows", plain(name)),
             )
         })?;
-        let board = (op.about != About::Pull)
+        let board = matches!(op.about, About::Board | About::BoardAndIssue)
             .then(|| take("board"))
             .transpose()?;
         let issue = match op.about {
@@ -307,6 +347,7 @@ impl Exchange {
                 variables,
             },
             wait,
+            delete: None,
         };
         Ok(match (board, issue) {
             (Some(b), None) => {
@@ -316,13 +357,40 @@ impl Exchange {
             (Some(b), Some((repo, n))) => {
                 let board = forge.authorize_board(&b, needs)?;
                 let repo = either(forge, &repo, "read")?.0;
-                let step = get(format!("/repos/{}/issues/{n}", repo.name));
+                let step = ask(format!("/repos/{}/issues/{n}", repo.name));
                 (ex(Some(repo), Wait::Content(board), variables), step)
             }
             (None, issue) => {
                 let (repo, n) = issue.unwrap_or_default();
                 let repo = forge.authorize(&repo, needs)?.repo().clone();
-                let step = get(format!("/repos/{}/pulls/{n}", repo.name));
+                match op.about {
+                    About::PullByName => {
+                        // the forge takes 31 bits here
+                        if n >= 1 << 31 {
+                            return Err(bad("number is too large"));
+                        }
+                        let (owner, short) = repo.name.split_once('/').unwrap_or_default();
+                        let mut variables = variables;
+                        for (k, v) in [
+                            ("owner", json!(owner)),
+                            ("name", json!(short)),
+                            ("number", json!(n)),
+                        ] {
+                            variables.insert(k.into(), v);
+                        }
+                        let step = Step::Send(graph(op.query, Value::Object(variables.clone())));
+                        return Ok((ex(Some(repo), Wait::Main, variables), step));
+                    }
+                    About::Thread => {
+                        let step = Step::Send(graph(
+                            graphql::THREAD_AT,
+                            json!({"thread": variables.get("thread")}),
+                        ));
+                        return Ok((ex(Some(repo), Wait::Thread, variables), step));
+                    }
+                    _ => {}
+                }
+                let step = ask(format!("/repos/{}/pulls/{n}", repo.name));
                 (ex(Some(repo), Wait::Pull, variables), step)
             }
         })
@@ -331,7 +399,20 @@ impl Exchange {
     fn rest(forge: &Forge, mut call: Call) -> Result<(Self, Step), Denied> {
         let (repo, sure) = permit(forge, &call)?;
         call.repo = repo.name.clone();
-        let at = |rest: String| get(format!("/repos/{}{rest}", repo.name));
+        let at = |rest: String| ask(format!("/repos/{}{rest}", repo.name));
+        let mut delete = None;
+        if call.body.remove("delete_branch") == Some(Value::Bool(true)) {
+            if !repo.delete_merged_branch {
+                return Err(Denied::new(
+                    "not_permitted",
+                    format!(
+                        "deleting the branch after a merge is not permitted on {} by the approved rules (delete_merged_branch)",
+                        repo.name
+                    ),
+                ));
+            }
+            delete = Some(Default::default());
+        }
         let first = match call.op.extra {
             Extra::OwnComment => Some((
                 Wait::Comment,
@@ -413,6 +494,7 @@ impl Exchange {
                 forge: forge.clone(),
                 what: What::Rest { call, repo },
                 wait,
+                delete,
             },
             step,
         ))
@@ -423,17 +505,22 @@ impl Exchange {
         match &self.what {
             What::Rest { call, .. } => call.op.name,
             What::Graph { op, .. } => op.name,
+            What::Own(own) => own.op.name,
         }
     }
 
     /// Whether the step on its way changes something at the forge. When no answer to it comes,
     /// nobody knows whether it was done.
     pub fn is_writing(&self) -> bool {
-        matches!(self.wait, Wait::Main)
-            && match &self.what {
-                What::Rest { call, .. } => call.op.method != "GET",
-                What::Graph { op, .. } => op.query.starts_with("mutation"),
-            }
+        // the merge before a deletion is made already
+        let after = matches!(self.wait, Wait::Merged(_) | Wait::Deleted(_));
+        after
+            || matches!(self.wait, Wait::Main)
+                && match &self.what {
+                    What::Own(own) => own.is_writing(),
+                    What::Rest { call, .. } => call.op.method != "GET",
+                    What::Graph { op, .. } => op.query.starts_with("mutation"),
+                }
     }
 
     /// Takes the reply to the last step and gives the next one.
@@ -441,6 +528,18 @@ impl Exchange {
         let wait = std::mem::replace(&mut self.wait, Wait::Main);
         if let Wait::Fetched(from, hops) = wait {
             return self.fetched(r, redactor, &from, hops);
+        }
+        if let Wait::Merged(answer) = wait {
+            return self.merged(r, answer);
+        }
+        if let Wait::Deleted(answer) = wait {
+            return Ok(deleted(
+                answer,
+                match r.status {
+                    200..=299 => Ok(()),
+                    s => Err(format!("the forge answers {s}")),
+                },
+            ));
         }
         if r.status == 401 {
             return Err(Denied::new(
@@ -462,6 +561,49 @@ impl Exchange {
         let ok = (200..300).contains(&r.status);
         if matches!(wait, Wait::Tag) && r.status == 404 {
             return Err(no_tag());
+        }
+        if let (What::Own(own), true) = (&mut self.what, ok) {
+            let writing = own.is_writing();
+            let v: Value = match serde_json::from_slice(r.body) {
+                Ok(v) => v,
+                // the forge says nothing more to some changes
+                Err(_) if writing && r.body.is_empty() => Value::Null,
+                Err(_) if writing => return Err(maybe_done()),
+                Err(_) => {
+                    return Err(Denied::new(
+                        "forge_reply",
+                        "the forge's reply cannot be read",
+                    ));
+                }
+            };
+            return Ok(match own.next(&self.forge, &v)? {
+                own::Next::Send(q) => Step::Send(q),
+                own::Next::Answer(mut v) => {
+                    redactor.json(&mut v);
+                    Step::Answer(own::answer(&v))
+                }
+                own::Next::Reply => Step::Answer(self.answer(r, redactor)?),
+            });
+        }
+        if let (Wait::Main, Some((branch, _)), true) = (&wait, &self.delete, ok) {
+            let answer = self.answer(r, redactor)?;
+            let merged = serde_json::from_slice::<Value>(&answer.body).ok();
+            if merged.and_then(|v| v.get("merged")?.as_bool()) != Some(true) {
+                return Ok(deleted(
+                    answer,
+                    Err("the forge does not say that it merged".into()),
+                ));
+            }
+            let What::Rest { repo, .. } = &self.what else {
+                return Ok(Step::Answer(answer));
+            };
+            let step = ask(format!(
+                "/repos/{}/git/ref/heads/{}",
+                repo.name,
+                path_of(branch)
+            ));
+            self.wait = Wait::Merged(answer);
+            return Ok(step);
         }
         if matches!(wait, Wait::Main) || !ok {
             return Ok(Step::Answer(self.answer(r, redactor)?));
@@ -508,6 +650,26 @@ impl Exchange {
                         "the pull request has another commit now than the one named in sha",
                     ));
                 }
+                if let Some(delete) = &mut self.delete {
+                    let branch = text("/head/ref");
+                    let own = text("/head/repo/full_name").eq_ignore_ascii_case(&repo.name);
+                    // the same branch as a push may delete, and never the one merged into
+                    if !own
+                        || !repo.allows_push(branch)
+                        || branch == text("/base/ref")
+                        || crate::push::check_ref(&format!("refs/heads/{branch}")).is_err()
+                    {
+                        return Err(Denied::new(
+                            "head_not_allowed",
+                            format!(
+                                "{} is not a branch of {} a push may write, so it is not deleted; nothing was merged",
+                                plain(branch),
+                                repo.name
+                            ),
+                        ));
+                    }
+                    *delete = (branch.to_string(), sha.clone());
+                }
                 // so the forge merges what was judged or nothing
                 call.body.insert("sha".into(), sha.into());
             }
@@ -519,7 +681,7 @@ impl Exchange {
                     .ok_or_else(|| unread("where the comment is"))?;
                 let author = text("/user/login").to_string();
                 self.wait = Wait::Viewer(author, number);
-                return Ok(get("/user".into()));
+                return Ok(ask("/user".into()));
             }
             (What::Rest { call, repo }, Wait::Viewer(author, number)) => {
                 let me = text("/login");
@@ -537,7 +699,7 @@ impl Exchange {
                     || all(&self.forge, &call.repo, &b).is_err()
                 {
                     // one of the two is enough only for its own kind
-                    let step = get(format!("/repos/{}/issues/{number}", repo.name));
+                    let step = ask(format!("/repos/{}/issues/{number}", repo.name));
                     call.set_path_number(number);
                     self.wait = Wait::Numbered;
                     return Ok(step);
@@ -619,6 +781,29 @@ impl Exchange {
                     return Ok(Step::Send(graph(query, ids)));
                 }
             }
+            (
+                What::Graph {
+                    repo: Some(repo),
+                    number,
+                    ..
+                },
+                Wait::Thread,
+            ) => {
+                let on = "/data/node/pullRequest";
+                let here = v.pointer(&format!("{on}/number")).and_then(Value::as_u64)
+                    == Some(*number)
+                    && text(&format!("{on}/repository/nameWithOwner"))
+                        .eq_ignore_ascii_case(&repo.name);
+                if !here {
+                    return Err(Denied::new(
+                        "not_on_pull",
+                        format!(
+                            "the thread is not a conversation on #{number} of {} (pr.threads lists them)",
+                            repo.name
+                        ),
+                    ));
+                }
+            }
             (What::Graph { variables, .. }, Wait::Parts) => {
                 let board = variables.get("project").and_then(Value::as_str);
                 for part in ["item", "field"] {
@@ -636,6 +821,7 @@ impl Exchange {
         Ok(Step::Send(match &self.what {
             What::Rest { call, .. } => main(call),
             What::Graph { op, variables, .. } => graph(op.query, Value::Object(variables.clone())),
+            What::Own(_) => return Err(unread("anything that was asked")),
         }))
     }
 
@@ -650,6 +836,7 @@ impl Exchange {
         let (is_log, reads) = match &self.what {
             What::Rest { call, .. } => (call.op.extra == Extra::Log, call.op.method == "GET"),
             What::Graph { .. } => (false, true),
+            What::Own(_) => (false, false),
         };
         // what a deletion or a merge answers with; a read has something to say
         if r.body.is_empty() && !(good && reads) {
@@ -658,10 +845,7 @@ impl Exchange {
         let Ok(mut v) = serde_json::from_slice::<Value>(r.body) else {
             // as text nothing in it could be judged: whose it is, or whether it is all
             if good && self.is_writing() {
-                return Err(Denied::new(
-                    "maybe_done",
-                    format!("the forge's reply cannot be read. {MAYBE_DONE}"),
-                ));
+                return Err(maybe_done());
             }
             if good && !is_log {
                 return Err(Denied::new(
@@ -689,6 +873,33 @@ impl Exchange {
                     })?;
                     list.retain(|i| i.get("pull_request").is_none_or(Value::is_null));
                 }
+                let readable = |i: &Value| {
+                    let url = i
+                        .get("repository_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let name = url.rsplit_once("/repos/").map_or("", |u| u.1);
+                    let read = perm("issue:read").and_then(|p| self.forge.authorize(name, p));
+                    read.is_ok()
+                };
+                match call.op.extra {
+                    Extra::SubIssues => {
+                        let list = v.as_array_mut().ok_or_else(|| {
+                            Denied::new("forge_reply", "the forge's reply is no list")
+                        })?;
+                        // counted and not shown, so that nobody takes the list for all there is
+                        list.iter_mut()
+                            .filter(|i| !readable(i))
+                            .for_each(|i| *i = json!({"hidden": true}));
+                    }
+                    Extra::Parent if !readable(&v) => {
+                        return Err(Denied::new(
+                            "repo_not_in_rules",
+                            "the parent is an issue of a repository the approved rules do not let this zone read",
+                        ));
+                    }
+                    _ => {}
+                }
                 out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
             }
             // GraphQL says 200 to everything
@@ -705,6 +916,31 @@ impl Exchange {
         redactor.json(&mut v);
         out.body = v.to_string().into_bytes();
         Ok(out)
+    }
+
+    /// The merge is made. The branch goes only if it still is what was merged.
+    fn merged(&mut self, r: Reply<'_>, answer: Answer) -> Result<Step, Denied> {
+        let (What::Rest { repo, .. }, Some((branch, sha))) = (&self.what, &self.delete) else {
+            return Ok(Step::Answer(answer));
+        };
+        if r.status == 404 {
+            // the forge may be set to delete it itself
+            return Ok(deleted(answer, Ok(())));
+        }
+        let v = serde_json::from_slice::<Value>(r.body).unwrap_or_default();
+        let at = v.pointer("/object/sha").and_then(Value::as_str);
+        let named = v.get("ref").and_then(Value::as_str) == Some(&format!("refs/heads/{branch}"));
+        if r.status != 200 || !named || at != Some(sha) {
+            let why = "the forge does not say that it still is at the commit that was merged";
+            return Ok(deleted(answer, Err(why.into())));
+        }
+        let target = format!("/repos/{}/git/refs/heads/{}", repo.name, path_of(branch));
+        self.wait = Wait::Deleted(answer);
+        Ok(Step::Send(Request {
+            method: "DELETE",
+            target,
+            body: None,
+        }))
     }
 
     fn fetch(
@@ -752,12 +988,44 @@ impl Exchange {
 /// What the zone is told when a change went out and no answer came back.
 pub const MAYBE_DONE: &str = "It may have been carried out: look before you send it again";
 
-fn get(target: String) -> Step {
-    Step::Send(Request {
+fn get(target: String) -> Request {
+    Request {
         method: "GET",
         target,
         body: None,
-    })
+    }
+}
+
+fn maybe_done() -> Denied {
+    Denied::new(
+        "maybe_done",
+        format!("the forge's reply cannot be read. {MAYBE_DONE}"),
+    )
+}
+
+/// The answer to a merge, with what became of the branch.
+fn deleted(mut answer: Answer, done: Result<(), String>) -> Step {
+    let mut v = serde_json::from_slice::<Value>(&answer.body).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("branch_deleted".into(), done.is_ok().into());
+        if let Err(why) = done {
+            o.insert(
+                "branch_message".into(),
+                format!("the branch was not deleted: {why}").into(),
+            );
+        }
+        answer.body = v.to_string().into_bytes();
+    }
+    Step::Answer(answer)
+}
+
+/// The name of a branch or tag below a path of the forge that takes its slashes as they are.
+fn path_of(name: &str) -> String {
+    name.split('/').map(escape).collect::<Vec<_>>().join("/")
+}
+
+fn ask(target: String) -> Step {
+    Step::Send(get(target))
 }
 
 fn graph(query: &str, variables: Value) -> Request {
@@ -807,11 +1075,10 @@ fn no_tag() -> Denied {
 fn tag_request(repo: &Repo, tag: &str) -> Result<Step, Denied> {
     crate::push::check_ref(&format!("refs/tags/{tag}"))
         .map_err(|e| bad(format!("{}: {e}", plain(tag))))?;
-    let path: Vec<String> = tag.split('/').map(escape).collect();
-    Ok(get(format!(
+    Ok(ask(format!(
         "/repos/{}/git/ref/tags/{}",
         repo.name,
-        path.join("/")
+        path_of(tag)
     )))
 }
 

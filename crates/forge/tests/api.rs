@@ -1265,3 +1265,431 @@ fn latest_moves_only_with_publish() {
         (2, "answered".into())
     );
 }
+
+fn sub(repo: &str, number: u64) -> Value {
+    json!({"number": number, "id": number * 1000, "title": "t", "repository_url": format!("https://api.github.com/repos/{repo}")})
+}
+
+#[test]
+fn sub_issues_of_other_repositories_are_counted_and_not_shown() {
+    let f = forge("issue:read", "");
+    let list = |v: Value, next: Option<&str>| {
+        let next = next.map(str::to_string);
+        http(
+            &f,
+            "GET",
+            "/repos/org/app/issues/5/sub_issues",
+            Value::Null,
+            move |_, _| Canned(200, next.clone(), v.to_string()),
+        )
+    };
+    assert_eq!(list(json!([]), None).json(), json!([]));
+    let next = "<https://api.github.com/repositories/1/issues/5/sub_issues?page=2>; rel=\"next\"";
+    let r = list(
+        json!([sub("org/app", 6), sub("other/secret", 7), {"number": 8}, sub("ORG/docs", 9)]),
+        Some(next),
+    );
+    let v = r.json();
+    assert_eq!(
+        (&v[0]["number"], &v[1], &v[2], &v[3]["number"]),
+        (
+            &json!(6),
+            &json!({"hidden": true}),
+            &json!({"hidden": true}),
+            &json!(9)
+        )
+    );
+    assert_eq!(
+        r.end.unwrap().next.unwrap(),
+        "/repos/org/app/issues/5/sub_issues?page=2"
+    );
+    let parent = |v: Value| {
+        http(
+            &f,
+            "GET",
+            "/repos/org/app/issues/5/parent",
+            Value::Null,
+            move |_, _| ok(v.clone()),
+        )
+        .kind()
+        .to_string()
+    };
+    assert_eq!(parent(sub("org/docs", 1)), "answered");
+    assert_eq!(parent(sub("other/secret", 1)), "repo_not_in_rules");
+    assert_eq!(parent(json!({"number": 1})), "repo_not_in_rules");
+    assert_eq!(
+        http(
+            &forge("pr:read", ""),
+            "GET",
+            "/repos/org/app/issues/5/sub_issues",
+            Value::Null,
+            |_, _| ok(json!([]))
+        )
+        .kind(),
+        "not_permitted"
+    );
+}
+
+#[test]
+fn a_sub_issue_is_linked_by_its_number_and_both_repositories_permit_it() {
+    let f = forge("issue:update", "");
+    let say = |what: &str, b: Option<&Value>| match what {
+        "GET /repos/org/app/issues/5" => ok(issue(5, false)),
+        "GET /repos/org/app/issues/6" => ok(json!({"number": 6, "id": 6000})),
+        "GET /repos/org/app/issues/7" => ok(json!({"number": 7, "id": 7000, "pull_request": {}})),
+        "GET /repos/org/app/issues/8" => ok(json!({"number": 9, "id": 9000})),
+        w @ ("POST /repos/org/app/issues/5/sub_issues"
+        | "DELETE /repos/org/app/issues/5/sub_issue") => {
+            assert_eq!(b.unwrap(), &json!({"sub_issue_id": 6000}), "{w}");
+            ok(issue(5, false))
+        }
+        w => panic!("{w}"),
+    };
+    for (op, last) in [
+        (
+            "issue.sub_issue_add",
+            "POST /repos/org/app/issues/5/sub_issues",
+        ),
+        (
+            "issue.sub_issue_remove",
+            "DELETE /repos/org/app/issues/5/sub_issue",
+        ),
+    ] {
+        let run = |fields| named(&f, op, fields, say);
+        let r = run(json!({"repo": "org/app", "number": 5, "child": 6}));
+        assert_eq!(
+            (r.kind(), r.asked().last().unwrap().as_str()),
+            ("answered", last)
+        );
+        for (fields, sent, kind) in [
+            (
+                json!({"repo": "org/app", "number": 5, "child": 7}),
+                2,
+                "bad_request",
+            ),
+            (
+                json!({"repo": "org/app", "number": 7, "child": 6}),
+                1,
+                "bad_request",
+            ),
+            (
+                json!({"repo": "org/app", "number": 5, "child": 8}),
+                2,
+                "forge_reply",
+            ),
+            // read-only, and not in the rules
+            (
+                json!({"repo": "org/app", "number": 5, "child": 6, "child_repo": "org/docs"}),
+                0,
+                "not_permitted",
+            ),
+            (
+                json!({"repo": "org/app", "number": 5, "child": 6, "child_repo": "other/x"}),
+                0,
+                "repo_not_in_rules",
+            ),
+            (json!({"repo": "org/app", "number": 5}), 0, "bad_request"),
+            (
+                json!({"repo": "org/app", "number": 5, "child": 6, "sub_issue_id": 1}),
+                0,
+                "bad_request",
+            ),
+        ] {
+            let r = run(fields.clone());
+            assert_eq!((r.sent.len(), r.kind()), (sent, kind), "{fields}");
+        }
+    }
+    // the forge's own way names the issue by an id that nothing tells the repository of
+    let r = http(
+        &f,
+        "POST",
+        "/repos/org/app/issues/5/sub_issues",
+        json!({"sub_issue_id": 1}),
+        |_, _| panic!(),
+    );
+    assert_eq!(r.kind(), "no_operation");
+}
+
+const TODO: &str = "Intro\n\n## One\n- [ ] build it\n- [x] test it\n\n## Two\n- [ ] build it\n";
+
+#[test]
+fn a_box_is_ticked_and_nothing_else_changes() {
+    let run = |allow: &str, is_pull: bool, fields: Value| {
+        let mut all = json!({"repo": "org/app", "number": 5});
+        all.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let op = if fields.get("checked").is_some() {
+            "issue.check"
+        } else {
+            "issue.tasks"
+        };
+        named(&forge(allow, ""), op, all, move |what, _| match what {
+            "GET /repos/org/app/issues/5" => {
+                let mut v = issue(5, is_pull);
+                v["body"] = TODO.into();
+                ok(v)
+            }
+            "GET /repos/org/app/issues/comments/1" => ok(
+                json!({"issue_url": "https://api.github.com/repos/org/app/issues/5", "body": TODO}),
+            ),
+            "GET /repos/org/app/issues/comments/2" => ok(
+                json!({"issue_url": "https://api.github.com/repos/org/app/issues/6", "body": TODO}),
+            ),
+            w if w.starts_with("PATCH ") => {
+                ok(json!({"number": 5, "body": "the whole text again"}))
+            }
+            w => panic!("{w}"),
+        })
+    };
+    let r = run("issue:read", false, json!({}));
+    let tasks = r.json()["tasks"].clone();
+    assert_eq!(tasks.as_array().unwrap().len(), 3);
+    assert_eq!(
+        (
+            &tasks[1]["text"],
+            &tasks[1]["checked"],
+            &tasks[2]["heading"]
+        ),
+        (&json!("test it"), &json!(true), &json!("Two"))
+    );
+    let third = tasks[2]["id"].clone();
+
+    let r = run(
+        "issue:check",
+        false,
+        json!({"checked": true, "task_id": third}),
+    );
+    assert_eq!(
+        r.sent[1].body.as_ref().unwrap(),
+        &json!({"body": TODO.replace("Two\n- [ ]", "Two\n- [x]")})
+    );
+    assert_eq!(
+        (&r.json()["changed"], &r.json()["task"]["checked"]),
+        (&json!(true), &json!(true))
+    );
+    let r = run(
+        "issue:check",
+        false,
+        json!({"checked": true, "match": "build", "under": "one", "comment_id": 1}),
+    );
+    assert_eq!(r.asked()[2], "PATCH /repos/org/app/issues/comments/1");
+    assert_eq!(
+        r.sent[2].body.as_ref().unwrap(),
+        &json!({"body": TODO.replace("One\n- [ ]", "One\n- [x]")})
+    );
+    // as it is already: nothing is written
+    let r = run(
+        "issue:check",
+        false,
+        json!({"checked": true, "match": "test"}),
+    );
+    assert_eq!((r.sent.len(), &r.json()["changed"]), (1, &json!(false)));
+    let r = run(
+        "issue:check",
+        false,
+        json!({"checked": true, "match": "build"}),
+    );
+    let why = r.end.as_ref().unwrap_err().message.clone();
+    assert!(
+        r.kind() == "bad_request"
+            && why.contains("2 items")
+            && why.contains(third.as_str().unwrap()),
+        "{why}"
+    );
+    for (allow, is_pull, fields, sent, kind) in [
+        (
+            "issue:check",
+            false,
+            json!({"checked": true, "match": "deploy"}),
+            1,
+            "bad_request",
+        ),
+        (
+            "issue:check",
+            false,
+            json!({"checked": true}),
+            0,
+            "bad_request",
+        ),
+        (
+            "issue:check",
+            false,
+            json!({"checked": true, "match": "test", "comment_id": 2}),
+            2,
+            "bad_request",
+        ),
+        (
+            "issue:check",
+            true,
+            json!({"checked": false, "match": "test"}),
+            1,
+            "not_permitted",
+        ),
+        (
+            "pr:check",
+            true,
+            json!({"checked": false, "match": "test"}),
+            2,
+            "answered",
+        ),
+        (
+            "pr:check",
+            false,
+            json!({"checked": false, "match": "test"}),
+            1,
+            "not_permitted",
+        ),
+        (
+            "issue:read, issue:update",
+            false,
+            json!({"checked": false, "match": "test"}),
+            0,
+            "not_permitted",
+        ),
+        ("issue:read", true, json!({}), 1, "not_permitted"),
+        ("issue:check", false, json!({}), 0, "not_permitted"),
+    ] {
+        let r = run(allow, is_pull, fields.clone());
+        assert_eq!(
+            (r.sent.len(), r.kind()),
+            (sent, kind),
+            "{allow} {is_pull} {fields}"
+        );
+    }
+}
+
+#[test]
+fn a_conversation_is_settled_only_on_the_pull_request_that_was_named() {
+    let f = forge("pr:read, pr:resolve", "");
+    let r = named(
+        &f,
+        "pr.threads",
+        json!({"repo": "org/app", "number": 5, "after": "c"}),
+        |_, _| ok(json!({"data": {}})),
+    );
+    assert_eq!(
+        r.sent[0].body.as_ref().unwrap()["variables"],
+        json!({"owner": "org", "name": "app", "number": 5, "first": 50, "after": "c"})
+    );
+    assert_eq!((r.sent.len(), r.kind()), (1, "answered"));
+    let run = |op: &str, at: Value| {
+        let r = named(
+            &f,
+            op,
+            json!({"repo": "org/app", "number": 5, "thread_id": "T"}),
+            move |_, b| {
+                let b = b.unwrap();
+                assert_eq!(b["variables"], json!({"thread": "T"}));
+                ok(
+                    json!({"data": {"node": if b["query"].as_str().unwrap().starts_with("mutation") { Value::Null } else { at.clone() }}}),
+                )
+            },
+        );
+        (
+            r.sent.len(),
+            r.kind().to_string(),
+            r.sent.last().unwrap().body.as_ref().unwrap()["query"].to_string(),
+        )
+    };
+    let on = |repo: &str, n: u64| json!({"pullRequest": {"number": n, "repository": {"nameWithOwner": repo}}});
+    for (op, says) in [
+        ("pr.resolve", "{ resolveReviewThread"),
+        ("pr.unresolve", "{ unresolveReviewThread"),
+    ] {
+        let (n, kind, query) = run(op, on("Org/App", 5));
+        assert!(
+            n == 2 && kind == "answered" && query.contains(says),
+            "{query}"
+        );
+        for at in [on("org/app", 6), on("org/docs", 5), json!({}), Value::Null] {
+            assert_eq!(
+                (run(op, at.clone()).0, run(op, at.clone()).1.as_str()),
+                (1, "not_on_pull"),
+                "{at}"
+            );
+        }
+    }
+    let r = named(
+        &forge("pr:read", ""),
+        "pr.resolve",
+        json!({"repo": "org/app", "number": 5, "thread_id": "T"}),
+        |_, _| panic!(),
+    );
+    assert_eq!(r.kind(), "not_permitted");
+}
+
+#[test]
+fn a_merge_deletes_the_branch_it_merged_and_only_that() {
+    let own = json!({"full_name": "org/app"});
+    let run = |more: &str, head: &str, repo: Value, at: Canned, gone: u16| {
+        let at = std::cell::RefCell::new(Some(at));
+        let pull = pull(head, repo, "main");
+        let r = http(
+            &forge("pr:merge", more),
+            "PUT",
+            "/repos/org/app/pulls/7/merge",
+            json!({"delete_branch": true}),
+            |what, b| match what {
+                "GET /repos/org/app/pulls/7" => ok(pull.clone()),
+                "PUT /repos/org/app/pulls/7/merge" => {
+                    assert_eq!(b.unwrap(), &json!({"sha": SHA}));
+                    ok(json!({"merged": true, "sha": SHA}))
+                }
+                "GET /repos/org/app/git/ref/heads/me/x" => at.borrow_mut().take().unwrap(),
+                "DELETE /repos/org/app/git/refs/heads/me/x" => Canned(gone, None, String::new()),
+                w => panic!("{w}"),
+            },
+        );
+        let deleted = r
+            .end
+            .as_ref()
+            .ok()
+            .map(|_| r.json()["branch_deleted"].clone());
+        (r.sent.len(), r.kind().to_string(), deleted)
+    };
+    let at = |sha: &str| ok(json!({"ref": "refs/heads/me/x", "object": {"sha": sha}}));
+    let may = ", delete_merged_branch: true";
+    let done = |n, d: bool| (n, "answered".to_string(), Some(json!(d)));
+    assert_eq!(run(may, "me/x", own.clone(), at(SHA), 204), done(4, true));
+    // the merge stays made whatever becomes of the branch
+    assert_eq!(run(may, "me/x", own.clone(), at(SHA), 403), done(4, false));
+    assert_eq!(
+        run(may, "me/x", own.clone(), at(&"1".repeat(40)), 204),
+        done(3, false)
+    );
+    assert_eq!(
+        run(
+            may,
+            "me/x",
+            own.clone(),
+            Canned(500, None, String::new()),
+            204
+        ),
+        done(3, false)
+    );
+    assert_eq!(
+        run(
+            may,
+            "me/x",
+            own.clone(),
+            Canned(404, None, "{}".into()),
+            204
+        ),
+        done(3, true)
+    );
+    let refused = |n, k: &str| (n, k.to_string(), None);
+    assert_eq!(
+        run("", "me/x", own, at(SHA), 204),
+        refused(0, "not_permitted")
+    );
+    let any = ", delete_merged_branch: true, merge_any_head: true";
+    assert_eq!(
+        run(any, "me/x", json!({"full_name": "evil/app"}), at(SHA), 204),
+        refused(1, "head_not_allowed")
+    );
+    assert_eq!(
+        run(any, "other", json!({"full_name": "org/app"}), at(SHA), 204),
+        refused(1, "head_not_allowed")
+    );
+}
