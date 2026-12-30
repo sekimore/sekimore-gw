@@ -93,6 +93,9 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
  "env": []}
 ```
 
+DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
+would be followed.
+
 No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
 approved rules name; they cannot name any yet.
 
@@ -101,13 +104,17 @@ first program runs. Then, as root (Debian and Ubuntu, with the package `ca-certi
 
 ```
 ln -sf /opt/sekimore/gateway/ca.crt /usr/local/share/ca-certificates/sekimore-gw.crt
-update-ca-certificates
+update-ca-certificates --fresh
 git config --system --get-all include.path | grep -qxF /opt/sekimore/gateway/gitconfig ||
   git config --system --add include.path /opt/sekimore/gateway/gitconfig
 ```
 
+- `--fresh`: a new CA has another subject under the same file name. Without it Ubuntu 22.04 keeps the
+  old link, and programs that use OpenSSL's folder of certificates refuse the new one.
 - The CA comes **in addition to** the public ones. Names without a handler show their real
   certificates and are checked as before.
+- The CA itself is not limited to the names with a handler: whoever took over the gateway could vouch
+  for any name in this one zone.
 - `gitconfig` is for the names with a handler. It also turns their SSH addresses
   (`git@github.com:org/app.git`) into HTTPS, unless the rules open port 22 of that name. So remotes
   need no change.

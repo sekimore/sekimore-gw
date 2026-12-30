@@ -84,7 +84,7 @@ def put_files(z, b):
 # as in the README
 STORE = """set -e
 ln -sf /opt/sekimore/gateway/ca.crt /usr/local/share/ca-certificates/sekimore-gw.crt
-update-ca-certificates"""
+update-ca-certificates --fresh"""
 GIT_INCLUDE = """git config --system --get-all include.path | grep -qxF /opt/sekimore/gateway/gitconfig ||
 git config --system --add include.path /opt/sekimore/gateway/gitconfig"""
 
@@ -121,6 +121,12 @@ def reach(z, name):
     py = zone(z, "python3", "-c", PY, "https://%s/x" % name).stdout.strip()
     c, g = curl(z, "https://%s/x" % name), clone(z, "https://%s/git/o/r.git" % name)
     return ["ok" if c == "200" else c, "ok" if py == "200" else py, g or "ok"]
+
+
+def openssl(z):
+    """What a program says that uses OpenSSL's own folder of certificates."""
+    p = zone(z, "sh", "-c", "openssl s_client -connect read.example:443 -servername read.example </dev/null")
+    return [l.strip() for l in p.stdout.splitlines() if "Verify return code" in l][:1]
 
 
 def untrusted(g):
@@ -184,13 +190,20 @@ g = reach("a", "read.example")
 c("with git's settings only", (untrusted(g[:2]), g[2]), (True, "ok"))
 install("a", ba)
 c("a name with a handler", reach("a", "read.example"), OK)
-for url in ("git@read.example:git/o/r.git", "ssh://git@read.example/git/o/r.git"):
+for url in ("git@read.example:git/o/r.git", "ssh://git@read.example/git/o/r.git", "ssh://git@read.example:22/git/o/r.git"):
     c(url, clone("a", url), "")
 after = subjects("a")
 c("one more in the store, none less", (len(after) - len(before), [s for s in before if s not in after]), (1, []))
 c("names without a handler, by the public roots", reach("a", "plain.example"), OK)
 c("an SSH address of another host stays SSH", "read from remote" in clone("a", "git@plain.example:git/o/r.git"), True)
-c.done("curl, Python and git trust the gateway for read.example, git also by its SSH addresses; the store has one certificate more; plain.example is checked by the public roots")
+# the CLI's folder as it is, written under a umask that lets nobody else read
+shutil.rmtree(ROOT["a"] + FOLDER)
+c("the CLI under umask 077", sh("sh", "-c", 'umask 077; exec sekimore-gw bundle a "$0"', ROOT["a"] + FOLDER).returncode, 0)
+USER = ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "env", "HOME=/tmp")
+c("an ordinary user: curl", zone("a", *USER, "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "https://read.example/x").stdout, "200")
+p = zone("a", *USER, "git", "clone", "-q", "git@read.example:git/o/r.git", "/tmp/user")
+c("an ordinary user: git", (p.returncode, p.stderr), (0, ""))
+c.done("curl, Python and git trust the gateway for read.example, also as an ordinary user, git also by its SSH addresses; the store has one certificate more; plain.example is checked by the public roots")
 
 # --- bundle.ssh: where the rules open SSH to the host, git's SSH addresses are left alone
 c = Checks("bundle.ssh")
@@ -218,6 +231,7 @@ c("the old one after a restart", reach("a", "read.example"), untrusted)
 c("names without a handler", reach("a", "plain.example"), OK)
 install("a", bundle("a"))
 c("the new one", reach("a", "read.example"), OK)
+c("the new one, by OpenSSL's folder", openssl("a"), ["Verify return code: 0 (ok)"])
 now_there = subjects("a")
 c("the old one is gone from the store", (len(now_there), len([s for s in now_there if "sekimore-gw" in s])), (len(after), 1))
 c("git's file has it once", zone("a", "git", "config", "--system", "--get-all", "include.path").stdout, FOLDER + "/gitconfig\n")

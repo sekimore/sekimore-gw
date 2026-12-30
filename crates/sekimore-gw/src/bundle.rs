@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
 use base64::Engine;
@@ -50,7 +50,7 @@ fn gitconfig(rules: &RuleSet, handlers: &BTreeMap<String, HandlerKind>) -> Strin
         // where the rules open SSH to the host, that is the way the person chose
         if !rules.allows_tcp(host, 22) {
             out += &format!(
-                "[url \"https://{host}/\"]\n\tinsteadOf = git@{host}:\n\tinsteadOf = ssh://git@{host}/\n"
+                "[url \"https://{host}/\"]\n\tinsteadOf = git@{host}:\n\tinsteadOf = ssh://git@{host}/\n\tinsteadOf = ssh://git@{host}:22/\n"
             );
         }
     }
@@ -58,15 +58,20 @@ fn gitconfig(rules: &RuleSet, handlers: &BTreeMap<String, HandlerKind>) -> Strin
 }
 
 /// Writes the files of a bundle into `dir`, which is made or is empty: a file of an earlier
-/// bundle never stays among them.
+/// bundle never stays among them. The modes do not depend on the umask: every user of the
+/// container reads them.
 pub fn write(bundle: &Value, dir: &Path) -> Result<(), String> {
     let at = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let set = |p: &Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).map_err(|e| at(p, e))
+    };
     let bad = || "the service's bundle cannot be read".to_string();
     std::fs::create_dir_all(dir).map_err(|e| at(dir, e))?;
     let mut old = std::fs::read_dir(dir).map_err(|e| at(dir, e))?;
     if old.next().is_some() {
         return Err(format!("{}: not empty", dir.display()));
     }
+    set(dir, 0o755)?;
     for f in bundle["files"].as_array().ok_or_else(bad)? {
         let path = Path::new(f["path"].as_str().ok_or_else(bad)?);
         if !path.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -77,13 +82,16 @@ pub fn write(bundle: &Value, dir: &Path) -> Result<(), String> {
         let content = f["content_base64"].as_str().ok_or_else(bad)?;
         let content = BASE64_STANDARD.decode(content).map_err(|_| bad())?;
         let to = dir.join(path);
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
+        let mut folder = dir.to_path_buf();
+        for part in path.parent().iter().flat_map(|p| p.components()) {
+            folder.push(part);
+            std::fs::create_dir_all(&folder).map_err(|e| at(&folder, e))?;
+            set(&folder, 0o755)?;
         }
-        let mut new = std::fs::OpenOptions::new();
-        new.write(true).create_new(true).mode(mode);
-        let written = new.open(&to).and_then(|mut f| f.write_all(&content));
+        let new = std::fs::File::create_new(&to);
+        let written = new.and_then(|mut f| f.write_all(&content));
         written.map_err(|e| at(&to, e))?;
+        set(&to, mode)?;
     }
     Ok(())
 }
@@ -120,7 +128,7 @@ mod tests {
             text(&b, "gitconfig"),
             "# From the gateway: replaced as a whole, do not edit.\n\
              [http \"https://git.example/\"]\n\tsslCAInfo = /opt/sekimore/gateway/ca.crt\n\
-             [url \"https://git.example/\"]\n\tinsteadOf = git@git.example:\n\tinsteadOf = ssh://git@git.example/\n\
+             [url \"https://git.example/\"]\n\tinsteadOf = git@git.example:\n\tinsteadOf = ssh://git@git.example/\n\tinsteadOf = ssh://git@git.example:22/\n\
              [http \"https://ssh.example/\"]\n\tsslCAInfo = /opt/sekimore/gateway/ca.crt\n"
         );
         assert_eq!(text(&made(&[], &[]), "gitconfig").lines().count(), 1);
