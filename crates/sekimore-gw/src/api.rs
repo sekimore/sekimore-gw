@@ -300,8 +300,8 @@ fn bundle(state: &State, name: &str) -> Result<Value, Refused> {
         rt.instance.as_deref(),
         &pem,
         &program,
-        &r.set,
-        &r.handlers,
+        rt.cfg.address,
+        &r,
     ))
 }
 

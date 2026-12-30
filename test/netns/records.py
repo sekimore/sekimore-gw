@@ -241,7 +241,10 @@ def fake():
         k, _ = srv.accept()
         head = b""
         while b"\r\n\r\n" not in head:  # the CLI sends it in pieces
-            head += k.recv(4096)
+            piece = k.recv(4096)
+            if not piece:  # it ended in the middle: the row fails on `asked`
+                return
+            head += piece
         paths.append(head.split()[1].decode())
         b = json.dumps({"source": "tenant/a.1", "stream": "dns", "newest": 2, "damaged": 0, "records": [{"seq": i + 1, "at_unix_ms": 0, "event": "x"}],
                         "next": 1 if i == 0 else None}).encode()
@@ -258,7 +261,7 @@ srv.settimeout(10)
 f = threading.Thread(target=fake, daemon=True)
 f.start()
 got = cli("records", "tenant/a/dns", "--socket", FAKE)
-f.join()
+f.join(15)
 srv.close()
 c("asked", paths, ["/v1/records/tenant/a/dns?after=0&limit=1000", "/v1/records/tenant/a.1/dns?after=1&limit=1000"])
 c("shown", (got[0], [l.split()[0] for l in got[1].splitlines()]), (0, ["1", "2"]))

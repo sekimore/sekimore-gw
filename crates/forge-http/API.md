@@ -85,11 +85,14 @@ A command's name is 1 to 3 words and never the beginning of another's. A word ha
 digits, `_` and `-`, and begins with a letter. `about` and `help` are one line of at most 120 characters,
 without `[`, `]` and control characters; `guide` has none of those but the end of a line and a tab.
 
-Names that a plugin cannot have, as in 0.3:
+Names that a plugin cannot have. Nothing checks this yet: it is for whoever reads the declaration of one.
+No two services have the same resource.
 
 | What | Reserved |
 |---|---|
-| A service | `setup`, `guide`, `whoami`, `help`, `services`, `github`, `pr`, `issue`, `ci`, `project`, `release`, `repo`, `security`, `search` |
+| A service | the first words of the client, now or later: `help`, `whoami`, `guide`, `setup`, `services`, `version`, `status`, `config`, `git`, `login`, `approve`, `secret`, `plugin`, `vm`, `desk`, `gw` |
+| | those of the forge: `github`, `milestone`, `pr`, `issue`, `ci`, `project`, `release`, `repo`, `security`, `search` |
+| | the name of another plugin that is installed |
 | A resource | `ci`, `issue`, `pr`, `project`, `release`, `repo`, `search`, `security` |
 | An argument | `help`, `repo`, `verbose`, `show-unavailable`; with `target` also `target`; with `file` also `out` and `force` |
 | An alias | the same, and `target`, `json`, `out`, `force` |
@@ -213,7 +216,7 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 403 | `base_not_allowed`, `head_not_allowed`, `not_own_comment`, `not_on_board`, `not_on_pull`, `no_tag`, `head_moved` | Permitted in general, but not for this branch, comment, item or tag, or no longer |
 | 403 | `app_not_approved` | The organization lets only approved apps in. An owner of it has to approve the app; signing in again does not help |
 | 404 | `no_ref` | `ci.runs`: no branch, tag or commit has the name in `ref` |
-| 4xx, 5xx | `upstream` | The forge refuses it, or fails |
+| 4xx, 5xx | `upstream` | The forge refuses it, or fails at something that changes nothing |
 | 429 | `rate_limited` | The forge takes no more for now. `retry_after` has the seconds, if it says so |
 | 403 | `upstream_sign_in`, `no_credential` | The person has to sign in. Sending it again does not help until then: ask them |
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
@@ -225,7 +228,7 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 405, 415 | `bad_request` | Not the method of that path; an encoded body |
 | 403 | `not_in_target`, `masked_value` | Of plugins, not there yet: the item is outside the target; a value was sent back as the mask |
 | 502, 504 | `upstream_reply`, `redirect`, `failed` | The forge, or the way to it, failed. After 120 seconds the gateway gives up |
-| 502, 504 | `maybe_done` | A change went out and its answer was lost. It may have been carried out: look before sending it again |
+| 5xx | `maybe_done` | A change went out, and its answer was lost or is a failure of the forge. It may have been carried out: look before sending it again |
 
 An error of the forge comes with the forge's status and body, to which the gateway adds the `kind`.
 GraphQL's errors (`errors` in the body) come as 422.
@@ -235,7 +238,8 @@ person, a change that two owners have to permit), its refusal ends with a hint t
 `ci.checks`, `ci.runs` with `head_sha` and `ci.jobs` show what GitHub Actions did.
 
 A request larger than 1 MiB is refused, and so is an answer of the forge larger than 8 MiB (ask for
-less with `per_page` or `first`) or a log larger than 16 MiB. Eight calls of a zone run at once and
+less with `per_page` or `first`) or a log larger than 16 MiB; with little memory
+it is less, 8 MiB of a log where the gateway has 256 MiB for its forges (see below). Eight calls of a zone run at once and
 two of its pushes; the others wait.
 
 What all zones together take of the gateway's memory has a limit, 35 % of the machine's and between

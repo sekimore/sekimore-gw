@@ -1,9 +1,10 @@
 //! The `forges` of a tenant or a project: which forges the gateway judges git and the API of, and
 //! what is permitted there. The form of one entry is in `sekimore_gw_forge::relay`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use sekimore_gw_core::RuleSet;
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
 use sekimore_gw_forge::rules::{Mode, Repo, Signing};
 
@@ -77,6 +78,78 @@ pub fn count(docs: &[RelayDoc]) -> usize {
         .sum()
 }
 
+/// A document as it is in effect in the two zones.
+#[derive(Default)]
+pub struct Zones {
+    pub relays: Vec<Arc<Relay>>,
+    /// Of the sandbox and of the trusted zone; and what they would be if no forge had been closed
+    /// for one of its hosts, where one was
+    pub sets: [(RuleSet, Option<RuleSet>); 2],
+}
+
+/// What passes or not, besides what the entries of a forge permit.
+enum Beside {
+    /// TCP to port 22 of a host
+    Ssh(String),
+    /// The names below a host
+    Below(String),
+    /// Any host of a forge in one of the zones
+    Zone(usize, [String; 2]),
+}
+
+impl Zones {
+    fn open(&self, host: &str) -> bool {
+        self.sets.iter().any(|(s, _)| s.allows_name(host))
+    }
+
+    fn passes(&self, b: &Beside) -> bool {
+        match b {
+            Beside::Ssh(h) => self.sets.iter().any(|(s, _)| s.allows_tcp(h, 22)),
+            // no name in an entry has a `?`: this one stands for all
+            Beside::Below(h) => self.open(&format!("?.{h}")),
+            Beside::Zone(i, hosts) => {
+                let set = self.sets.get(*i);
+                set.is_some_and(|(s, _)| hosts.iter().any(|h| s.allows_name(h)))
+            }
+        }
+    }
+
+    /// What a person has to know besides the entries: what reaches a host of a forge past the
+    /// judge, and where one host has closed the other one.
+    fn beside(&self) -> BTreeMap<String, Beside> {
+        let mut out = BTreeMap::new();
+        for r in &self.relays {
+            let name = &r.host;
+            for h in [&r.host, &r.api] {
+                for (what, b) in [
+                    ("SSH at port 22 of", Beside::Ssh(h.clone())),
+                    ("names below", Beside::Below(h.clone())),
+                ] {
+                    if self.passes(&b) {
+                        out.insert(
+                            format!("{name} {what} {h}: allowed, and nobody judges it"),
+                            b,
+                        );
+                    }
+                }
+            }
+            for (i, (_, uncut)) in self.sets.iter().enumerate() {
+                let Some(uncut) = uncut else { continue };
+                let hosts = [r.host.clone(), r.api.clone()];
+                let cut: Vec<&String> = hosts.iter().filter(|h| !uncut.allows_name(h)).collect();
+                if let [cut] = cut[..] {
+                    let zone = ["sandbox", "trusted"][i];
+                    let line = format!(
+                        "{name} closed in the {zone} zone, all of it: {cut} is not allowed there"
+                    );
+                    out.insert(line, Beside::Zone(i, hosts.clone()));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// What one line of the rules in effect does while it is there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Does {
@@ -99,10 +172,7 @@ fn lines(relays: &[Arc<Relay>]) -> Lines {
         let mut add = |s: String, d: Does| out.insert((format!("{h} {s}"), d));
         add(JUDGED.into(), Does::Restricts);
         add(
-            match h.as_str() {
-                "github.com" => format!("api {}", r.api),
-                _ => format!("api {}: the credential goes to {h} and {}", r.api, r.api),
-            },
+            format!("api {}: the credential goes to {h} and {}", r.api, r.api),
             Does::Names,
         );
         for p in r.log_hosts.patterns() {
@@ -186,10 +256,38 @@ fn of_repo(r: &Repo) -> Vec<(String, Does)> {
 ///
 /// An added line of what is permitted counts as opening even where another pattern covers it
 /// already: what is shown to a person may be too careful and never too little.
-/// `open` says whether the new rules allow a host.
-pub fn changes(
+pub fn changes(old: &Zones, new: &Zones) -> (Vec<Change>, Vec<Change>) {
+    let (mut gone, mut come) =
+        permitted(&old.relays, &new.relays, |h| old.open(h), |h| new.open(h));
+    let (was, is) = (old.beside(), new.beside());
+    let differ = |from: &BTreeMap<String, Beside>, to: &BTreeMap<String, Beside>| {
+        let one = |(entry, b): (&String, &Beside)| {
+            let (before, after) = (old.passes(b), new.passes(b));
+            Change {
+                line: Line {
+                    key: "forges",
+                    entry: entry.clone(),
+                },
+                effect: match (before, after) {
+                    (false, true) => Effect::Opens,
+                    (true, false) => Effect::Closes,
+                    _ => Effect::None,
+                },
+            }
+        };
+        let only = from.iter().filter(|(e, _)| !to.contains_key(*e));
+        only.map(one).collect::<Vec<_>>()
+    };
+    gone.extend(differ(&was, &is));
+    come.extend(differ(&is, &was));
+    (gone, come)
+}
+
+/// `was_open` and `open` say whether any zone reaches a host before and after.
+fn permitted(
     old: &[Arc<Relay>],
     new: &[Arc<Relay>],
+    was_open: impl Fn(&str) -> bool,
     open: impl Fn(&str) -> bool,
 ) -> (Vec<Change>, Vec<Change>) {
     let hosts = |h: &str| {
@@ -238,6 +336,12 @@ pub fn changes(
                 (Does::Restricts, _) if !there(to, WRITE) => Effect::None,
                 (Does::Restricts, true) => Effect::Closes,
                 (Does::Restricts, false) => Effect::Opens,
+            };
+            // of a forge that is closed as a whole nothing opens, and nothing is left to close
+            let effect = match effect {
+                Effect::Opens if !entry.ends_with(JUDGED) && !open(host) => Effect::None,
+                Effect::Closes if !added && !was_open(host) => Effect::None,
+                e => e,
             };
             Change {
                 line: Line {
@@ -311,7 +415,7 @@ mod tests {
             "" => vec![],
             repo => relays(&format!("[{{host: github.com, {repo}}}]")),
         };
-        let (removed, added) = changes(&of(old), &of(new), |_| true);
+        let (removed, added) = permitted(&of(old), &of(new), |_| true, |_| true);
         let show = |sign: &str, c: Change| {
             let effect = match c.effect {
                 Effect::Opens => "!",
@@ -409,9 +513,9 @@ mod tests {
         );
         // the hosts go with it
         let old = relays("[{host: github.com}]");
-        let (gone, _) = changes(&old, &[], |_| false);
+        let (gone, _) = permitted(&old, &[], |_| true, |_| false);
         assert!(gone.iter().all(|c| c.effect != Effect::Opens), "{gone:?}");
-        let (gone, _) = changes(&old, &[], |h| h == "api.github.com");
+        let (gone, _) = permitted(&old, &[], |_| true, |h| h == "api.github.com");
         assert!(gone.iter().any(|c| c.effect == Effect::Opens), "{gone:?}");
     }
 
@@ -430,7 +534,12 @@ mod tests {
         let c = diff(&rw("bases: [main]"), &rw(r#"bases: [main, "a\u202eb"]"#));
         assert_eq!(c, ["+!o/r bases a\\u{202e}b"]);
         let other = |api: &str| relays(&format!("[{{host: git.example, api: {api}}}]"));
-        let (_, come) = changes(&other("api.example"), &other("x.example"), |_| true);
+        let (_, come) = permitted(
+            &other("api.example"),
+            &other("x.example"),
+            |_| true,
+            |_| true,
+        );
         let want = "git.example api x.example: the credential goes to git.example and x.example";
         assert_eq!(
             (come[0].line.entry.as_str(), come[0].effect),

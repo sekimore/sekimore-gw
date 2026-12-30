@@ -101,6 +101,67 @@ pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'sta
         .chain(&board::COMMANDS)
 }
 
+/// The operation that a command of 0.3's form stands or falls with.
+pub fn op_of(own: &str) -> &'static str {
+    match own {
+        "pr view" | "pr tasks" => "pr.view",
+        "pr list" => "pr.list",
+        "pr files" | "pr diff" => "pr.files",
+        "pr status" => "ci.checks",
+        "pr create" => "pr.create",
+        "pr reply" => "pr.reply",
+        "pr review" => "pr.review",
+        "pr resolve" => "pr.resolve",
+        "pr unresolve" => "pr.unresolve",
+        "pr merge" => "pr.merge",
+        "pr close" | "pr reopen" | "pr update" => "pr.update",
+        "pr draft" => "pr.draft",
+        "pr ready" => "pr.ready",
+        "pr request-review" => "pr.request_review",
+        "pr comments" | "issue comments" => "issue.comments",
+        "pr comment" | "issue comment" => "issue.comment",
+        "pr comment-edit" | "issue comment-edit" => "issue.comment_edit",
+        "pr comment-delete" | "issue comment-delete" => "issue.comment_delete",
+        "pr check" | "issue check" => "issue.check",
+        "issue view" | "issue tasks" => "issue.view",
+        "issue list" => "issue.list",
+        "issue create" => "issue.create",
+        "issue update" | "issue close" | "issue reopen" | "issue milestone" | "pr milestone" => {
+            "issue.update"
+        }
+        "issue label" => "issue.label",
+        "issue unlabel" => "issue.unlabel",
+        "issue assign" => "issue.assign",
+        "issue unassign" => "issue.unassign",
+        "issue sub list" => "issue.sub_issues",
+        "issue sub add" => "issue.sub_issue_add",
+        "issue sub remove" => "issue.sub_issue_remove",
+        "ci runs" => "ci.runs",
+        "ci jobs" => "ci.jobs",
+        "ci log" => "ci.log",
+        "ci dispatch" => "ci.dispatch",
+        "ci rerun" => "ci.rerun",
+        "ci cancel" => "ci.cancel",
+        "milestone list" => "issue.milestones",
+        "repo vocabulary" => "repo.labels",
+        "project list" | "project summary" => "project.list",
+        "project fields" => "project.fields",
+        "project add-item" => "project.add_item",
+        "project update-item" => "project.update_item",
+        "project archive" => "project.archive",
+        "project unarchive" => "project.unarchive",
+        _ => "",
+    }
+}
+
+/// Whether a command as the service names it is here under the name it had in 0.3.
+pub fn has_own(described: &str) -> bool {
+    let op = described.replace(' ', ".");
+    // these have no command of their own: `pr comments` shows the first, the others are --inline
+    let inline = ["pr.review_comments", "pr.comment_edit", "pr.comment_delete"];
+    op == "issue.tasks" || inline.contains(&op.as_str()) || all().any(|c| op_of(c.0) == op)
+}
+
 /// Whether the 0.3 command says a refusal without "denied: ".
 pub fn plain_refusal(words: &str) -> bool {
     let says = [
@@ -910,12 +971,27 @@ fn quoted(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::quoted;
+    #![allow(clippy::unwrap_used)]
+    use super::*;
 
     #[test]
     fn a_path_stays_one_word_of_a_shell() {
         assert_eq!(quoted("src/a-b.rs"), "src/a-b.rs");
         assert_eq!(quoted("a; rm x"), "'a; rm x'");
         assert_eq!(quoted("$(x)'`y`\n"), "'$(x)'\\''`y`\\n'");
+    }
+
+    #[test]
+    fn every_command_of_0_3_has_an_operation_of_the_service() {
+        let v: Value = serde_json::from_str(include_str!("../tests/github.json")).unwrap();
+        let ops: Vec<String> = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| raw(c, "/name").replace(' ', "."))
+            .collect();
+        for c in all() {
+            assert!(ops.iter().any(|o| o == op_of(c.0)), "{}", c.0);
+        }
     }
 }

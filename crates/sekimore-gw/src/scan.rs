@@ -11,6 +11,12 @@
 //!   the text, and its hash is compared as a whole. Letters are compared only where all of a window
 //!   is right, which is at least 8 characters in a row.
 //!
+//! What remains: a text full of right windows takes several times as long, and a zone can measure
+//! that. The window is at one place of a form, after its first characters, so there is no way there
+//! letter by letter. For a token of 40 characters it is the last 32. For a secret of 12 to 16 it is
+//! the last 8, and of a longer one all but the first 8: a value whose end can be guessed, as a
+//! person may make one up, should be longer than that.
+//!
 //! What is compared is the text as a reader would undo it: `%2F`, `\/`, `/`, `\x2f`,
 //! `&#47;` and `&#x2F;`, each also twice (`%252F`), without line ends, blanks and the zeros of
 //! UTF-16, and with capitals and small letters alike. The secret has no character that begins such

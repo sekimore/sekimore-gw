@@ -105,17 +105,26 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
            {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
-           {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
- "env": []}
+           {"path": "gitconfig-signing", "mode": "0444", "content_base64": "..."},
+           {"path": "allowed_signers", "mode": "0444", "content_base64": "..."},
+           {"path": "services.json", "mode": "0444", "content_base64": "..."},
+           {"path": "sekimore", "mode": "0555", "content_base64": "..."},
+           {"path": "sekimore.licenses.txt", "mode": "0444", "content_base64": "..."}],
+ "program": {"path": "sekimore", "arch": "arm64", "version": "0.5.0"},
+ "env": [{"name": "GIT_CONFIG_COUNT", "value": "1"}, ...]}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
 would be followed.
 
-`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB.
+`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB,
+and `program` says for which processor (`amd64` or `arm64`) and of which version. In a container with
+another processor it does not run; the other files are of use there too.
 
-No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
-approved rules name; they cannot name any yet.
+No private key and no secret is in it, and nothing in it runs by itself. `env` is
+for the container's environment, for every program and shell in it. It is the same for all rules. Its
+three variables have git read `gitconfig-signing` after all other settings (below); a container that sets
+`GIT_CONFIG_COUNT` itself has to add them to its own.
 
 The container gets the files at exactly `folder`, in place of all that was there, read-only, before its
 first program runs. Then, as root (Debian and Ubuntu, with the package `ca-certificates`):
@@ -140,8 +149,10 @@ git config --system --get-all include.path | grep -qxF /opt/sekimore/gateway/git
   - when the tenant has a new `instance`: after a restart of the gateway, or when it was stopped or
     deleted and made again. With `mode: standalone` `instance` is `null`: after each restart
   - after rules that change `domain_handlers`, or port 22 of such a name
+  - after `git_signing` was turned on or off
 
-  Until then exactly the names with a handler fail, with a certificate error.
+  Until then exactly the names with a handler fail, with a certificate error. After `git_signing` was
+  turned off every commit fails, and says so; after it was turned on none is signed.
 - Programs that start later (git, curl) read the new certificate. One that runs on, such as a server or
   an editor, may keep what it read at its start, and has to be started again.
 - Programs that bring their own list of CAs do not look at the system's: Node.js, and Python packages
@@ -161,12 +172,13 @@ the container: `sekimore github pr list`. It is **for the evaluation** and only 
   `sgw-agent github …`: pull requests, issues, CI, milestones and boards. The others, such as releases,
   are still made of the description and print JSON.
 - Text of others is shown without control characters and without those that hide or turn text.
+- Git calls it to sign, with `-Y` first: see [Signed commits](#signed-commits).
 - Exit codes: 0 done, 1 refused or failed, 2 a mistake in the command line. A failed or pending check is
   in the output of `pr status`, not in its exit code.
 
 The package has it as a static program for any container of the same processor, in
-`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle has no `services.json`
-yet: until then the command says that it is missing.
+`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle's
+`services.json` names no service yet.
 
 ## Managed mode
 
@@ -371,6 +383,9 @@ POST /v1/requests:check
   settings for `project`: `opens`, `closes` or `none`. Removing a line can open (one of
   `trusted.remove`), and can do nothing (a wildcard covers it). `changes.opens` is whether
   anything at all would pass that is refused now, in either zone. `ok` does not say so.
+- For `forges` there are lines that no entry has: what reaches a host of the forge and is judged by nobody
+  (SSH at port 22, names below it by a wildcard), and a zone in which the forge is closed as a whole,
+  because one of its two hosts is not allowed there.
 - `over_ceiling` and `held_back` are about every entry of the document, changed or not. `whole`:
   nothing of the entry is left; otherwise a part of its wildcard is cut.
 - `held_back` are the entries that do nothing, or less than they say, because of the person's own
@@ -441,7 +456,9 @@ POST /v1/events/5f…/answer
 - `"hint": "…"` next to `"missing": true` is what the person can do (up to 200 printable ASCII characters).
   The zone reads it with the 403.
 - After `"missing": true` the gateway says so for 30 seconds before it asks again, or until `forget`.
-- A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`.
+- A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`. Better take one of 24 or
+  more: a zone that has a server repeat its guesses many times can measure when the last 8 characters
+  of a value with 12 to 16 are right.
 - `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again. An
   answer to a question from before it is not used.
 - Values are in memory only, and dropped when other rules are applied and when the tenant stops. The
@@ -525,8 +542,28 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
   anything signed that git calls a commit or a tag, for any repository, also under another name. Use a
   key for this only, and add it with `ssh-add -c` to be asked each time.
 - A tenant with `trusted: true` does not get the port.
-- `ssh-keygen` wants a unix socket in `SSH_AUTH_SOCK`: something in the zone has to join one with the
-  port. This is not in the package yet.
+- In the container the [bundle](#the-bundle-for-a-zones-container) sets git up: every commit is signed,
+  and every tag with a message (`git tag -m`; with `-a` git wants `-s` as well). No setting and no variable
+  of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian)
+  and git 2.34 or later; 2.34 itself (Ubuntu 22.04) signs with Ed25519 and RSA keys only. A repository or a
+  user can turn it off with `commit.gpgSign = false`.
+- **A `.gitconfig` that came from the host is no obstacle.** `user.signingKey` often names what the
+  container does not have: a `.pub` file, a GPG key, a key as text. The gateway's key signs then. A key
+  the container does have is used instead: a private key in a file, or one in an agent at
+  `SSH_AUTH_SOCK` there.
+- Without the bundle's `env` three settings of a person still win and make commits fail: take
+  `gpg.format`, `gpg.ssh.program` (1Password sets it) and `gpg.ssh.defaultKeyCommand` out of the
+  container's `~/.gitconfig` then. With `env` a GPG key of the container's own needs
+  `git -c gpg.format=openpgp`.
+- **When it cannot be signed, `git commit` fails** and says why. Git may add that `user.signingKey` is
+  missing: do not set it.
+- `git log --show-signature` says whose key it is, and "No principal matched": neither git nor the gateway
+  knows the person. For `git verify-commit` to succeed, make a list:
+
+  ```
+  echo "me@example.com $(/opt/sekimore/gateway/sekimore -Y key | sed 's/^key:://')" > ~/.allowed_signers
+  git config --global gpg.ssh.allowedSignersFile ~/.allowed_signers
+  ```
 
 The agent is reached over a stream that the host opens: a program there connects to
 `/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
@@ -538,9 +575,10 @@ its request or came unasked; the program then opens a new one.
 
 Each tenant has
 
+- 16 connections that are served at once; more wait
 - one request at a time with the agent or waiting for it, in turn with the other tenants. When those are
   slow it waits, and is not refused
-- 200 requests at once and then 4 a second (a commit is two), and 2,000 signatures in the 24 hours
+- 200 requests at once and then 4 a second (a commit is three), and 2,000 signatures in the 24 hours
   from the first one; all tenants together have 8,000. The counts are in memory: that of a tenant
   starts anew when it is created again, and all do when the service restarts. A bound that holds has to
   be in the program on the host
