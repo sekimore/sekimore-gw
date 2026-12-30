@@ -148,6 +148,7 @@ for z in "ab":
     for k, v in (("user.name", "t"), ("user.email", "t@t.example"), ("gpg.format", "ssh"), ("user.signingkey", "key::" + PUB),
                  ("gpg.ssh.allowedSignersFile", D + "/allowed")):
         sh("git", "-C", r, "config", k, v, check=True)
+KEY = open(D + "/mine").read()
 for k in ("mine", "other"):  # the keys are in the agent only
     os.remove(D + "/" + k)
 config("managed")
@@ -194,6 +195,37 @@ head, _, rest = raw_commit.partition("gpgsig ")
 body = head + "\n" + rest.partition("-----END SSH SIGNATURE-----\n")[2].lstrip(" \n")
 c("the hash is that of the commit", ev[0]["digest"] if ev else None, hashlib.sha512(body.encode()).hexdigest())
 c.done("a commit and a tag signed by git in the zone with a key it does not have; git finds them good; each is in the records with the hash of what was signed")
+
+# --- signing.bundle: a new repository with no setting of signatures, no SSH_AUTH_SOCK, only the bundle's files
+c = Checks("signing.bundle")
+b = api("GET", "/v1/tenants/a/bundle")[1]
+os.makedirs(b["folder"])
+for f in b["files"]:
+    to = b["folder"] + "/" + f["path"]
+    open(to, "wb").write(base64.b64decode(f["content_base64"]))
+    os.chmod(to, int(f["mode"], 8))
+sh("git", "init", "-q", D + "/plain", check=True)
+
+
+def plain(*a):
+    env = {"PATH": os.environ["PATH"], "HOME": D, "GIT_CONFIG_SYSTEM": b["folder"] + "/gitconfig"}
+    p = sh("ip", "netns", "exec", "zone-a", "git", "-C", D + "/plain", "-c", "user.name=t", "-c", "user.email=t@t.example", *a, env=env)
+    return p.returncode, p.stderr
+
+
+def verified(*a):
+    return sh("git", "-C", D + "/plain", "-c", "gpg.ssh.allowedSignersFile=" + D + "/allowed", *a).stderr
+
+
+c("commit", plain("commit", "-q", "--allow-empty", "-m", "x"), (0, ""))
+c("it is good", verified("verify-commit", "HEAD"), lambda e: "Good" in e and FP in e)
+c("tag", plain("tag", "-m", "x", "v1"), (0, ""))
+c("the tag is good", verified("verify-tag", "v1"), lambda e: "Good" in e and FP in e)
+sh("ssh-add", "-q", "-d", D + "/mine.pub", env=AGENT, check=True)
+c("without the key in the agent", plain("commit", "-q", "--allow-empty", "-m", "y"), lambda r: r[0] != 0 and "ssh-add has not added it" in r[1])
+sh("ssh-add", "-q", "-", env=AGENT, input=KEY, check=True)
+c("with it again", plain("commit", "-q", "--allow-empty", "-m", "y"), (0, ""))
+c.done("in a zone with the bundle's files git signs without any setting; when the agent has lost the key the person reads that")
 
 # --- signing.only-git
 c = Checks("signing.only-git")

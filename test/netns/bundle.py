@@ -170,10 +170,11 @@ files = {f["path"]: base64.b64decode(f["content_base64"]) for f in ba["files"]}
 program, licenses = files.pop("sekimore", b""), files.pop("sekimore.licenses.txt", b"")
 files = {k: v.decode() for k, v in files.items()}
 c("keys", {k: v for k, v in ba.items() if k not in ("files", "program")}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
-c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "sekimore": "0555", "sekimore.licenses.txt": "0444"})
+c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "services.json": "0444", "sekimore": "0555", "sekimore.licenses.txt": "0444"})
 c("the program", ba["program"], {"path": "sekimore", "arch": sh("dpkg", "--print-architecture").stdout.strip(), "version": sh("sekimore-gw", "--version").stdout.split()[-1]})
 c("its licences", [t in licenses.decode() for t in ("Apache License", "GNU LESSER GENERAL PUBLIC LICENSE", "rustls")], [True] * 3)
 c("nothing of who built it", [p for p in (b"/home/", b"/root/.cargo", b"/.cargo/") if p in program or p in open(os.path.realpath("/usr/bin/sekimore-gw"), "rb").read()], [])
+c("the gateway", json.loads(files["services.json"]), {"format": 1, "gateway": GW["a"], "services": []})
 c("the CA", files["ca.crt"], sh("sekimore-gw", "ca", "a").stdout)
 c("no private key", "PRIVATE" in json.dumps(files), False)
 c("each tenant its own", ba["files"][0] != bb["files"][0], True)

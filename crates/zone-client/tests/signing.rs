@@ -1,0 +1,264 @@
+//! The program as git runs it: real git and ssh-keygen, a real ssh-agent with a throwaway key, and in
+//! place of the gateway a port that passes the bytes on. Needs git, ssh-agent, ssh-add and
+//! ssh-keygen; no agent or key of whoever runs the test is used.
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD as STANDARD;
+
+struct Zone {
+    dir: PathBuf,
+    agent: Child,
+    /// Connections the gateway took.
+    taken: Arc<AtomicUsize>,
+}
+
+impl Drop for Zone {
+    fn drop(&mut self) {
+        let _ = self.agent.kill();
+        let _ = self.agent.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn out(c: &mut Command) -> Output {
+    c.output().unwrap_or_else(|e| panic!("{c:?}: {e}"))
+}
+
+fn ok(c: &mut Command) -> String {
+    let o = out(c);
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{c:?}: {e}");
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// Fails; what it said.
+fn fails(c: &mut Command) -> String {
+    let o = out(c);
+    assert!(!o.status.success(), "{c:?}");
+    String::from_utf8(o.stderr).unwrap()
+}
+
+impl Zone {
+    /// `ip` is one of the loopback's, for each test another: the port is always the same.
+    fn new(ip: &str, kind: &str) -> Zone {
+        let dir = std::env::temp_dir().join(format!("zone-sign-{ip}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("tmp")).unwrap();
+        let program = env!("CARGO_BIN_EXE_sekimore");
+        fs::copy(program, dir.join("sekimore")).unwrap();
+        let services = format!(r#"{{"format": 1, "gateway": "{ip}", "services": []}}"#);
+        fs::write(dir.join("services.json"), services).unwrap();
+        let agent = Command::new("ssh-agent")
+            .arg("-D")
+            .arg("-a")
+            .arg(dir.join("agent"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let z = Zone {
+            dir,
+            agent,
+            taken: Arc::default(),
+        };
+        for _ in 0..500 {
+            if z.dir.join("agent").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ok(z.cmd("ssh-keygen")
+            .args(["-q", "-N", "", "-t", kind, "-f", "key"]));
+        ok(z.host("ssh-add").args(["-q", "key"]));
+        // from here on only the agent has it
+        fs::remove_file(z.dir.join("key")).unwrap();
+        let public = fs::read_to_string(z.dir.join("key.pub")).unwrap();
+        fs::write(z.dir.join("signers"), format!("me@example {public}")).unwrap();
+        let program = z.dir.join("sekimore").display().to_string();
+        let settings = format!(
+            "[user]\nname = Me\nemail = me@example\n[gpg]\nformat = ssh\n[gpg \"ssh\"]\nprogram = {program}\n\
+             defaultKeyCommand = {program} -Y key\nallowedSignersFile = {}\n[commit]\ngpgSign = true\n[tag]\nforceSignAnnotated = true\n",
+            z.dir.join("signers").display()
+        );
+        fs::write(z.dir.join(".gitconfig"), settings).unwrap();
+        ok(z.cmd("git").args(["init", "-q", "work"]));
+        z
+    }
+
+    fn gateway(&self, ip: &str) {
+        let l = TcpListener::bind((ip, 15002)).unwrap();
+        let (agent, taken) = (self.dir.join("agent"), self.taken.clone());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                taken.fetch_add(1, Ordering::SeqCst);
+                let (mut c, mut a) = (c.unwrap(), UnixStream::connect(&agent).unwrap());
+                let (mut c2, mut a2) = (c.try_clone().unwrap(), a.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = io::copy(&mut c, &mut a);
+                    let _ = a.shutdown(std::net::Shutdown::Both);
+                });
+                std::thread::spawn(move || io::copy(&mut a2, &mut c2));
+            }
+        });
+    }
+
+    /// In the zone: no agent, and nothing of the environment's git.
+    fn cmd(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.dir)
+            .env("TMPDIR", self.dir.join("tmp"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .current_dir(&self.dir);
+        c
+    }
+
+    fn host(&self, program: &str) -> Command {
+        let mut c = self.cmd(program);
+        c.env("SSH_AUTH_SOCK", self.dir.join("agent"));
+        c
+    }
+
+    fn git(&self, args: &[&str]) -> Command {
+        let mut c = self.cmd("git");
+        c.args(["-C", "work"]).args(args);
+        c
+    }
+
+    fn commit(&self) -> Command {
+        self.git(&["commit", "-q", "--allow-empty", "-m", "x"])
+    }
+
+    /// Git 2.47 leaves files of its own there.
+    fn nothing_left(&self) {
+        let all = fs::read_dir(self.dir.join("tmp")).unwrap();
+        let names = all.map(|f| f.unwrap().file_name().into_string().unwrap());
+        let ours: Vec<_> = names.filter(|n| n.starts_with("sekimore")).collect();
+        assert!(ours.is_empty(), "{ours:?}");
+    }
+}
+
+#[test]
+fn commits_and_tags_with_a_message_are_signed_without_a_setting_of_the_person() {
+    for (ip, kind) in [
+        ("127.0.0.2", "ed25519"),
+        ("127.0.0.7", "rsa"),
+        ("127.0.0.3", "ecdsa"),
+    ] {
+        // the first git with SSH signatures takes only a key whose text begins with `ssh-`
+        if kind == "ecdsa"
+            && ok(Command::new("git").arg("--version")).starts_with("git version 2.34.")
+        {
+            continue;
+        }
+        let z = Zone::new(ip, kind);
+        z.gateway(ip);
+        ok(&mut z.commit());
+        ok(&mut z.git(&["verify-commit", "HEAD"]));
+        ok(&mut z.git(&["tag", "-m", "x", "v1"]));
+        ok(&mut z.git(&["verify-tag", "v1"]));
+        // a plain one stays plain, and asks for no message
+        ok(&mut z.git(&["tag", "plain"]));
+        assert_eq!(ok(&mut z.git(&["cat-file", "-t", "plain"])), "commit\n");
+        z.nothing_left();
+    }
+}
+
+#[test]
+fn a_key_of_the_zones_own_does_not_go_to_the_gateway() {
+    let z = Zone::new("127.0.0.4", "ed25519");
+    z.gateway("127.0.0.4");
+    ok(z.cmd("ssh-keygen")
+        .args(["-q", "-N", "", "-t", "ed25519", "-f", "own"]));
+    let own = z.dir.join("own").display().to_string();
+    ok(&mut z.git(&["config", "user.signingkey", &own]));
+    ok(&mut z.commit());
+    assert_eq!(z.taken.load(Ordering::SeqCst), 0);
+    let public = fs::read_to_string(z.dir.join("own.pub")).unwrap();
+    fs::write(z.dir.join("signers"), format!("me@example {public}")).unwrap();
+    ok(&mut z.git(&["verify-commit", "HEAD"]));
+}
+
+/// A gateway that shows a key, signs nothing and says why; without a key it says that.
+#[test]
+fn what_the_gateway_says_reaches_the_person() {
+    let ip = "127.0.0.6";
+    let z = Zone::new(ip, "ed25519");
+    let public = fs::read_to_string(z.dir.join("key.pub")).unwrap();
+    let l = TcpListener::bind((ip, 15002)).unwrap();
+    let blob = STANDARD.decode(public.split(' ').nth(1).unwrap()).unwrap();
+    let framed = |b: &[u8]| [&(b.len() as u32).to_be_bytes(), b].concat();
+    let shown = [vec![12, 0, 0, 0, 1], framed(&blob), framed(b"")].concat();
+    let empty = Arc::new(AtomicBool::new(false));
+    let none = empty.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            let mut n = [0; 4];
+            while c.read_exact(&mut n).is_ok() {
+                let mut m = vec![0; u32::from_be_bytes(n) as usize];
+                c.read_exact(&mut m).unwrap();
+                let a = match m[0] {
+                    11 if none.load(Ordering::SeqCst) => vec![12, 0, 0, 0, 0],
+                    11 => shown.clone(),
+                    27 => [vec![6], framed(b"because\x1b of this")].concat(),
+                    _ => vec![5],
+                };
+                c.write_all(&framed(&a)).unwrap();
+            }
+        }
+    });
+    let e = fails(&mut z.commit());
+    assert!(
+        e.contains("sekimore: not signed: because  of this\n"),
+        "{e}"
+    );
+    empty.store(true, Ordering::SeqCst);
+    let e = fails(&mut z.commit());
+    assert!(e.contains("sekimore: because  of this\n"), "{e}");
+}
+
+#[test]
+fn a_commit_that_is_not_signed_fails_and_says_why() {
+    let z = Zone::new("127.0.0.5", "ed25519");
+    let e = fails(&mut z.commit());
+    assert!(
+        e.contains("git_signing is not in its approved rules"),
+        "{e}"
+    );
+
+    z.gateway("127.0.0.5");
+    let again = z.dir.join("again").display().to_string();
+    ok(z.cmd("ssh-keygen")
+        .args(["-q", "-N", "", "-t", "ed25519", "-f", &again]));
+    ok(z.host("ssh-add").args(["-q", "-D"]));
+    let e = fails(&mut z.commit());
+    assert!(e.contains("does not show a key"), "{e}");
+    ok(z.host("ssh-add").args(["-q", &again]));
+
+    // the key goes between the list and the signature
+    let key = fs::read_to_string(z.dir.join("again.pub")).unwrap();
+    ok(&mut z.git(&["config", "user.signingkey", key.trim()]));
+    ok(&mut z.commit());
+    ok(z.host("ssh-add").arg("-q").arg("-D"));
+    let e = fails(&mut z.commit());
+    assert!(e.contains("not signed"), "{e}");
+    z.nothing_left();
+
+    fs::remove_file(z.dir.join("services.json")).unwrap();
+    let e = fails(&mut z.commit());
+    assert!(e.contains("services.json"), "{e}");
+}

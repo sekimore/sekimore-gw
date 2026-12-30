@@ -23,6 +23,7 @@ sekimore-gw-handler = { path = "crates/handler" }
 sekimore-gw-forge = { path = "crates/forge" }
 sekimore-gw-forge-http = { path = "crates/forge-http" }
 sekimore-gw-signing = { path = "crates/signing" }
+sekimore-gw-zone-sign = { path = "crates/zone-sign" }
 base64 = "0.22"
 bytes = "1"
 http = "1"
