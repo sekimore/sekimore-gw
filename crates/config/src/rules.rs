@@ -49,6 +49,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp
 pub(crate) const NOT_YET: &[&str] = &[
     "allow_urls",
     "base_images",
+    "domain_handlers",
     "plugins",
     "profiles",
     "secrets",

@@ -46,7 +46,7 @@ Version: $debver
 Architecture: $arch
 Maintainer: sekimore-gw maintainers <https://github.com/sekimore/sekimore-gw/issues>
 Installed-Size: $size
-Depends: libc6 (>= $glibc), iproute2, nftables
+Depends: libc6 (>= $glibc), ca-certificates, iproute2, nftables
 Section: net
 Priority: optional
 Homepage: https://github.com/sekimore/sekimore-gw

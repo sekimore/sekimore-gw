@@ -2,18 +2,20 @@
 //! opened in the tenant's namespace; the tenant of a query or connection is the socket it
 //! arrived on, nothing the client says.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sekimore_gw_config::Tenant;
-use sekimore_gw_core::{AddressFilter, RuleSet};
+use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet};
 use sekimore_gw_dns::answer::{self, Plan};
 use sekimore_gw_dns::cache::Cache;
 use sekimore_gw_dns::upstream::Resolver;
 use sekimore_gw_dns::wire::{self, Upstream};
 use sekimore_gw_egress::judge::{self, Kind, Rules, Verdict};
+use sekimore_gw_egress::tls::Ca;
 use sekimore_gw_egress::{Peek, host, sni};
 use sekimore_gw_net::sock::{self, Listeners};
 use sekimore_gw_records::Kind::Refused;
@@ -24,10 +26,12 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout};
+use tokio_rustls::rustls::ClientConfig;
 
 use crate::log::{info, warning};
 use crate::record::{self, Conn, Question};
 use crate::serve::Instance;
+use crate::terminate::To;
 
 /// Per tenant, so one tenant's flood does not hold up another's.
 pub const MAX_DNS_INFLIGHT: usize = 128;
@@ -53,6 +57,8 @@ const DRAIN_STOPPED: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 pub struct TenantRules {
     pub set: RuleSet,
+    /// Names whose requests are judged
+    pub handlers: BTreeMap<String, HandlerKind>,
     /// Where they came from, when they came through the API
     pub applied: Option<Applied>,
 }
@@ -83,6 +89,13 @@ pub enum InForce {
 }
 
 impl InForce {
+    fn handler(&self, name: &str) -> Option<HandlerKind> {
+        match self {
+            InForce::Rules(r) => r.handlers.get(name).copied(),
+            _ => None,
+        }
+    }
+
     /// Whether a connection judged earlier is still allowed.
     fn still_allows(&self, kind: Kind, name: &str, port: u16) -> bool {
         match (self, kind) {
@@ -98,7 +111,11 @@ pub struct Shared {
     pub resolver: RwLock<Arc<Resolver>>,
     /// Open connections watch it.
     pub filter: watch::Sender<Arc<AddressFilter>>,
+    /// Checks the certificates of the servers where TLS is terminated; why it cannot, if so
+    pub upstream_tls: RwLock<Arc<UpstreamTls>>,
 }
+
+pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
 
 impl Shared {
     pub fn set_filter(&self, new: AddressFilter) {
@@ -126,6 +143,8 @@ pub struct Runtime {
     conn_slots: Arc<Semaphore>,
     dns_log: Mutex<LogBudget>,
     records: Streams,
+    /// Made when it is first asked for
+    ca: OnceLock<Result<Ca, String>>,
     /// The number of the next connection
     conns: AtomicU64,
     /// The guard's counters as recorded last
@@ -185,9 +204,20 @@ impl Runtime {
                 suppressed: 0,
             }),
             records,
+            ca: OnceLock::new(),
             conns: AtomicU64::new(1),
             guard_seen: Default::default(),
         })
+    }
+
+    /// What signs the certificates this tenant sees where TLS is terminated.
+    pub fn ca(&self) -> Result<&Ca, String> {
+        let ca = self.ca.get_or_init(|| Ca::new(&self.cfg.name));
+        ca.as_ref().map_err(Clone::clone)
+    }
+
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
     }
 
     /// Records what the guard dropped since the last look.
@@ -516,6 +546,45 @@ impl Runtime {
         }
     }
 
+    /// Connects to `name` as the gateway resolves it. `no_longer`: whether that address may not
+    /// be connected to for it any more. `connecting` is told before the first packet.
+    pub(crate) async fn reach(
+        &self,
+        name: &str,
+        port: u16,
+        prefer: Option<Ipv4Addr>,
+        rule: Option<String>,
+        no_longer: impl Fn(Ipv4Addr) -> bool,
+        connecting: impl FnOnce(SocketAddrV4),
+    ) -> Result<(TcpStream, SocketAddrV4), String> {
+        let mut q = Question::new(self.records.clone(), name, rule);
+        let resolved = self.resolve(name, &mut q).await;
+        q.of_connection();
+        let addrs = match resolved {
+            Some(Upstream::Addresses(a)) => a.into_iter().map(|(ip, _)| ip).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let Some(ip) = judge::pick(&addrs, prefer, &self.filter()) else {
+            return Err(format!(
+                "{name} does not resolve to an address that may be reached"
+            ));
+        };
+        let to = SocketAddrV4::new(ip, port);
+        if no_longer(ip) {
+            return Err(format!("{name} is no longer allowed"));
+        }
+        connecting(to);
+        let up = match timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
+            Ok(Ok(u)) => u,
+            Ok(Err(e)) => return Err(format!("connect {to}: {e}")),
+            Err(_) => return Err(format!("connect {to}: timed out")),
+        };
+        if no_longer(ip) {
+            return Err(format!("{name} is no longer allowed"));
+        }
+        Ok((up, to))
+    }
+
     async fn egress(&self, mut s: TcpStream, mut rec: Conn) {
         let t0 = Instant::now();
         let Ok(orig) = sock::original_dst(&s) else {
@@ -581,6 +650,51 @@ impl Runtime {
         } else {
             rules.set.rule_for(&name)
         };
+        let handler = match kind {
+            Kind::NamedTcp => None,
+            Kind::Tls | Kind::Http => rules.handlers.get(&name).copied(),
+        };
+        // rules and refused addresses may have changed while the name was read and resolved, or
+        // while connecting; both ways of passing ask again at each change
+        let no_longer = |ip: Option<Ipv4Addr>| {
+            let now = self.rules.borrow();
+            !now.still_allows(kind, &name, port)
+                || (kind != Kind::NamedTcp && now.handler(&name) != handler)
+                || ip.is_some_and(|ip| self.shared.filter.borrow().is_denied(ip))
+        };
+        // looks before it waits, so a change since the last look is not missed
+        // `reached`: the address it is connected to; 0 while there is none
+        let reached = AtomicU32::new(0);
+        let mut closed = async || {
+            let ip = || Some(reached.load(Ordering::Relaxed)).filter(|ip| *ip != 0);
+            while !no_longer(ip().map(Ipv4Addr::from)) {
+                let more = tokio::select! {
+                    r = rules_rx.changed() => r,
+                    r = filter_rx.changed() => r,
+                };
+                if more.is_err() {
+                    break;
+                }
+            }
+            match *self.rules.borrow() {
+                InForce::Stopped => "the tenant was stopped",
+                _ => "no longer allowed",
+            }
+        };
+        if let Some(handler) = handler {
+            if kind != Kind::Tls {
+                return deny(&mut rec, &format!("{name} has a handler: only over TLS"));
+            }
+            let to = To {
+                name: &name,
+                port,
+                rule,
+                handler,
+                reached: &reached,
+            };
+            let no_longer = |ip| no_longer(Some(ip));
+            return self.terminate(s, buf, to, rec, no_longer, closed()).await;
+        }
         // plain HTTP: one request per connection (see egress::host)
         let (first, client_limit) = if kind == Kind::Http {
             match host::request(&buf) {
@@ -603,38 +717,21 @@ impl Runtime {
             log_deny(why);
             rec.fail(why)
         };
-        let mut q = Question::new(self.records.clone(), &name, rule);
-        let resolved = self.resolve(&name, &mut q).await;
-        q.of_connection();
-        let addrs = match resolved {
-            Some(Upstream::Addresses(a)) => a.into_iter().map(|(ip, _)| ip).collect::<Vec<_>>(),
-            _ => vec![],
+        let connected = self
+            .reach(
+                &name,
+                port,
+                prefer,
+                rule,
+                |ip| no_longer(Some(ip)),
+                |to| rec.connecting(to),
+            )
+            .await;
+        let (mut up, to) = match connected {
+            Ok(r) => r,
+            Err(why) => return fail(&mut rec, &why),
         };
-        let Some(ip) = judge::pick(&addrs, prefer, &self.filter()) else {
-            return fail(
-                &mut rec,
-                &format!("{name} does not resolve to an address that may be reached"),
-            );
-        };
-        let to = SocketAddrV4::new(ip, port);
-        // rules and refused addresses may have changed while the name was read and resolved, or
-        // while connecting; `pump` asks again at each change
-        let no_longer = || {
-            !self.rules.borrow().still_allows(kind, &name, port)
-                || self.shared.filter.borrow().is_denied(ip)
-        };
-        if no_longer() {
-            return fail(&mut rec, &format!("{name} is no longer allowed"));
-        }
-        rec.connecting(to);
-        let mut up = match timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
-            Ok(Ok(u)) => u,
-            Ok(Err(e)) => return fail(&mut rec, &format!("connect {to}: {e}")),
-            Err(_) => return fail(&mut rec, &format!("connect {to}: timed out")),
-        };
-        if no_longer() {
-            return fail(&mut rec, &format!("{name} is no longer allowed"));
-        }
+        reached.store((*to.ip()).into(), Ordering::Relaxed);
         rec.passes();
         if up.write_all(&first).await.is_err() {
             log_deny(&format!("write to {to} failed"));
@@ -644,23 +741,7 @@ impl Runtime {
             "conn tenant={} orig={} allow name={} to={}",
             self.cfg.name, orig, name, to
         );
-        // looks before it waits, so a change since the last look is not missed
-        let closed = async {
-            while !no_longer() {
-                let more = tokio::select! {
-                    r = rules_rx.changed() => r,
-                    r = filter_rx.changed() => r,
-                };
-                if more.is_err() {
-                    break;
-                }
-            }
-            match *self.rules.borrow() {
-                InForce::Stopped => "the tenant was stopped",
-                _ => "no longer allowed",
-            }
-        };
-        let (a, b, end) = pump(&mut s, &mut up, client_limit, IDLE_TIMEOUT, closed).await;
+        let (a, b, end) = pump(&mut s, &mut up, client_limit, IDLE_TIMEOUT, closed()).await;
         rec.end(Some((a + first.len() as u64, b)), end);
         info!(
             "conn tenant={} orig={} done name={} to={} up={} down={} secs={:.1} end={}",
@@ -865,6 +946,7 @@ mod tests {
         InForce::Rules(Arc::new(TenantRules {
             set: RuleSet::flat(AllowList::parse(names).unwrap(), tcp),
             applied: None,
+            handlers: BTreeMap::new(),
         }))
     }
 
@@ -1063,6 +1145,7 @@ mod tests {
             Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
                 filter: watch::Sender::new(Arc::default()),
+                upstream_tls: RwLock::new(Arc::new(Err("none".into()))),
             }),
             record::test_streams(),
         )
@@ -1073,6 +1156,7 @@ mod tests {
         let some = || TenantRules {
             set: RuleSet::flat(AllowList::parse(&["pypi.org"]).unwrap(), vec![]),
             applied: None,
+            handlers: BTreeMap::new(),
         };
         let rt = runtime();
         assert!(!rt.rules().set.allows_name("pypi.org"));

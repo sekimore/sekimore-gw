@@ -43,3 +43,8 @@ tenants: []
 #    # TCP to these hosts, judged by the address this tenant's DNS answered for the name
 #    # (only port 22 for now). Separate from allow_domains, which is judged by SNI or Host.
 #    allow_tcp: ["git.example:22"]
+#    # TLS to these is terminated and each request judged; the zone has to trust the certificate
+#    # that `sekimore-gw ca sandbox` prints. read-only: reading, git clone and git fetch.
+#    # forward: everything. Each name has to be in allow_domains as well.
+#    domain_handlers:
+#      pypi.org: { handler: read-only }

@@ -3,8 +3,10 @@
 
 pub mod addr;
 pub mod domain;
+pub mod handler;
 pub mod rules;
 
 pub use addr::{AddressFilter, parse_cidr};
 pub use domain::{AllowList, Pattern, PatternError, normalize_host};
+pub use handler::HandlerKind;
 pub use rules::{Layer, RuleSet};

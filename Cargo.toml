@@ -19,10 +19,21 @@ sekimore-gw-net = { path = "crates/net" }
 sekimore-gw-dns = { path = "crates/dns" }
 sekimore-gw-egress = { path = "crates/egress" }
 sekimore-gw-records = { path = "crates/records" }
+sekimore-gw-handler = { path = "crates/handler" }
 base64 = "0.22"
+bytes = "1"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libc = "0.2"
 # signatures: the crate rustls uses as well
 ring = "0.17"
+# certificates for the names the gateway answers TLS for; `ring` only, as for rustls
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

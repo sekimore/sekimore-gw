@@ -15,6 +15,7 @@ const USAGE: &str = "usage: sekimore-gw <command>
   serve [--config PATH]          run the service (systemd runs this)
   status [--json]                the service's state
   tenants [--json]               one line per tenant
+  ca TENANT [--json]             the certificate TENANT has to trust for names with a handler
   version [--json]               the service's version
   records [--json]               the streams of records, one line each
   records STREAM [--last N] [--json]
@@ -106,6 +107,9 @@ pub fn main(args: &[String]) -> i32 {
         }
         ("status", []) => get(&o, "/v1/status").map(|v| status_line(&v)),
         ("tenants", []) => get(&o, "/v1/tenants").map(|v| tenant_lines(&v)),
+        ("ca", [t]) if sekimore_gw_config::is_tenant_name(t) => {
+            get(&o, &format!("/v1/tenants/{t}/ca")).map(|v| s(&v["certificate"]).trim_end().into())
+        }
         ("records", []) if o.last.is_none() => get(&o, "/v1/records").map(|v| stream_lines(&v)),
         ("records", [stream]) => return records(&o, stream),
         ("version", []) => {
