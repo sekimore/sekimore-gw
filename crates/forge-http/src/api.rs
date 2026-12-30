@@ -182,7 +182,7 @@ fn rules_of(relay: &Relay) -> Value {
                 "name": r.name,
                 "mode": if r.mode == Mode::ReadWrite { "read-write" } else { "read-only" },
                 "push": r.push, "tags": r.tags, "bases": r.bases,
-                "delete": r.delete, "force_push": r.force_push, "merge_any_head": r.merge_any_head,
+                "delete": r.delete, "force_push": r.force_push, "merge_any_head": r.merge_any_head, "delete_merged_branch": r.delete_merged_branch,
                 "signed_tags": r.signed_tags,
                 "signing": if r.signing == Signing::Required { "required" } else { "optional" },
                 "permissions": names(&mut r.allowed()),
