@@ -168,7 +168,8 @@ c = Checks("bundle.content")
 ba, bb = bundle("a"), bundle("b")
 files = {f["path"]: base64.b64decode(f["content_base64"]).decode() for f in ba["files"]}
 c("keys", {k: v for k, v in ba.items() if k != "files"}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
-c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444"})
+c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "services.json": "0444"})
+c("the gateway", json.loads(files["services.json"]), {"format": 1, "gateway": GW["a"], "services": []})
 c("the CA", files["ca.crt"], sh("sekimore-gw", "ca", "a").stdout)
 c("no private key", "PRIVATE" in json.dumps(files), False)
 c("each tenant its own", ba["files"][0] != bb["files"][0], True)
@@ -178,7 +179,7 @@ c("the CLI", (p.returncode, p.stdout, p.stderr, {n: open(D + "/out/" + n).read()
 p = sh("sekimore-gw", "bundle", "a", D + "/out")
 c("not over what is there", (p.returncode, p.stderr.count("\n")), (1, 1))
 c("the CLI, --json", json.loads(sh("sekimore-gw", "bundle", "a", "--json").stdout), ba)
-c.done("two files and no variable; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
+c.done("three files and no variable; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
 
 # --- bundle.clients
 c = Checks("bundle.clients")

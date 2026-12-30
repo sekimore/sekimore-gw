@@ -92,7 +92,8 @@ sekimore-gw ca sandbox                  # the certificate alone
 GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
-           {"path": "gitconfig", "mode": "0444", "content_base64": "..."}],
+           {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
+           {"path": "services.json", "mode": "0444", "content_base64": "..."}],
  "env": []}
 ```
 
@@ -368,8 +369,11 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
   anything signed that git calls a commit or a tag, for any repository, also under another name. Use a
   key for this only, and add it with `ssh-add -c` to be asked each time.
 - A tenant with `trusted: true` does not get the port.
-- `ssh-keygen` wants a unix socket in `SSH_AUTH_SOCK`: something in the zone has to join one with the
-  port. This is not in the package yet.
+- In the container the [bundle](#the-bundle-for-a-zones-container) sets git up: every commit is signed,
+  and every tag with a message (`git tag -m`; with `-a` git wants `-s` as well). No setting and no variable
+  of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian). A repository or a
+  user can turn it off with `commit.gpgSign = false`, or name a key of the zone's own as a file.
+- **When it cannot be signed, `git commit` fails** and says why.
 
 The agent is reached over a stream that the host opens: a program there connects to
 `/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
@@ -380,7 +384,7 @@ without one a commit fails at once.
 Each tenant has
 
 - one request at a time with the agent or waiting for it, in turn with the other tenants
-- 200 requests at once and then 4 a second (a commit is two), and 2,000 signatures in the 24 hours
+- 200 requests at once and then 4 a second (a commit is three), and 2,000 signatures in the 24 hours
   from the first one; stopping and creating the tenant again starts the count anew
 - after the agent declines or does not answer within 40 seconds: a pause of 2 seconds, doubled each
   time up to 5 minutes. The other tenants go on
