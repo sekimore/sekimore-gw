@@ -66,6 +66,12 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
 - **The CA is new after each start of the service**, and when a tenant is removed or stopped and made
   again. The key is in memory only and nothing gives it out. A reload keeps the CA. One tenant's CA is
   not good for another's names.
+- **A handler judges what is sent under its name.** If the server also answers for another name that is in
+  `allow_domains` without a handler, a client can connect to that one and ask for the judged `Host`
+  inside TLS, past the handler and without a credential of the gateway. Give a handler to every allowed
+  name of such a server.
+- The certificate of the CA does not limit it to these names, and it is valid for 10 years. A zone that
+  trusts it trusts whatever the gateway answers for. Put it only into the zone it is for.
 - The names are exact, in lower case, and have to be in `allow_domains` as well. They are not reachable
   over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers` yet.
 - The real server's certificate is checked against `/etc/ssl/certs/ca-certificates.crt`, read at start
@@ -73,9 +79,13 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
 - HTTP/1.1 only. Bodies are streamed both ways, whatever their size. WebSocket and other upgrades do not
   work. A connection is closed after 10 minutes without traffic, or 2 minutes without a next request.
 - A refusal is 403 with a line of text. 421: the `Host` is not the name of the TLS connection. 400: not
-  exactly one `Host`, or a path with `.`, `..`, an empty segment, a backslash, or a `/`, `\` or `%`
-  written with `%`. So an API that takes `feature%2Fx` in its path does not work through a handler yet.
-- `Authorization` and other headers the client sends go on as they are. They are not recorded.
+  exactly one `Host`, a `Transfer-Encoding` other than `chunked`, or a path with `.`, `..`, an empty
+  segment (also before a `;`), a backslash, or a `/`, `\` or `%` written with `%`. So an API that takes `feature%2Fx` in its path does not work through a handler yet.
+- `Authorization` and other headers the client sends go on as they are. They are not recorded. Dropped are
+  those about the connection, trailers, and `X-HTTP-Method`, `X-HTTP-Method-Override`,
+  `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL`.
+- The log has at most 20 lines a second for a tenant's requests (100 at once), and as many for refused
+  ones. The next line says how many were left out.
 - The handler for git and the API of a forge is not wired in yet. What a client sends it is in
   [crates/forge-http/API.md](crates/forge-http/API.md).
 - A handler is a Rust type in [crates/handler](crates/handler/src/lib.rs): a request in, a refusal or
@@ -389,6 +399,8 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
 - It shows that one key, whatever else the agent holds, and signs git's commits and tags with it.
   Refused is everything else: other keys, ssh logins, signatures for other purposes, adding or removing
   keys.
+- The key is Ed25519, ECDSA P-256 or P-384 (also of a security key), or RSA of 2048 to 8192 bits. The
+  gateway checks each signature before it hands it out, and cannot do so for others, such as P-521.
 - **A signature says that the zone asked, not that a person looked.** Whatever runs in the zone can have
   anything signed that git calls a commit or a tag, for any repository, also under another name. Use a
   key for this only, and add it with `ssh-add -c` to be asked each time.
@@ -403,19 +415,28 @@ The agent is reached over a stream that the host opens: a program there connects
 `/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
 answers it. The last one to connect is used. That program should check the requests too
 (`crates/signing` is the filter). `signing.agent` in `GET /v1/status` is whether a stream is there;
-without one a commit fails at once.
+without one a commit fails at once. The gateway closes the stream when an answer is late, does not fit
+its request or came unasked; the program then opens a new one.
 
 Each tenant has
 
-- one request at a time with the agent or waiting for it, in turn with the other tenants
+- one request at a time with the agent or waiting for it, in turn with the other tenants. When those are
+  slow it waits, and is not refused
 - 200 requests at once and then 4 a second (a commit is three), and 2,000 signatures in the 24 hours
-  from the first one; stopping and creating the tenant again starts the count anew
+  from the first one; all tenants together have 8,000. The counts are in memory: that of a tenant
+  starts anew when it is created again, and all do when the service restarts. A bound that holds has to
+  be in the program on the host
 - after the agent declines or does not answer within 40 seconds: a pause of 2 seconds, doubled each
   time up to 5 minutes. The other tenants go on
 
 Turning it off closes the port and its connections at once; a signature that comes after that is not
 handed out. Every signature is in the records of the tenant (stream `conn`) and in the log, with the hash
-of what was signed; it is not known whether that was a commit or a tag.
+of what was signed; it is not known whether that was a commit or a tag. **These records are not proof
+that there were no others**: a signature is handed out also when its record cannot be written, and a zone
+with much traffic pushes the oldest records out. The program on the host should keep the strict list.
+
+A client can ask why it was refused, with an extension of the agent protocol named `why@sekimore-gw`:
+the reason is the one in the records, such as that the agent does not show the key.
 
 ## Records
 

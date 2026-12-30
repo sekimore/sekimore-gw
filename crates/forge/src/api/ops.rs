@@ -50,6 +50,9 @@ pub enum Extra {
     /// Taking a draft out of draft needs `release:publish`, and so does moving `latest` to a
     /// release that is out already
     EditRelease,
+    /// Issues of other repositories, which have to be readable themselves
+    SubIssues,
+    Parent,
     /// The list has pull requests among the issues
     IssueList,
     /// The answer is at another host, fetched without the credential
@@ -188,6 +191,8 @@ pub const OPS: &[Op] = &[
             ("commit_title", Text),
             ("commit_message", Text),
             ("sha", Text),
+            // the gateway's own: it deletes the branch when the merge is made
+            ("delete_branch", Flag),
         ],
     ),
     send(
@@ -248,6 +253,24 @@ pub const OPS: &[Op] = &[
         Numbered("read"),
         &[("since", Text), PER_PAGE, PAGE, AFTER],
     ),
+    Op {
+        name: "issue.sub_issues",
+        method: "GET",
+        path: "/issues/{number}/sub_issues",
+        needs: Any(&["issue:read"]),
+        extra: SubIssues,
+        query: PAGED,
+        body: NONE,
+    },
+    Op {
+        name: "issue.parent",
+        method: "GET",
+        path: "/issues/{number}/parent",
+        needs: Any(&["issue:read"]),
+        extra: Parent,
+        query: NONE,
+        body: NONE,
+    },
     send(
         "issue.create",
         "POST",

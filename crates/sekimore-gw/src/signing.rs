@@ -10,17 +10,26 @@
 //! The gateway cannot open a way to the host. A program on the host opens it: it connects to the
 //! unix socket `signing.sock` next to that of the API, takes the requests that come over it, each
 //! after its length, and answers one before the next is sent. That program should have the filter
-//! too. The stream that came last is used; while there is none, every request fails at once.
+//! too. The stream that came last is used; while there is none, every request fails at once. One on
+//! which an answer was late, did not fit its request or came unasked is closed, and the host opens
+//! another: from there on every answer would be that to an earlier request.
 //!
 //! The zones share the agent, so none may keep it from the others:
 //!
 //! - of each tenant one request at a time is under way or waits for its turn, and turns are given in
-//!   the order of asking. So a tenant waits for at most one request of each other
+//!   the order of asking. So a tenant waits for at most one request of each other, and for as long as
+//!   that takes: no request is refused because another tenant is slow
 //! - each tenant has a rate, a number for each day, and a pause that grows when the agent declines or
 //!   does not answer: with `ssh-add -c` that is a person before a dialog. The pause is longer than
 //!   the one the host makes for all, so that one zone does not use up the patience for the others
+//! - all together have a number for each day below that at which the host stops for good
 //!
-//! Every signature is in the records of the tenant (stream `conn`), with the hash of what was signed.
+//! The numbers begin again when the service starts; the host's do not. Every signature is in the
+//! records of the tenant (stream `conn`), with the hash of what was signed. Records can be left out or
+//! be pushed out by newer ones: the strict list is the host's log.
+//!
+//! The agent's protocol has no words for why something is refused. So a client may ask [`WHY`]
+//! afterwards.
 
 use std::io;
 use std::os::fd::AsRawFd;
@@ -32,7 +41,8 @@ use std::time::Duration;
 use sekimore_gw_net::sock;
 use sekimore_gw_records::Kind;
 use sekimore_gw_signing::{
-    Filter, Fingerprint, MAX_REPLY, MAX_REQUEST, REFUSAL, Request, Signing, frame_len, framed,
+    Failed, Filter, Fingerprint, MAX_REPLY, MAX_REQUEST, REFUSAL, Reply, Request, Signing,
+    frame_len, framed,
 };
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -50,30 +60,53 @@ const CONNECTIONS: usize = 16;
 const IDLE: Duration = Duration::from_secs(60);
 /// For the host to answer. It gives a person 30 s.
 const ANSWER: Duration = Duration::from_secs(40);
-/// For the requests before this one, of the same tenant or of others.
-const QUEUE: Duration = Duration::from_secs(45);
 /// Requests of a tenant at once, and a second after that; below what the host takes from all (400
 /// and 10). A signed commit is three: git asks for the key, and its ssh-keygen lists the keys
 /// before it signs.
 const BURST: u32 = 200;
 const RATE: u32 = 4;
-/// Signatures of a tenant in `DAY`; the host gives 10,000 to all.
+/// Signatures of a tenant in `DAY`, and of all.
 const DAY_MAX: u32 = 2000;
+/// The host stops at 10,000, until a person starts it again.
+const DAY_ALL: u32 = 8000;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const PAUSE: Duration = Duration::from_secs(2);
 const PAUSE_MAX: Duration = Duration::from_secs(300);
 /// Before a refusal, which has no other limit.
 const REFUSED: Duration = Duration::from_millis(100);
+/// Asks why the request before it on the connection was refused, or the list was empty: the answer is
+/// the byte 6 (success) and a string, which is empty if there is no reason. It is an extension in the
+/// protocol's sense, and goes no further than here. `crates/zone-sign` sends it.
+const WHY: &[u8] = b"\x1b\0\0\0\x0fwhy@sekimore-gw";
 /// Until the port is tried again when it could not be opened.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// The way to the agent of the person.
-#[derive(Default)]
 pub struct Signer {
     /// Whose request is with the host. Given in the order of asking.
-    turn: tokio::sync::Mutex<()>,
+    turn: Arc<tokio::sync::Mutex<Day>>,
     /// Not here while a request is under way
     stream: Mutex<Slot>,
+}
+
+impl Default for Signer {
+    fn default() -> Signer {
+        let day = Day::new(
+            DAY_ALL,
+            "as many signatures as all tenants may have in a day",
+        );
+        Signer {
+            turn: Arc::new(tokio::sync::Mutex::new(day)),
+            stream: Mutex::default(),
+        }
+    }
+}
+
+/// Why there is no answer.
+enum Failure {
+    /// The host was not asked.
+    NotAsked,
+    Asked(String),
 }
 
 #[derive(Default)]
@@ -124,36 +157,48 @@ impl Signer {
     }
 
     pub fn is_there(&self) -> bool {
-        let s = self.slot();
-        s.busy || s.idle.as_ref().is_some_and(quiet)
+        let mut s = self.slot();
+        s.drop_stale();
+        s.busy || s.idle.is_some()
     }
 
-    /// One request and its answer. A stream on which anything went wrong is not used again: the
-    /// late answer would be taken for that to the next request. Not to be dropped half way.
-    async fn exchange(&self, message: &[u8]) -> Result<Vec<u8>, &'static str> {
+    /// One request and its answer, as the filter lets it through. Not to be dropped half way.
+    async fn exchange(&self, filter: &Filter, r: &Request) -> Result<Reply, Failure> {
         let (mut c, number) = {
             let mut s = self.slot();
-            let c = s.idle.take().ok_or(NONE)?;
+            s.drop_stale();
+            let c = s.idle.take().ok_or(Failure::NotAsked)?;
             s.busy = true;
             (c, s.number)
         };
         let ask = async {
-            c.write_all(&framed(message)).await?;
+            c.write_all(&framed(&r.to_agent())).await?;
             receive(&mut c, MAX_REPLY).await
         };
-        let r = timeout(ANSWER, ask).await;
+        let (fits, answer) = match timeout(ANSWER, ask).await {
+            Ok(Ok(m)) => {
+                let a = filter.reply(r, &m);
+                let fits = matches!(a, Ok(_) | Err(Failed::Declined));
+                (fits, a.map_err(|e| e.to_string()))
+            }
+            Ok(Err(_)) => (false, Err("the stream to the agent broke".into())),
+            Err(_) => (false, Err("no answer from the agent in time".into())),
+        };
         let mut s = self.slot();
         if s.number == number {
             s.busy = false;
-            if matches!(r, Ok(Ok(_))) {
+            if fits {
                 s.idle = Some(c);
             }
         }
-        match r {
-            Ok(Ok(m)) => Ok(m),
-            Ok(Err(_)) => Err("the stream to the agent broke"),
-            Err(_) => Err("no answer from the agent in time"),
-        }
+        answer.map_err(Failure::Asked)
+    }
+}
+
+impl Slot {
+    /// Closes a stream the host closed, and one with an answer nobody waits for.
+    fn drop_stale(&mut self) {
+        self.idle = self.idle.take().filter(quiet);
     }
 }
 
@@ -221,10 +266,48 @@ struct Limits {
     /// When all of the burst is there again
     full: Instant,
     pause: Duration,
-    /// No signature is asked for before this
+    /// The host is asked for nothing before this
     resume: Instant,
-    /// Signatures since then
-    day: (Instant, u32),
+    day: Day,
+}
+
+/// Signatures in the 24 hours from the first one.
+struct Day {
+    from: Instant,
+    n: u32,
+    max: u32,
+    /// What is said at `max`
+    over: &'static str,
+}
+
+impl Day {
+    fn new(max: u32, over: &'static str) -> Day {
+        Day {
+            from: Instant::now(),
+            n: 0,
+            max,
+            over,
+        }
+    }
+
+    /// Whether there is one left.
+    fn left(&mut self, now: Instant) -> Result<(), &'static str> {
+        if now.saturating_duration_since(self.from) >= DAY {
+            self.n = 0;
+        }
+        if self.n < self.max {
+            Ok(())
+        } else {
+            Err(self.over)
+        }
+    }
+
+    fn signed(&mut self, now: Instant) {
+        if self.n == 0 {
+            self.from = now;
+        }
+        self.n += 1;
+    }
 }
 
 impl Limits {
@@ -233,7 +316,7 @@ impl Limits {
             full: now,
             pause: Duration::ZERO,
             resume: now,
-            day: (now, 0),
+            day: Day::new(DAY_MAX, "as many signatures as a tenant may have in a day"),
         }
     }
 
@@ -244,14 +327,7 @@ impl Limits {
         (self.full - now).saturating_sub(one * BURST)
     }
 
-    /// Whether a signature may be asked for.
-    fn may_sign(&mut self, now: Instant) -> Result<(), &'static str> {
-        if now.saturating_duration_since(self.day.0) >= DAY {
-            self.day = (now, 0);
-        }
-        if self.day.1 >= DAY_MAX {
-            return Err("as many signatures as a tenant may have in a day");
-        }
+    fn may_ask(&self, now: Instant) -> Result<(), &'static str> {
         if now < self.resume {
             return Err("a pause after the agent declined or did not answer");
         }
@@ -259,16 +335,31 @@ impl Limits {
     }
 
     fn signed(&mut self, now: Instant) {
-        if self.day.1 == 0 {
-            self.day.0 = now;
-        }
-        self.day.1 += 1;
+        self.day.signed(now);
         self.pause = Duration::ZERO;
     }
 
     fn failed(&mut self, now: Instant) {
         self.pause = (self.pause * 2).clamp(PAUSE, PAUSE_MAX);
         self.resume = now + self.pause;
+    }
+}
+
+const OFF: &str = "signing was turned off";
+const MISSING: &str =
+    "the ssh-agent on the host does not show the key: it is locked, or ssh-add has not added it";
+
+/// What a client gets.
+struct Answer {
+    message: Vec<u8>,
+    /// Why there is not what it asked for; empty if there is
+    why: String,
+}
+
+/// Until the client closes. One that sent more than a request is not looked at again.
+async fn gone(c: &TcpStream) {
+    if let Ok(1..) = c.peek(&mut [0]).await {
+        std::future::pending().await
     }
 }
 
@@ -328,21 +419,33 @@ impl Runtime {
         }
     }
 
-    /// One connection: a request, its answer, the next request.
+    /// One connection: a request, its answer, the next request. A client that goes away does not
+    /// wait for its turn any longer; it also must not close its half after a request.
     async fn client(self: Arc<Self>, mut c: TcpStream, key: Fingerprint) {
         let filter = Filter::new(key);
+        let mut why = String::new();
         while let Ok(Ok(m)) = timeout(IDLE, receive(&mut c, MAX_REQUEST)).await {
-            let r = match filter.request(&m) {
-                Ok(r) => self.clone().ask(filter, r).await,
-                Err(why) => Err(why.to_string()),
-            };
-            let answer = match r {
-                Ok(a) => a,
-                Err(why) => {
-                    self.refused(&why);
-                    tokio::time::sleep(REFUSED).await;
-                    REFUSAL.to_vec()
-                }
+            let answer = if m == WHY {
+                tokio::time::sleep(REFUSED).await;
+                [vec![6], framed(why.as_bytes())].concat()
+            } else {
+                let r = match filter.request(&m) {
+                    Ok(r) => tokio::select! {
+                        a = self.clone().ask(filter, r) => a,
+                        _ = gone(&c) => return,
+                    },
+                    Err(e) => Err(e.to_string()),
+                };
+                let a;
+                (a, why) = match r {
+                    Ok(a) => (a.message, a.why),
+                    Err(e) => {
+                        self.refused(&e);
+                        tokio::time::sleep(REFUSED).await;
+                        (REFUSAL.to_vec(), e)
+                    }
+                };
+                a
             };
             if !matches!(
                 timeout(IDLE, c.write_all(&framed(&answer))).await,
@@ -353,23 +456,25 @@ impl Runtime {
         }
     }
 
-    /// Has the agent answer when it is this tenant's turn. What went to the host is recorded here,
-    /// also if the client is gone; what did not is an error.
-    async fn ask(self: Arc<Self>, filter: Filter, r: Request) -> Result<Vec<u8>, String> {
-        const BUSY: &str = "too many requests before this one";
-        let limits = timeout(QUEUE, self.signing.limits.clone().lock_owned()).await;
-        let mut limits = limits.map_err(|_| BUSY)?;
+    /// Has the agent answer when it is this tenant's turn. An error: no signature was asked for.
+    async fn ask(self: Arc<Self>, filter: Filter, r: Request) -> Result<Answer, String> {
+        let mut limits = self.signing.limits.clone().lock_owned().await;
         tokio::time::sleep(limits.pace(Instant::now())).await;
-        if matches!(r, Request::Sign(_)) {
-            limits.may_sign(Instant::now())?;
+        limits.may_ask(Instant::now())?;
+        let sign = matches!(r, Request::Sign(_));
+        if sign {
+            limits.day.left(Instant::now())?;
+        }
+        let mut all = self.shared().signer.turn.clone().lock_owned().await;
+        if sign {
+            all.left(Instant::now())?;
+        }
+        if key_of(&self.in_force()) != Some(filter.key()) {
+            return Err(OFF.into());
         }
         // a task of its own: an exchange that is dropped half way costs the others the stream
         let me = self.clone();
-        let done = tokio::spawn(async move {
-            let turn = timeout(QUEUE, me.shared().signer.turn.lock()).await;
-            let _turn = turn.map_err(|_| BUSY)?;
-            me.exchange(filter, &r, limits).await
-        });
+        let done = tokio::spawn(async move { me.exchange(filter, &r, limits, all).await });
         done.await.map_err(|e| e.to_string())?
     }
 
@@ -378,52 +483,61 @@ impl Runtime {
         filter: Filter,
         r: &Request,
         mut limits: OwnedMutexGuard<Limits>,
-    ) -> Result<Vec<u8>, String> {
-        const OFF: &str = "signing was turned off";
-        let on = || key_of(&self.in_force()) == Some(filter.key());
-        if !on() {
-            return Err(OFF.into());
-        }
-        let signer = &self.shared().signer;
-        if !signer.is_there() {
-            return Err(NONE.into());
-        }
-        let answer = signer.exchange(&r.to_agent()).await;
-        let answer = answer
-            .map_err(String::from)
-            .and_then(|m| filter.reply(r, &m).map_err(|e| e.to_string()));
+        mut all: OwnedMutexGuard<Day>,
+    ) -> Result<Answer, String> {
+        let answer = self.shared().signer.exchange(&filter, r).await;
+        let now = Instant::now();
+        let answer = match answer {
+            Err(Failure::NotAsked) => {
+                return Err(NONE.into());
+            }
+            Err(Failure::Asked(why)) => {
+                limits.failed(now);
+                Err(why)
+            }
+            Ok(a) => Ok(a),
+        };
         let Request::Sign(s) = r else {
             let a = answer?;
+            let why = if a.has_key { "" } else { MISSING };
             if !a.has_key {
-                // the zone sees an empty list and no reason
-                self.refused("the agent does not show the key: it is locked, or does not have it");
+                // the zone sees an empty list
+                self.refused(why);
             }
-            return Ok(a.message);
+            return Ok(Answer {
+                message: a.message,
+                why: why.into(),
+            });
         };
-        let now = Instant::now();
+        // recorded also if the client is gone or does not get it
+        self.signature(s, filter.key(), answer.as_ref().err());
         match answer {
             Ok(a) => {
                 limits.signed(now);
-                // it was made, whether or not the zone gets it
-                self.signature(s, filter.key(), None);
-                if on() { Ok(a.message) } else { Err(OFF.into()) }
+                all.signed(now);
+                if key_of(&self.in_force()) != Some(filter.key()) {
+                    return Err(OFF.into());
+                }
+                Ok(Answer {
+                    message: a.message,
+                    why: String::new(),
+                })
             }
-            Err(why) => {
-                limits.failed(now);
-                self.signature(s, filter.key(), Some(&why));
-                Ok(REFUSAL.to_vec())
-            }
+            Err(why) => Ok(Answer {
+                message: REFUSAL.to_vec(),
+                why,
+            }),
         }
     }
 
     /// Records a signature the host was asked for.
-    fn signature(&self, s: &Signing, key: Fingerprint, failed: Option<&str>) {
+    fn signature(&self, s: &Signing, key: Fingerprint, failed: Option<&String>) {
         let digest: String = s.digest().iter().map(|b| format!("{b:02x}")).collect();
         let hash = s.hash().name();
         info!(
             "sign tenant={} {hash}:{digest} {}",
             self.cfg.name,
-            failed.unwrap_or("signed")
+            failed.map_or("signed", String::as_str)
         );
         self.records.conn.push(Kind::Done, "signature", || {
             json!({
