@@ -151,11 +151,14 @@ fn is_value(v: &str) -> bool {
     !(wrapped || same || variable || v.starts_with("[redacted"))
 }
 
-/// What a build prints of its settings, by the name: `DB_PASSWORD=…`, `api_key: …`.
+/// What a build prints of its settings, by the name: `DB_PASSWORD=…`, `x-api-key: …`. The names are
+/// those of the 0.3 gateway. `pass` alone is how a test ends (`PASS: TestLogin2`), so it counts only
+/// before a `=` or as the end of a longer name.
 #[allow(clippy::unwrap_used)]
-static IN_LOG: LazyLock<Rule> = LazyLock::new(|| Rule {
+static IN_LOG: LazyLock<Rule> = LazyLock::new(|| {
+    Rule {
     re: Regex::new(
-        r#"(?i)(?:password|secret|token|api_?key)["']?\s*[:=]\s*("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
+        r#"(?i)(?:(?:passwords?|passwd|pwd|passphrase|secrets?|token|credentials?|(?:api|access|private|secret)[_ -]?keys?(?:_base)?|[a-z0-9][_.-]pass)["']?\s*[:=]|\bpass["']?\s*=)\s*("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
     )
     .unwrap(),
     group: 1,
@@ -172,6 +175,7 @@ static IN_LOG: LazyLock<Rule> = LazyLock::new(|| Rule {
             && is_value(v)
             && !is_code(v)
     },
+}
 });
 
 /// Not a word of a sentence.
@@ -427,8 +431,28 @@ mod tests {
         ] {
             assert_eq!(log(s), want);
         }
+        for name in [
+            "x-api-key: ",
+            "PRIVATE_KEY=",
+            "SECRET_KEY_BASE=",
+            "DB_PASS=",
+            "db.pass: ",
+            "PASS=",
+            "Passphrase: ",
+            "credentials: ",
+            "AccessKey=",
+        ] {
+            assert_eq!(log(&format!("{name}a1b2c3d4 x")), format!("{name}{MASK} x"));
+        }
         for s in [
             "MAX_TOKEN=4096",
+            "--- PASS: TestLogin2 (0.00s)",
+            "PASS: tests/login_2.sh",
+            "bypass=a1b2c3d4",
+            "public_key: a1b2c3d4",
+            "cache-key: linux-x64-a1b2c3d4",
+            "DB_PASS=$DB_PASS",
+            "credentials: required",
             "tokens: 123456789",
             "TOKEN=${TOKEN}",
             "TOKEN: ***",
