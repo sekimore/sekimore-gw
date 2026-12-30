@@ -6,6 +6,7 @@ mod cli;
 mod events;
 mod http;
 mod log;
+mod login;
 mod manage;
 mod record;
 mod scan;
