@@ -2,8 +2,8 @@
 //!
 //! A person starts it on the host (`POST /v1/logins`), and the answer goes on that connection, one
 //! JSON object per line: `device` with the page to open and the code to type there, and then
-//! `value` and `who`, or `failed`; `alive` in between. So only who started it sees the code and gets the token. Nothing a zone
-//! sends starts one or shows in one. When the connection ends the flow does, and the token, if
+//! `value` and `who`, or `failed`; `alive` in between. So only who started it sees the code and
+//! gets the token. Nothing a zone sends starts one or shows in one. When the connection ends the flow does, and the token, if
 //! there was one already, is gone. The gateway keeps none: it asks for it by name like for any
 //! other secret (`events`).
 //!
@@ -342,10 +342,11 @@ async fn ask(
     Ok(said)
 }
 
-/// Runs the flow. `show` gets the line with the page and the code.
+/// Runs the flow. `show` gets the line with the page and the code, `at` how far it came.
 async fn sign_in(
     forge: &dyn Forge,
     l: &Login,
+    at: &AtomicU8,
     show: impl AsyncFnOnce(Value) -> Result<(), String>,
 ) -> Result<(Secret, Vec<String>), String> {
     let id = escape(&l.client_id);
@@ -383,10 +384,14 @@ async fn sign_in(
         if timeout_at(until, sleep(interval)).await.is_err() {
             return Err(late());
         }
+        at.store(ASKED, Ordering::Relaxed);
         let asked = ask(forge, l, "/login/oauth/access_token", form.to_string());
         let said = match timeout_at(until, asked).await {
             Err(_) => return Err(late()),
-            Ok(Err(Ok(why))) => return Err(why),
+            Ok(Err(Ok(why))) => {
+                at.store(NO_TOKEN, Ordering::Relaxed);
+                return Err(why);
+            }
             Ok(Err(Err(why))) => {
                 failed += 1;
                 if failed == TRIES {
@@ -397,6 +402,8 @@ async fn sign_in(
             Ok(Ok(s)) => s,
         };
         failed = 0;
+        let token = said.error.is_empty() && said.access_token.is_some();
+        at.store(if token { TOKEN } else { NO_TOKEN }, Ordering::Relaxed);
         match (said.error.as_str(), said.access_token) {
             ("", Some(_)) if said.expires_in > 0 => {
                 return Err(format!(
@@ -448,8 +455,10 @@ async fn who(forge: &dyn Forge, l: &Login, value: &Secret) -> Result<String, Str
 
 /// How far a sign-in came.
 const NO_TOKEN: u8 = 0;
-const TOKEN: u8 = 1;
-const HANDED_OVER: u8 = 2;
+/// The forge was asked for the token, and nothing is known of its answer.
+const ASKED: u8 = 1;
+const TOKEN: u8 = 2;
+const HANDED_OVER: u8 = 3;
 
 /// Signs in and tells the client, until that is done or the client is gone.
 pub async fn run(
@@ -461,8 +470,9 @@ pub async fn run(
     let done = tell(&mut turn, shared, s).await;
     let l = &turn.login;
     let (what, detail) = match &done {
-        Ok(login) => ("signed in", login.clone().unwrap_or_default()),
-        Err(why) => ("not signed in", why.clone()),
+        // to the connection: whether the client read it is not known here
+        Ok(login) => ("handed over", login.clone().unwrap_or_default()),
+        Err(why) => ("no sign-in", why.clone()),
     };
     info!("login name={} host={}: {what} {detail}", l.name, l.host);
     let kind = if done.is_ok() {
@@ -497,14 +507,7 @@ async fn tell(
     let flow = async {
         say(Zeroizing::new(head.into())).await?;
         let show = async |v: Value| say(Zeroizing::new(format!("{v}\n"))).await;
-        let (value, granted) = match sign_in(forge, l, show).await {
-            Ok(v) => v,
-            Err(why) => {
-                line(json!({"event": "failed", "why": why})).await?;
-                return Err(why);
-            }
-        };
-        at.store(TOKEN, Ordering::Relaxed);
+        let (value, granted) = sign_in(forge, l, &at, show).await?;
         let rest = json!({
             "name": l.name,
             "host": l.host,
@@ -558,13 +561,15 @@ async fn tell(
             "{why}; {} had issued a token, which could not be handed over: revoke it there",
             l.host
         )),
+        (Err(why), ASKED) => Err(format!(
+            "{why}. An unused token may be left: see the applications in your settings on {}",
+            l.host
+        )),
         (d, _) => d,
     };
-    match &done {
-        Err(why) if turn.replaced.is_terminated() => {
-            let _ = line(json!({"event": "failed", "why": why})).await;
-        }
-        _ => {}
+    if let Err(why) = &done {
+        // to nobody, if the client is gone
+        let _ = line(json!({"event": "failed", "why": why})).await;
     }
     let _ = w.into_inner().shutdown().await;
     done
@@ -609,7 +614,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((at, format!("{host}{path} {form}")));
-            let next = self.answers.lock().unwrap().pop_front().unwrap();
+            let Some(next) = self.answers.lock().unwrap().pop_front() else {
+                return Box::pin(std::future::pending());
+            };
             Box::pin(std::future::ready(next.map(|(status, v)| Reply {
                 status,
                 headers: HeaderMap::new(),
@@ -632,7 +639,7 @@ mod tests {
 
     async fn run_with(f: &Fake) -> (Result<(Secret, Vec<String>), String>, Vec<Value>) {
         let shown = Mutex::new(Vec::new());
-        let r = sign_in(f, &login(), async |v| {
+        let r = sign_in(f, &login(), &AtomicU8::new(NO_TOKEN), async |v| {
             shown.lock().unwrap().push(v);
             Ok(())
         })
@@ -854,11 +861,23 @@ mod tests {
 
     /// Lines until the end; the client goes away after `leave` of them.
     async fn told(f: &Fake, leave: usize) -> (Result<Option<String>, String>, Vec<Value>) {
+        told_until(f, leave, LONGEST * 2).await
+    }
+
+    /// The same; another sign-in for the name comes after a while.
+    async fn told_until(
+        f: &Fake,
+        leave: usize,
+        other: Duration,
+    ) -> (Result<Option<String>, String>, Vec<Value>) {
         let body = json!({"name": "github", "host": "forge.example", "client_id": "test-id", "scopes": ["repo"]});
+        let body = body.to_string();
         let all = Arc::new(Logins::default());
-        let mut turn = all
-            .begin(body.to_string().as_bytes())
-            .unwrap_or_else(|_| panic!());
+        let begin = || {
+            let t = all.begin(body.as_bytes());
+            t.unwrap_or_else(|_| panic!())
+        };
+        let mut turn = begin();
         let (mine, theirs) = tokio::io::duplex(1 << 16);
         let client = async {
             let mut lines = BufReader::new(mine).lines();
@@ -871,7 +890,104 @@ mod tests {
             }
             got
         };
-        tokio::join!(tell(&mut turn, f, theirs), client)
+        let both = async { tokio::join!(tell(&mut turn, f, theirs), client) };
+        let another = async {
+            sleep(other).await;
+            let _it = begin();
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            r = both => r,
+            () = another => unreachable!(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_may_be_left_of_one_that_was_cut_is_said() {
+        let left =
+            "An unused token may be left: see the applications in your settings on forge.example";
+        let other = "another sign-in for github was started";
+        let secs = Duration::from_secs;
+        let pending = || vec![Ok((200, device())), err("authorization_pending")];
+        // between two questions nothing can be left; the question at 10 s has no answer yet
+        for (at, want) in [(7, other.to_string()), (12, format!("{other}. {left}"))] {
+            let (done, lines) = told_until(&Fake::new(pending()), 99, secs(at)).await;
+            assert_eq!(done.unwrap_err(), want);
+            let last = lines.last().unwrap();
+            assert_eq!(
+                (&last["event"], &last["why"]),
+                (&json!("failed"), &json!(want))
+            );
+        }
+        // the client goes at the first `alive`, at 15 s, while the forge is asked
+        let (done, _) = told(&Fake::new(pending()), 2).await;
+        assert_eq!(done.unwrap_err(), format!("who asked is gone. {left}"));
+        // an answer that was lost, and then no other
+        let mut a = pending();
+        a.extend((0..TRIES).map(|_| Err("connect: timed out".into())));
+        let (done, lines) = told(&Fake::new(a), 99).await;
+        assert_eq!(done.unwrap_err(), format!("connect: timed out. {left}"));
+        assert_eq!(lines.last().unwrap()["event"], "failed");
+        // a no is a no
+        let mut a = pending();
+        a.push(err("access_denied"));
+        assert_eq!(
+            told(&Fake::new(a), 99).await.0.unwrap_err(),
+            refused(&login(), 200, "access_denied")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_token_that_was_not_handed_over_is_said() {
+        /// Takes the page, and nothing after it.
+        struct Full(usize);
+        impl AsyncRead for Full {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        impl AsyncWrite for Full {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                b: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if self.0 == 0 {
+                    return std::task::Poll::Pending;
+                }
+                self.0 -= 1;
+                std::task::Poll::Ready(Ok(b.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let token = json!({"access_token": "gho_0123456789", "scope": "repo"});
+        let f = Fake::new(vec![Ok((200, device())), Ok((200, token))]);
+        let all = Arc::new(Logins::default());
+        let body = json!({"name": "github", "host": "forge.example", "client_id": "test-id", "scopes": ["repo"]});
+        let mut turn = all
+            .begin(body.to_string().as_bytes())
+            .unwrap_or_else(|_| panic!());
+        // the head and the page
+        let done = tell(&mut turn, &f, Full(2)).await;
+        assert_eq!(
+            done.unwrap_err(),
+            "who asked is gone; forge.example had issued a token, which could not be handed over: revoke it there"
+        );
     }
 
     #[tokio::test(start_paused = true)]

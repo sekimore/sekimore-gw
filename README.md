@@ -485,6 +485,11 @@ POST /v1/logins
 ```
 
 - The answer is on this connection only. Close it to stop: then the token, if there was one, is gone.
+- **Throw a line without its line end away**: the connection broke in it, and what is there of a `value`
+  can be the whole token. Tell the person then that an unused token may be left on the forge. The same
+  if the connection ends before `value` or `failed`.
+- The log and the records say `handed over` once the token was written to the connection. That the client
+  read it is not known here.
 - Instead of `value`: `{"event":"failed","why":"…"}`. `alive` comes every 15 seconds; skip events you do not know.
 - One sign-in at a time for each `name`: a new one ends the old one. 8 in all (429).
 - Make sure that a token can be stored before you start: nobody else has it once it is issued.

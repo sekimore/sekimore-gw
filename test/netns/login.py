@@ -227,7 +227,7 @@ with open(LOG) as f:
     f.seek(log0)
     log = f.read()
 c("in the log", [v for v in (TOKEN, b64(TOKEN), "ABCD-1234") if v in log], [])
-c("the log says who", "login name=github host=read.example: signed in me" in log, True)
+c("the log says who", "login name=github host=read.example: handed over me" in log, True)
 config("standalone")
 gw = start()
 c("mode standalone", api("POST", "/v1/logins", {"name": "github", "host": "read.example", "client_id": "x", "scopes": ["repo"]})[0], 409)
