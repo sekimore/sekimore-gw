@@ -62,7 +62,7 @@ ip link add wan0 type veth peer name wan1
 ip link set wan1 netns wan
 ip addr add 198.51.100.1/24 dev wan0; ip link set wan0 up
 ip -n wan link set wan1 name eth0
-for a in $GOOD $ELSE $GIT $UPDNS; do ip -n wan addr add $a/24 dev eth0; done
+for a in $GOOD $ELSE $GIT 198.51.100.40 $UPDNS; do ip -n wan addr add $a/24 dev eth0; done
 ip -n wan link set eth0 up; ip -n wan link set lo up
 ip -n wan route add default via 198.51.100.1
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=upstream.test \
@@ -458,6 +458,8 @@ kill -9 "$GW_PID"; wait "$GW_PID" 2>/dev/null
 python3 "$here/managed.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- api.approval.*: the signature that rules need
 python3 "$here/approvals.py" "$OUT" "$LOG" || fails=$((fails + 1))
+# --- tls.*: names whose TLS is terminated, with the real git and curl
+python3 "$here/terminate.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- records.*: what the service records, read through the API and the CLI
 python3 "$here/records.py" "$OUT" "$LOG" || fails=$((fails + 1))
 

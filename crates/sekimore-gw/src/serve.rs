@@ -1,7 +1,7 @@
 //! `sekimore-gw serve`: brings the tenants up, serves them and the API, reloads on SIGHUP.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use crate::log::{error, info, warning};
 use crate::manage::Refused;
 use crate::record;
-use crate::tenant::{Runtime, Shared, TenantRules, Token};
+use crate::tenant::{Runtime, Shared, TenantRules, Token, UpstreamTls};
 
 /// Which making of a tenant this is: a new one each time it is created or started again, never
 /// used twice, also not by another run of the service. What a caller decided about one making
@@ -103,6 +103,17 @@ fn say_no_key(c: &Config) {
     }
 }
 
+/// What the certificates of real servers are checked with, where TLS is terminated.
+fn upstream_tls(c: &Config) -> UpstreamTls {
+    let r = sekimore_gw_egress::tls::client(Path::new(sekimore_gw_egress::tls::SYSTEM_ROOTS));
+    if let Err(e) = &r {
+        if c.tenants.iter().any(|t| !t.domain_handlers.is_empty()) {
+            warning!("names with a handler cannot be reached: {e}");
+        }
+    }
+    r
+}
+
 fn upstream_servers(c: &Config) -> Vec<std::net::Ipv4Addr> {
     if c.dns_upstream.is_empty() {
         resolv_conf_servers(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
@@ -160,6 +171,7 @@ pub fn run(config_path: PathBuf) -> i32 {
             shared: Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
                 filter: watch::Sender::new(Arc::new(address_filter(&config))),
+                upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
             }),
             records,
             records_config: config.records.clone(),
@@ -396,6 +408,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
             Ok(rt) => {
                 rt.set_rules(TenantRules {
                     set: t.rule_set(),
+                    handlers: t.domain_handlers.clone(),
                     applied: None,
                 });
                 TenantState::Up(rt)
@@ -545,6 +558,11 @@ async fn reload(state: &Arc<State>) {
         state.set_upstream(upstream_servers(&new));
         state.shared.set_filter(address_filter(&new));
         *state
+            .shared
+            .upstream_tls
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(upstream_tls(&new));
+        *state
             .approval_keys
             .write()
             .unwrap_or_else(|p| p.into_inner()) = new.approval_keys.clone().into();
@@ -563,11 +581,13 @@ async fn reload(state: &Arc<State>) {
             None => failed.extend(remove(state, old_cfg).await),
             Some(t) => match st {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
-                    if rt.rules().set != t.rule_set() {
+                    let now = rt.rules();
+                    if now.set != t.rule_set() || now.handlers != t.domain_handlers {
                         file_op(state, "rules", name, None);
                     }
                     rt.set_rules(TenantRules {
                         set: t.rule_set(),
+                        handlers: t.domain_handlers.clone(),
                         applied: None,
                     });
                 }

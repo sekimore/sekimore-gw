@@ -275,18 +275,22 @@ for i in range(12):
     c("narrow, the new key", put("a", signed("a", rules(NARROW, **now("a")), key=OTHER))[0], 200)
     before["a"] = state("a")
     body = signed("a", rules(SLOW, caller_keys=["ports"], **now("a")))
+    was = now("a")["token"]
     answer = []
-    t = threading.Thread(target=lambda: answer.append((put("a", body)[0], time.time())))
+    t = threading.Thread(target=lambda: answer.append(put("a", body)[0]))
     config("managed", keys=[OTHER.public])
     t.start()
     time.sleep(0.005 * i)
     gw.send_signal(signal.SIGHUP)
     while KEY.public in api("GET", "/v1/status")[1]["approval_keys"]:
         time.sleep(0.001)
-    gone = time.time()
+    # what is in force once the key is gone tells which answer is right, however late it comes
+    in_time = now("a")["token"] != was
     t.join()
-    code, at = answer[0]
-    if at > gone + 0.01:
+    code = answer[0]
+    if in_time:
+        c("in force before the key was gone", code, 200)
+    else:
         late.append(code)
         c("answered after the key was gone", code, 403)
         held(c, "answered after the key was gone")

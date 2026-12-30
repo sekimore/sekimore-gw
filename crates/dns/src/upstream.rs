@@ -1,6 +1,5 @@
 //! Asking the upstream resolvers, from the service's own namespace.
 
-use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -29,10 +28,10 @@ pub fn resolv_conf_servers(text: &str) -> Vec<Ipv4Addr> {
 
 fn random_id() -> u16 {
     let mut b = [0u8; 2];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .is_err()
-    {
+    // unlike /dev/urandom it waits for the kernel's pool, which may not be ready early at boot
+    // SAFETY: the pointer and the length are those of `b`.
+    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    if n != b.len() as isize {
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())

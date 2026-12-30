@@ -43,11 +43,20 @@ impl Agent {
     /// An agent with two keys (`permitted` of type `kind`, and `other`), and before it the filter
     /// for the first, on the socket `filtered`.
     fn start(name: &str, kind: &[&str]) -> Agent {
+        Agent::start_with(name, kind, &[])
+    }
+
+    /// `add` goes to the ssh-add of the permitted key.
+    fn start_with(name: &str, kind: &[&str], add: &[&str]) -> Agent {
         let dir = std::env::temp_dir().join(format!("sgw-sign-{name}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let process = Command::new("ssh-agent")
             .args(["-D", "-a"])
             .arg(dir.join("agent"))
+            .current_dir(&dir)
+            // the agent asks for a confirmation with it
+            .env("SSH_ASKPASS", dir.join("askpass"))
+            .env("SSH_ASKPASS_REQUIRE", "force")
             .stdout(std::process::Stdio::null())
             .spawn()
             .expect("ssh-agent");
@@ -63,12 +72,15 @@ impl Agent {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        for (file, kind) in [("permitted", kind), ("other", &["-t", "ed25519"][..])] {
+        for (file, kind, add) in [
+            ("permitted", kind, add),
+            ("other", &["-t", "ed25519"][..], &[][..]),
+        ] {
             let path = a.dir.join(file);
             let mut keygen = a.command("ssh-keygen", "agent");
             keygen.args(["-q", "-N", "", "-C", "person@laptop", "-f"]);
             ok(keygen.arg(&path).args(kind));
-            ok(a.command("ssh-add", "agent").arg("-q").arg(&path));
+            ok(a.command("ssh-add", "agent").arg("-q").args(add).arg(&path));
             // from here on only the agent has it
             fs::remove_file(&path).unwrap();
         }
@@ -98,7 +110,14 @@ impl Agent {
                         Ok(request) => {
                             agent.write_all(&framed(&request.to_agent())).unwrap();
                             let m = receive(&mut agent, MAX_REPLY).unwrap();
-                            let reply = filter.reply(&request, &m).unwrap();
+                            let reply = match filter.reply(&request, &m) {
+                                Ok(r) => r,
+                                Err(why) => {
+                                    refused.lock().unwrap().push(why.to_string());
+                                    client.write_all(&framed(REFUSAL)).unwrap();
+                                    continue;
+                                }
+                            };
                             if let Request::Sign(s) = request {
                                 signed.lock().unwrap().push(s);
                             }
@@ -196,7 +215,7 @@ fn git_signs(name: &str, kind: &[&str]) {
         .lock()
         .unwrap()
         .iter()
-        .map(|s| s.digest.clone())
+        .map(|s| s.digest().to_vec())
         .collect();
     assert_eq!(signed, [commit, tag], "the records find both objects again");
 }
@@ -272,4 +291,64 @@ fn nothing_else_gets_through() {
     ] {
         assert!(refused.contains(why), "{why}: {refused}");
     }
+}
+
+/// Whether git can sign through the filter.
+fn commits(a: &Agent) -> bool {
+    run(&mut a.git(&["commit", "-q", "--allow-empty", "-m", "x"]))
+        .status
+        .success()
+}
+
+/// A program that answers a question of ssh-add or the agent: `body` of a shell script.
+fn askpass(a: &Agent, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let p = a.dir.join(name);
+    fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_locked_agent_signs_nothing_until_it_is_unlocked() {
+    let a = Agent::start("locked", &["-t", "ed25519"]);
+    a.repository();
+    assert!(commits(&a), "control");
+    askpass(&a, "password", "echo secret");
+    let lock = |flag: &str| {
+        let mut c = a.command("ssh-add", "agent");
+        c.env("SSH_ASKPASS", a.dir.join("password"))
+            .env("SSH_ASKPASS_REQUIRE", "force");
+        ok(c.arg(flag));
+    };
+    lock("-x");
+    let l = run(a.command("ssh-add", "filtered").arg("-l"));
+    assert!(!l.status.success(), "{l:?}");
+    assert!(!commits(&a));
+    assert_eq!(a.signed.lock().unwrap().len(), 1);
+    lock("-X");
+    assert!(commits(&a));
+    assert_eq!(a.signed.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_key_that_needs_a_confirmation_signs_when_the_person_agrees() {
+    let a = Agent::start_with("confirm", &["-t", "ed25519"], &["-c"]);
+    a.repository();
+    askpass(&a, "askpass", "echo asked >> asked; test -e yes");
+    let asked = || {
+        fs::read_to_string(a.dir.join("asked"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert!(!commits(&a), "the person says no");
+    assert_eq!((asked(), a.signed.lock().unwrap().len()), (1, 0));
+    assert!(
+        a.refused.lock().unwrap().join("\n").contains("declined"),
+        "the refusal is the agent's"
+    );
+    fs::write(a.dir.join("yes"), "").unwrap();
+    assert!(commits(&a), "the person says yes");
+    assert_eq!((asked(), a.signed.lock().unwrap().len()), (2, 1));
+    ok(&mut a.git(&["verify-commit", "HEAD"]));
 }

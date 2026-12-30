@@ -8,6 +8,7 @@ mod manage;
 mod record;
 mod serve;
 mod tenant;
+mod terminate;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The range of API versions this build answers (`/v1/...`).

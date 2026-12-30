@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_gw_config::is_tenant_name;
 use sekimore_gw_config::yaml::one_line;
-use sekimore_gw_core::normalize_host;
+use sekimore_gw_core::{HandlerKind, normalize_host};
 use sekimore_gw_egress::judge::Kind as Way;
 use sekimore_gw_net::netns;
 use sekimore_gw_records::{Kind, Limits, Records, Stream, Target, Tenant, Verdict};
@@ -191,6 +191,8 @@ pub struct Conn {
     t0: Instant,
     orig: Option<SocketAddrV4>,
     way: Option<Way>,
+    /// What judges its requests
+    handler: Option<HandlerKind>,
     /// As the client wrote it, until it is allowed
     name: Value,
     /// The one that allows it
@@ -215,6 +217,7 @@ impl Conn {
             t0: Instant::now(),
             orig: None,
             way: None,
+            handler: None,
             name: Value::Null,
             rule: String::new(),
             to: None,
@@ -228,6 +231,22 @@ impl Conn {
 
     pub fn way(&mut self, w: Way) {
         self.way = Some(w);
+    }
+
+    pub fn handled(&mut self, by: HandlerKind) {
+        self.handler = Some(by);
+    }
+
+    /// For the records of the requests in it. After `allowed`.
+    pub fn requests(&self) -> Requests {
+        let mut fields = self.fields();
+        fields.remove("orig");
+        fields.remove("kind");
+        Requests {
+            streams: self.streams.clone(),
+            rule: self.rule.clone(),
+            fields,
+        }
     }
 
     /// Returns whether it is a host name at all.
@@ -262,6 +281,9 @@ impl Conn {
         m.insert("orig".into(), self.orig.map(|o| o.to_string()).into());
         m.insert("kind".into(), self.kind().into());
         m.insert("name".into(), self.name.clone());
+        if let Some(h) = self.handler {
+            m.insert("handler".into(), h.name().into());
+        }
         if let Some(to) = self.to {
             m.insert("to".into(), to.to_string().into());
         }
@@ -333,6 +355,48 @@ impl Conn {
             m.insert("reason".into(), why.into());
             m.into()
         });
+    }
+}
+
+/// The requests of a connection whose TLS is terminated: which operation, or why not. Never a
+/// path, a query, a header or a body.
+#[derive(Clone)]
+pub struct Requests {
+    streams: Tenant,
+    rule: String,
+    /// What says which connection it is
+    fields: Map<String, Value>,
+}
+
+impl Requests {
+    fn push(&self, kind: Kind, event: &str, key: &str, what: &str) {
+        self.streams.conn.push(kind, event, || {
+            let mut m = self.fields.clone();
+            m.insert(key.into(), text(what).into());
+            m.into()
+        });
+    }
+
+    /// Permitted. Before the first packet to the destination.
+    pub fn connecting(&self, to: SocketAddrV4, operation: &str) {
+        self.streams.first.add(&self.rule, 0, 1, 0, 0);
+        self.streams.conn.push(Kind::Done, "request", || {
+            let mut m = self.fields.clone();
+            m.insert("operation".into(), text(operation).into());
+            m.insert("to".into(), to.to_string().into());
+            m.into()
+        });
+    }
+
+    /// Not permitted. If the handler said so in the middle of the body, a part of it has left:
+    /// then a `request` is before this.
+    pub fn refuse(&self, why: &str) {
+        self.push(Kind::Refused, "request refused", "reason", why);
+    }
+
+    /// Permitted, and there is no response.
+    pub fn fail(&self, why: &str) {
+        self.push(Kind::Done, "request failed", "reason", why);
     }
 }
 
