@@ -1,7 +1,7 @@
 //! What every request must be before a handler sees it: for the host its TLS connection is for,
 //! and with a path that a proxy, a handler and the server behind it read the same way.
 
-use http::header::HOST;
+use http::header::{HOST, HeaderValue, TRANSFER_ENCODING};
 use http::uri::Authority;
 use http::{Method, Request, StatusCode};
 use sekimore_gw_core::normalize_host;
@@ -35,11 +35,20 @@ pub fn check<B>(r: &Request<B>, name: &str) -> Result<(), Refusal> {
             "the Host is not the server name of the connection",
         ));
     }
+    // hyper takes the framing apart, and it reads `gzip, chunked` as chunked
+    let coded = r.headers().get_all(TRANSFER_ENCODING).iter();
+    if coded
+        .map(HeaderValue::as_bytes)
+        .any(|v| !v.trim_ascii().eq_ignore_ascii_case(b"chunked"))
+    {
+        return Err(bad("a Transfer-Encoding other than chunked"));
+    }
     path(r.uri().path()).map_err(bad)
 }
 
 /// Refuses what one reader could take for another path than the next: `.` and `..`, empty
-/// segments, backslashes, and all of these, `/` and control bytes written with `%`.
+/// segments, backslashes, and all of these, `/` and control bytes written with `%`. Some servers
+/// drop what follows a `;` in a segment, so what is before it counts as well.
 fn path(p: &str) -> Result<(), &'static str> {
     // `OPTIONS *`, which is about the server as a whole
     let Some(rest) = p.strip_prefix('/') else {
@@ -67,8 +76,10 @@ fn path(p: &str) -> Result<(), &'static str> {
     }
     let mut segments = plain.split(|c| *c == b'/').peekable();
     while let Some(s) = segments.next() {
+        let name = s.split(|c| *c == b';').next().unwrap_or_default();
         // the last one is empty in a path that ends in /
-        if (s.is_empty() && segments.peek().is_some()) || s == b"." || s == b".." {
+        let last = s.is_empty() && segments.peek().is_none();
+        if (name.is_empty() && !last) || name == b"." || name == b".." {
             return Err("an empty segment, . or .. in the path");
         }
     }
@@ -88,10 +99,17 @@ mod tests {
             "/a/",
             "/a/.github/..b/c...",
             "/a%20b/%E3%81%82",
+            "/a;v=1/b;..",
         ] {
             assert_eq!(path(p), Ok(()), "{p}");
         }
         for p in [
+            "/a/..;/b",
+            "/a/%2e%2e;/b",
+            "/a/..%3bx/b",
+            "/a/.;x",
+            "/a/;/b",
+            "/a/;x",
             "*",
             "",
             "//",
@@ -146,6 +164,26 @@ mod tests {
         assert_eq!(status("/x", &[]), 400);
         assert_eq!(status("/x", &["api.example", "api.example"]), 400);
         assert_eq!(status("/x", &["a b"]), 400);
+    }
+
+    #[test]
+    fn only_chunked() {
+        let coded = |v: &[&str]| {
+            let mut r = Request::post("/").header(HOST, "api.example");
+            for v in v {
+                r = r.header(TRANSFER_ENCODING, *v);
+            }
+            check(&r.body(()).unwrap(), "api.example").is_ok()
+        };
+        assert!(coded(&[]) && coded(&["chunked"]) && coded(&["Chunked "]));
+        for v in [
+            &["gzip, chunked"][..],
+            &["gzip", "chunked"],
+            &["identity"],
+            &[""],
+        ] {
+            assert!(!coded(v), "{v:?}");
+        }
     }
 
     #[test]
