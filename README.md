@@ -159,8 +159,8 @@ the container: `sekimore github pr list`. It is **for the evaluation** and only 
 - The first word is a service of the gateway, from the bundle's `services.json`. The gateway describes
   a service's commands, so a new service needs no new client.
 - The commands of `github` have the names, options, output and exit codes of the 0.3 gateway's
-  `sgw-agent github …`. So far those that read pull requests, issues and CI; the others are made of the
-  description and print JSON.
+  `sgw-agent github …`: pull requests, issues, CI, milestones and boards. The others, such as releases,
+  are still made of the description and print JSON.
 - Text of others is shown without control characters and without those that hide or turn text.
 - Git calls it to sign, with `-Y` first: see [Signed commits](#signed-commits).
 - Exit codes: 0 done, 1 refused or failed, 2 a mistake in the command line. A failed or pending check is
@@ -416,7 +416,7 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
 
 The agent is reached over a stream that the host opens: a program there connects to
 `/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
-answers it. A new connection replaces the one before and closes it. That program should check the requests too
+answers it. A new connection replaces the one before and closes it; a request that waits there fails at once. That program should check the requests too
 (`crates/signing` is the filter). `signing.agent` in `GET /v1/status` is whether a stream is there;
 without one a commit fails at once. If the end of the stream does not come through (a VM's vsock can hold
 it back until something is written), it stays true until the next request, which fails, or the next stream. The gateway closes the stream when an answer is late, does not fit

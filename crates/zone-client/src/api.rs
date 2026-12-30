@@ -40,6 +40,8 @@ pub struct Fail {
     pub status: u16,
     /// A rule or a check of the gateway refused it
     pub refused: bool,
+    /// The forge failed at it: a change can have been made all the same
+    pub unsure: bool,
 }
 
 pub fn fail<T>(code: i32, why: impl Into<String>) -> Result<T, Fail> {
@@ -120,6 +122,8 @@ pub struct Answer {
     pub body: Bytes,
     /// `page` or `after` and its value: what asks for the next page
     pub next: Option<(String, String)>,
+    /// Of a change: when it cannot be read, nobody knows whether it was made
+    writes: bool,
 }
 
 impl Answer {
@@ -127,8 +131,11 @@ impl Answer {
         if self.body.is_empty() {
             return Ok(Value::Null);
         }
-        serde_json::from_slice(&self.body)
-            .or_else(|_| fail(FAILED, "the answer cannot be read: it is not JSON"))
+        let doubt = if self.writes { MAYBE_DONE } else { "" };
+        serde_json::from_slice(&self.body).or_else(|_| {
+            let why = format!("the answer cannot be read: it is not JSON{doubt}");
+            fail(FAILED, why)
+        })
     }
 }
 
@@ -145,6 +152,8 @@ pub async fn describe(place: &Place, service: &Service) -> Result<Value, Fail> {
     }
 }
 
+pub const MAYBE_DONE: &str = ". It may have been carried out: look before you send it again";
+
 /// Does an operation. `writes`: it changes something, so an answer that is lost is no "failed".
 pub async fn call(
     place: &Place,
@@ -160,11 +169,16 @@ pub async fn call(
     }
     let path = format!("/operations/{operation}");
     match send(place, service, Method::POST, &path, Some(body.to_string())).await {
-        Ok((status, body, next)) => judge(status, body, next),
-        Err(Broken::Sent(e)) if writes => fail(
-            FAILED,
-            format!("{e}. It may have been carried out: look before you send it again"),
-        ),
+        Ok((status, body, next)) => match judge(status, body, next) {
+            Ok(a) => Ok(Answer { writes, ..a }),
+            Err(mut e) => {
+                if writes && e.unsure && !e.why.contains("may have been carried out") {
+                    e.why += MAYBE_DONE;
+                }
+                Err(e)
+            }
+        },
+        Err(Broken::Sent(e)) if writes => fail(FAILED, format!("{e}{MAYBE_DONE}")),
         Err(Broken::NotSent(e) | Broken::Sent(e)) => fail(FAILED, e),
     }
 }
@@ -189,7 +203,11 @@ const REFUSALS: [&str; 14] = [
 
 fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Answer, Fail> {
     if (200..300).contains(&status) {
-        return Ok(Answer { body, next });
+        return Ok(Answer {
+            body,
+            next,
+            writes: false,
+        });
     }
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let message = v["message"].as_str().or(v["errors"][0]["message"].as_str());
@@ -224,6 +242,7 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
         why,
         status,
         refused: status == 403 && kind.is_some_and(|k| REFUSALS.contains(&k)),
+        unsure: status >= 500 && kind.is_none_or(|k| k == "forge"),
     })
 }
 

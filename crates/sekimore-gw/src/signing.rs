@@ -47,7 +47,7 @@ use sekimore_gw_signing::{
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::{OwnedMutexGuard, Semaphore};
+use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 use tokio::time::{Instant, timeout};
 
 use crate::log::{info, warning};
@@ -106,6 +106,8 @@ impl Default for Signer {
 enum Failure {
     /// The host was not asked.
     NotAsked,
+    /// The host opened another stream meanwhile, so nobody is at the end of this one.
+    Replaced,
     Asked(String),
 }
 
@@ -116,6 +118,8 @@ struct Slot {
     number: u64,
     /// The one of that number answers a request
     busy: bool,
+    /// Tells that request that there is a newer stream
+    replaced: Arc<Notify>,
 }
 
 impl Signer {
@@ -152,10 +156,12 @@ impl Signer {
     /// written. Only the owner of the service can connect, so no zone can put one in.
     fn give(&self, c: UnixStream) {
         let mut s = self.slot();
+        s.replaced.notify_one();
         *s = Slot {
             idle: Some(c),
             number: s.number + 1,
             busy: false,
+            replaced: Arc::default(),
         };
     }
 
@@ -167,18 +173,23 @@ impl Signer {
 
     /// One request and its answer, as the filter lets it through. Not to be dropped half way.
     async fn exchange(&self, filter: &Filter, r: &Request) -> Result<Reply, Failure> {
-        let (mut c, number) = {
+        let (mut c, number, replaced) = {
             let mut s = self.slot();
             s.drop_stale();
             let c = s.idle.take().ok_or(Failure::NotAsked)?;
             s.busy = true;
-            (c, s.number)
+            (c, s.number, s.replaced.clone())
         };
         let ask = async {
             c.write_all(&framed(&r.to_agent())).await?;
             receive(&mut c, MAX_REPLY).await
         };
-        let (fits, answer) = match timeout(ANSWER, ask).await {
+        let asked = tokio::select! {
+            biased;
+            a = timeout(ANSWER, ask) => a,
+            _ = replaced.notified() => return Err(Failure::Replaced),
+        };
+        let (fits, answer) = match asked {
             Ok(Ok(m)) => {
                 let a = filter.reply(r, &m);
                 let fits = matches!(a, Ok(_) | Err(Failed::Declined));
@@ -348,6 +359,7 @@ impl Limits {
     }
 }
 
+const REPLACED: &str = "the host started again while it was asked: try again";
 const OFF: &str = "signing was turned off";
 const MISSING: &str =
     "the ssh-agent on the host does not show the key: it is locked, or ssh-add has not added it";
@@ -494,6 +506,7 @@ impl Runtime {
             Err(Failure::NotAsked) => {
                 return Err(NONE.into());
             }
+            Err(Failure::Replaced) => Err(REPLACED.into()),
             Err(Failure::Asked(why)) => {
                 limits.failed(now);
                 Err(why)

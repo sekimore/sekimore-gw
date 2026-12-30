@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use crate::api::{self, Answer, FAILED, Fail, Place, Service, USAGE, fail};
 use crate::args::Args;
 use crate::describe::{Command, Description};
-use crate::text;
+use crate::{show, text};
 
 /// Pages of one list. The forge has no list this long that anybody reads.
 const MAX_PAGES: usize = 200;
@@ -163,15 +163,21 @@ impl Go<'_, '_> {
         api::call(self.place, self.service, name, writes, fields, None).await
     }
 
-    fn fields(&self, more: Value) -> Map<String, Value> {
-        let mut fields = object(more);
-        fields.insert("repo".into(), json!(self.repo));
+    /// With the repository of the command line, where the operation takes one and none is named.
+    pub fn with_repo(&self, name: &str, mut fields: Value) -> Value {
+        if fields["repo"].is_null() && self.takes(name, "repo") {
+            fields["repo"] = json!(self.repo);
+        }
         fields
+    }
+
+    fn fields(&self, name: &str, more: Value) -> Map<String, Value> {
+        object(self.with_repo(name, more))
     }
 
     /// One object of the repository.
     pub async fn get(&self, name: &str, more: Value) -> Result<Value, Fail> {
-        let v = self.call(name, &self.fields(more)).await?.json()?;
+        let v = self.call(name, &self.fields(name, more)).await?.json()?;
         if v.is_object() {
             Ok(v)
         } else {
@@ -180,7 +186,7 @@ impl Go<'_, '_> {
     }
 
     pub async fn body(&self, name: &str, more: Value) -> Result<String, Fail> {
-        let a = self.call(name, &self.fields(more)).await?;
+        let a = self.call(name, &self.fields(name, more)).await?;
         Ok(String::from_utf8_lossy(&a.body).into_owned())
     }
 
@@ -251,6 +257,27 @@ impl Go<'_, '_> {
         })
     }
 
+    /// The items of one GraphQL answer, and how many there are in all.
+    pub fn nodes(&self, name: &str, v: &Value) -> Result<(Vec<Value>, Option<u64>), Fail> {
+        match connection(v) {
+            Some(c) if c["nodes"].is_array() => {
+                Ok((show::list(c, "/nodes").to_vec(), c["totalCount"].as_u64()))
+            }
+            _ => fail(
+                FAILED,
+                format!("{name}: the answer cannot be read: it is no list"),
+            ),
+        }
+    }
+
+    /// Where a GraphQL answer goes on, and how many items it has.
+    pub fn more(&self, v: &Value) -> Option<(String, usize)> {
+        let c = connection(v)?;
+        let end = c.pointer("/pageInfo/endCursor").and_then(Value::as_str)?;
+        (c.pointer("/pageInfo/hasNextPage")? == true)
+            .then(|| (end.into(), show::list(c, "/nodes").len()))
+    }
+
     /// The first `enough` items and whatever came with them on their page, or an error.
     pub async fn first(&self, name: &str, more: Value, enough: usize) -> Result<Vec<Value>, Fail> {
         Ok(self.up_to(name, more, enough).await?.0)
@@ -264,7 +291,7 @@ impl Go<'_, '_> {
         more: Value,
         enough: usize,
     ) -> Result<(Vec<Value>, Option<u64>), Fail> {
-        let fields = self.fields(more);
+        let fields = self.fields(name, more);
         let (mut all, mut at, mut seen) = (Vec::new(), None, HashSet::new());
         for _ in 0..MAX_PAGES {
             let p = self.page(name, &fields, 100, at.as_ref()).await?;
@@ -308,7 +335,7 @@ impl Go<'_, '_> {
         limit: usize,
         after: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>), Fail> {
-        let fields = self.fields(l.fields.clone());
+        let fields = self.fields(l.op, l.fields.clone());
         let size = if l.keep.is_some() {
             100
         } else {
