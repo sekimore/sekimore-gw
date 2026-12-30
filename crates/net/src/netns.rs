@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use sekimore_gw_config::{Mac, Tenant};
+use sekimore_gw_config::{Mac, Tenant, is_tenant_name, netns_name};
 
 use crate::guard;
 
@@ -61,6 +61,22 @@ pub fn netns_path(ns: &str) -> String {
 
 pub fn netns_exists(ns: &str) -> bool {
     Path::new(&netns_path(ns)).exists()
+}
+
+/// The tenants there are namespaces of, sorted. One that cannot be a tenant's name is left out.
+pub fn tenant_names() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(netns_path("")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = dir
+        .filter_map(|e| {
+            let f = e.ok()?.file_name();
+            let n = f.to_str()?.strip_prefix(&netns_name(""))?.to_string();
+            is_tenant_name(&n).then_some(n)
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// One interface as `ip -j link` reports it.

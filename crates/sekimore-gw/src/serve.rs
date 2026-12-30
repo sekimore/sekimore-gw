@@ -10,10 +10,16 @@ use sekimore_gw_core::AddressFilter;
 use sekimore_gw_dns::upstream::{Resolver, resolv_conf_servers};
 use sekimore_gw_net::netns;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::log::{error, info, warning};
 use crate::tenant::{Runtime, Shared, TenantRules};
+
+/// Which making of a tenant this is: a new one each time it is created or started again, never
+/// used twice, also not by another run of the service. What a caller decided about one making
+/// is not carried out on the next. None for a tenant of the file.
+pub type Instance = Option<Arc<str>>;
 
 /// A tenant's listeners.
 pub type Tasks = Vec<JoinHandle<()>>;
@@ -21,19 +27,30 @@ pub type Tasks = Vec<JoinHandle<()>>;
 #[derive(Clone)]
 pub enum TenantState {
     /// Its name, MACs and addresses are taken; the interface is on its way
-    Starting(Tenant),
+    Starting(Tenant, Instance),
     /// Listening. Whether anything passes depends on its rules.
     Up(Arc<Runtime>),
     /// Its interface is down behind the guard and nothing listens. It has no rules.
-    Stopped(Tenant),
-    Failed(Tenant, String),
+    Stopped(Tenant, Instance),
+    Failed(Tenant, Instance, String),
 }
 
 impl TenantState {
     pub fn cfg(&self) -> &Tenant {
         match self {
             TenantState::Up(rt) => &rt.cfg,
-            TenantState::Starting(t) | TenantState::Stopped(t) | TenantState::Failed(t, _) => t,
+            TenantState::Starting(t, _)
+            | TenantState::Stopped(t, _)
+            | TenantState::Failed(t, _, _) => t,
+        }
+    }
+
+    pub fn instance(&self) -> &Instance {
+        match self {
+            TenantState::Up(rt) => &rt.instance,
+            TenantState::Starting(_, i)
+            | TenantState::Stopped(_, i)
+            | TenantState::Failed(_, i, _) => i,
         }
     }
 }
@@ -106,7 +123,7 @@ pub fn run(config_path: PathBuf) -> i32 {
             manage: crate::manage::Manage::default(),
             shared: Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
-                filter: RwLock::new(Arc::new(address_filter(&config))),
+                filter: watch::Sender::new(Arc::new(address_filter(&config))),
             }),
             config: Mutex::new(config.clone()),
         });
@@ -175,12 +192,7 @@ impl State {
     pub fn refresh_shared(&self) -> std::io::Result<()> {
         // held to the end, so a reload in between is not undone
         let config = self.config.lock().unwrap_or_else(|p| p.into_inner());
-        let filter = Arc::new(try_address_filter(&config)?);
-        *self
-            .shared
-            .filter
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = filter;
+        self.shared.set_filter(try_address_filter(&config)?);
         self.set_upstream(upstream_servers(&config));
         if crate::tenant::read(&self.shared.resolver)
             .servers()
@@ -225,12 +237,16 @@ fn address_filter(c: &Config) -> AddressFilter {
 }
 
 /// Brings the tenant's interface up behind the guard and listens. No rules are in force yet.
-pub async fn bring_up(state: &Arc<State>, t: &Tenant) -> std::io::Result<Arc<Runtime>> {
+pub async fn bring_up(
+    state: &Arc<State>,
+    t: &Tenant,
+    instance: Instance,
+) -> std::io::Result<Arc<Runtime>> {
     let (name, wire) = (t.name.clone(), t.clone());
     let outcome = tokio::task::spawn_blocking(move || netns::bring_up(&wire))
         .await
         .map_err(std::io::Error::other)??;
-    let rt = Runtime::new(t.clone(), state.shared.clone());
+    let rt = Runtime::new(t.clone(), instance, state.shared.clone());
     let tasks = rt.start()?;
     info!(
         "tenant {name} up ({outcome:?}) netns={} address={}/{}",
@@ -251,7 +267,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
         .map(|t| {
             let state = state.clone();
             tokio::spawn(async move {
-                let r = bring_up(&state, &t).await;
+                let r = bring_up(&state, &t, None).await;
                 (t, r)
             })
         })
@@ -272,7 +288,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
             Err(e) => {
                 error!("tenant {name} failed: {e}");
                 failed.push(format!("tenant {name}: {e}"));
-                TenantState::Failed(t, e.to_string())
+                TenantState::Failed(t, None, e.to_string())
             }
         };
         state.lock_tenants().insert(name, st);
@@ -361,11 +377,7 @@ async fn reload(state: &Arc<State>) {
             warning!("api.socket changes on the next start");
         }
         state.set_upstream(upstream_servers(&new));
-        *state
-            .shared
-            .filter
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = Arc::new(address_filter(&new));
+        state.shared.set_filter(address_filter(&new));
         *config = new.clone();
     }
     let current = match state.mode {
@@ -389,7 +401,7 @@ async fn reload(state: &Arc<State>) {
                     failed.extend(remove(state, old_cfg).await);
                     add.push(t.clone());
                 }
-                TenantState::Failed(..) | TenantState::Starting(_) | TenantState::Stopped(_) => {
+                TenantState::Failed(..) | TenantState::Starting(..) | TenantState::Stopped(..) => {
                     state.lock_tenants().remove(name);
                     add.push(t.clone());
                 }

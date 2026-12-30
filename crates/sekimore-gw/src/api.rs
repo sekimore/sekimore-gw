@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sekimore_gw_config::rules::{SCHEMA_MAX, SCHEMA_MIN};
+use sekimore_gw_config::yaml::one_line;
+use sekimore_gw_config::{Mode, netns_name};
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
@@ -93,7 +95,7 @@ async fn handle(mut s: UnixStream, state: Arc<State>) {
         Ok(Err(http::Error::Bad(code, why))) => (code, json!({"error": why})),
         Ok(Ok(r)) => match route(&state, &r).await {
             Ok((code, v)) => (code, v),
-            Err(Refused(code, why)) => (code, json!({"error": why})),
+            Err(Refused(code, why)) => (code, json!({"error": one_line(&why)})),
         },
     };
     let _ = timeout(CLIENT_TIMEOUT, http::respond(&mut s, code, &body)).await;
@@ -111,13 +113,11 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
             Ok((if created { 201 } else { 200 }, one(state, t).await))
         }
         ("DELETE", ["v1", "tenants", t]) => {
-            no_body(r)?;
-            manage::delete(state, t).await?;
+            manage::delete(state, t, &r.body).await?;
             Ok((200, json!({"name": t, "deleted": true})))
         }
         ("POST", ["v1", "tenants", t, "stop"]) => {
-            no_body(r)?;
-            manage::stop(state, t).await?;
+            manage::stop(state, t, &r.body).await?;
             Ok((200, one(state, t).await))
         }
         ("PUT", ["v1", "tenants", t, "rules"]) => {
@@ -126,6 +126,7 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
                 200,
                 json!({
                     "name": t,
+                    "instance": o.instance,
                     "revision": o.applied.revision,
                     "project": o.applied.project,
                     "trusted": o.applied.trusted,
@@ -143,13 +144,6 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
     }
 }
 
-fn no_body(r: &Request) -> Result<(), Refused> {
-    if r.body.is_empty() {
-        return Ok(());
-    }
-    Err(Refused(400, "this request takes no body".into()))
-}
-
 fn version(state: &State) -> Value {
     json!({
         "name": "sekimore-gw",
@@ -164,7 +158,7 @@ fn status(state: &State) -> Value {
     let ts = state.lock_tenants();
     let count = |f: fn(&TenantState) -> bool| ts.values().filter(|t| f(t)).count();
     let up = count(|t| matches!(t, TenantState::Up(_)));
-    let stopped = count(|t| matches!(t, TenantState::Stopped(_)));
+    let stopped = count(|t| matches!(t, TenantState::Stopped(..)));
     let failed = count(|t| matches!(t, TenantState::Failed(..)));
     let reload = state
         .last_reload
@@ -184,12 +178,30 @@ fn status(state: &State) -> Value {
 }
 
 async fn tenants(state: &State) -> Value {
+    let left = leftovers(state);
     let ts: Vec<TenantState> = state.lock_tenants().values().cloned().collect();
     let mut rows = Vec::new();
     for t in &ts {
         rows.push(row(t).await);
     }
-    json!({"tenants": rows})
+    json!({"tenants": rows, "leftovers": left})
+}
+
+/// Namespaces an earlier run of the service left: a tenant can be created again under that name,
+/// or the namespace deleted. Until then its interface is in there.
+fn leftovers(state: &State) -> Vec<Value> {
+    if state.mode != Mode::Managed {
+        // the names in the file are all there is
+        return Vec::new();
+    }
+    // listed before the tenants are looked at: a new one is known before it has a namespace
+    let names = sekimore_gw_net::netns::tenant_names();
+    let ts = state.lock_tenants();
+    names
+        .into_iter()
+        .filter(|n| !ts.contains_key(n))
+        .map(|n| json!({"name": n, "netns": netns_name(&n)}))
+        .collect()
 }
 
 async fn one(state: &State, name: &str) -> Value {
@@ -204,13 +216,13 @@ async fn one(state: &State, name: &str) -> Value {
 async fn row(t: &TenantState) -> Value {
     let cfg = t.cfg();
     let (st, detail) = match t {
-        TenantState::Starting(_) => ("starting", None),
+        TenantState::Starting(..) => ("starting", None),
         TenantState::Up(rt) => (
             "up",
             matches!(rt.in_force(), InForce::Closed).then(|| "no rules yet".to_string()),
         ),
-        TenantState::Stopped(_) => ("stopped", None),
-        TenantState::Failed(_, e) => ("failed", Some(e.clone())),
+        TenantState::Stopped(..) => ("stopped", None),
+        TenantState::Failed(_, _, e) => ("failed", Some(e.clone())),
     };
     let ns = cfg.netns();
     let guard = tokio::task::spawn_blocking(move || sekimore_gw_net::netns::counters(&ns))
@@ -231,7 +243,7 @@ async fn row(t: &TenantState) -> Value {
     };
     let (names, tcp) = match t {
         // of a tenant in the file that did not come up: what it would have
-        TenantState::Failed(c, _) => (c.allow_domains.len(), c.allow_tcp.len()),
+        TenantState::Failed(c, _, _) => (c.allow_domains.len(), c.allow_tcp.len()),
         _ => in_force.as_ref().map_or((0, 0), |r| r.set.counts()),
     };
     let applied = in_force.as_ref().and_then(|r| r.applied.as_ref()).map(|a| {
@@ -245,6 +257,7 @@ async fn row(t: &TenantState) -> Value {
     json!({
         "name": cfg.name,
         "label": cfg.label,
+        "instance": t.instance().as_deref(),
         "state": st,
         "detail": detail,
         "netns": cfg.netns(),

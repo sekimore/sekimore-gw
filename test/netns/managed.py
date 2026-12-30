@@ -97,12 +97,35 @@ def rules(config, settings=SETTINGS, trusted=False, **over):
     return {k: v for k, v in r.items() if v is not None}
 
 
-def apply(z, *a, **k):
-    return api("PUT", "/v1/tenants/%s/rules" % z, rules(*a, **k))
-
-
 def tenants():
     return {t["name"]: t for t in api("GET", "/v1/tenants")[1]["tenants"]}
+
+
+def now(z):
+    """What a caller has seen of the tenant when it decides about it."""
+    t = tenants().get(z)
+    return {"instance": t["instance"], "if_revision": (t["applied"] or {"revision": 0})["revision"]} if t else {"instance": "none", "if_revision": 0}
+
+
+def apply(z, *a, **k):
+    return api("PUT", "/v1/tenants/%s/rules" % z, rules(*a, **{**now(z), **k}))
+
+
+def create(z, **k):
+    return api("PUT", "/v1/tenants/" + z, wire(z, **k))
+
+
+def target(z):
+    t = tenants().get(z)
+    return {"instance": t["instance"] if t else None}
+
+
+def stop(z):
+    return api("POST", "/v1/tenants/%s/stop" % z, target(z))
+
+
+def delete(z):
+    return api("DELETE", "/v1/tenants/" + z, target(z))
 
 
 def probe(z, *args):
@@ -204,7 +227,7 @@ for _ in range(50):
         break
     time.sleep(0.1)
 before = {k: v for k, v in tenants()["a"].items() if k != "guard"}
-codes = [api("PUT", "/v1/tenants/b", wire("b")), api("DELETE", "/v1/tenants/a"), api("POST", "/v1/tenants/a/stop"),
+codes = [create("b"), delete("a"), stop("a"),
          apply("a", "allow_domains: [later.example]")]
 c("writes", [x[0] for x in codes], [409] * 4)
 c("rows", {k: v for k, v in tenants()["a"].items() if k != "guard"}, before)
@@ -225,16 +248,16 @@ gw = start()
 c = Checks("api.managed.none")
 v = api("GET", "/v1/version")[1]
 c("version", (v["mode"], v["api"], v["rules_schema"]), ("managed", {"min": 1, "max": 1}, {"min": 1, "max": 1}))
-c("tenants", api("GET", "/v1/tenants"), (200, {"tenants": []}))
+c("tenants", api("GET", "/v1/tenants"), (200, {"tenants": [], "leftovers": [{"name": z, "netns": "gwt-" + z} for z in "ab"]}))
 st = api("GET", "/v1/status")[1]
 c("status", (st["state"], st["tenants"]), ("running", {"total": 0, "up": 0, "stopped": 0, "failed": 0}))
-c("unknown tenant", [apply("a", "{}")[0], api("POST", "/v1/tenants/a/stop")[0]], [404, 404])
+c("unknown tenant", [apply("a", "{}")[0], stop("a")[0], api("DELETE", "/v1/tenants/a", {"instance": "none"})[0]], [404] * 3)
 c("zones", (dns("a", "allowed.example"), tls("a", "allowed.example"), dns("b", "allowed.example")),
   lambda g: all(map(refused, g)))
 c("left namespaces", (ns_exists("a"), ns_exists("b")), (True, True))
-c("delete them", [api("DELETE", "/v1/tenants/" + z)[0] for z in "aabb"], [200, 404, 200, 404])
-c("gone", (ns_exists("a"), ns_exists("b")), (False, False))
-c.done("no tenants: %s; rules and stop: 404; the zones reach nothing; namespaces left by the run before are deleted by name, a second time 404" % st["tenants"])
+c("delete them", [delete(z)[0] for z in "aabb"], [200, 404, 200, 404])
+c("gone", (ns_exists("a"), ns_exists("b"), api("GET", "/v1/tenants")[1]["leftovers"]), (False, False, []))
+c.done("no tenants: %s; rules and stop: 404; the zones reach nothing; the two namespaces left by the run before are listed and deleted by name, a second time 404" % st["tenants"])
 
 # --- one tenant, closed until it has rules
 c = Checks("api.tenant.closed")
@@ -244,7 +267,9 @@ c("create", (r[0], r[1].get("state"), r[1].get("rules"), r[1].get("detail"), r[1
 closed = (dns("a", "allowed.example"), tls("a", "allowed.example"), probe("a", "http", GOOD, "80", "--host", "allowed.example"),
           probe("a", "tcp", GIT, "22"))
 c("closed", closed, lambda g: g[0] == NX and all(map(refused, g[1:])))
-c("again", api("PUT", "/v1/tenants/a", wire("a", label="shop.sandbox"))[0], 200)
+r2 = create("a", label="shop.sandbox")
+c("again", (r2[0], r2[1]["instance"]), (200, r[1]["instance"]))
+c("instance", r[1]["instance"], lambda i: isinstance(i, str) and len(i) == 32)
 c("other wire, same name", api("PUT", "/v1/tenants/a", wire("a", address="10.100.1.3/24"))[0], 409)
 c("apply {}", apply("a", "{}")[0], 200)
 c("empty rules", (dns("a", "allowed.example"), tls("a", "allowed.example")), lambda g: g[0] == NX and refused(g[1]))
@@ -266,7 +291,9 @@ cases = [
     ("a's address", "PUT", "/v1/tenants/b", wire("a", mac="02:00:5e:10:02:01", peer=wire("b")["peer"]) | {"address": "10.100.1.1/24", "peer": {"mac": "02:00:5e:10:02:02", "address": "10.100.1.9"}}, 409),
     ("no interface", "PUT", "/v1/tenants/d", wire("d"), 500),
     ("method", "PATCH", "/v1/tenants/b", wire("b"), 405), ("path", "PUT", "/v1/tenants/b/rule", wire("b"), 404),
-    ("body on delete", "DELETE", "/v1/tenants/a", {}, 400),
+    ("delete, no instance", "DELETE", "/v1/tenants/a", {}, 400), ("delete, no body", "DELETE", "/v1/tenants/a", None, 400),
+    ("delete, null", "DELETE", "/v1/tenants/a", {"instance": None}, 409), ("delete, another", "DELETE", "/v1/tenants/a", {"instance": "0" * 32}, 409),
+    ("stop, no body", "POST", "/v1/tenants/a/stop", None, 400), ("stop, another", "POST", "/v1/tenants/a/stop", {"instance": "0" * 32}, 409),
 ]
 got = []
 for what, m, path, body, want in cases:
@@ -282,7 +309,7 @@ c.done(", ".join(got) + "; only a is there and its open connection works")
 # --- several tenants; the trusted difference; the ceiling
 subprocess.run("ip link add wc address 02:00:5e:10:03:01 type veth peer name wc-z address 02:00:5e:10:03:02", shell=True, check=True)
 c = Checks("api.rules.zones")
-made = parallel([lambda: api("PUT", "/v1/tenants/b", wire("b"))[0], lambda: api("PUT", "/v1/tenants/c", wire("c"))[0]])
+made = parallel([lambda: create("b")[0], lambda: create("c")[0]])
 c("two at once", made, [201, 201])
 PROJECT = """schema: 1
 allow_domains: [allowed.example, .wild.example]
@@ -388,60 +415,218 @@ bad = [
     ("last entry bad", rules("allow_domains: [later.example, '*']"), 422), ("bad trusted part", rules(OPEN + "trusted: {add: ['*.com']}"), 422),
     ("schema 2", rules("schema: 2\n" + OPEN), 422), ("too large", rules(OPEN + "#" * (256 * 1024)), 422),
     ("bad settings", rules(OPEN, "ceiling: {deny_domain: [later.example]}"), 422), ("duplicate in settings", rules(OPEN, "ceiling: {}\nceiling: {}"), 422),
+    ("bracket nesting", rules("a: " + "[" * 260000), 422), ("nesting behind quotes", rules("a: " + "[ \"]\", " * 40000), 422), ("nesting behind comments", rules("a: " + "[ #]\n" * 50000), 422),
+    ("alias bomb", rules("a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000)), 422), ("alias bomb in settings", rules(OPEN, "a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000)), 422),
+    ("directives", rules("".join("%%TAG !a%d! b\n" % i for i in range(15000)) + "---\n" + OPEN), 422),
+    ("no instance", rules(OPEN, instance=None), 400), ("no revision", rules(OPEN, if_revision=None), 400), ("another instance", rules(OPEN, instance="0" * 32), 409),
+    ("older revision", rules(OPEN, if_revision=1), 409), ("revision 0", rules(OPEN, if_revision=0), 409), ("newer revision", rules(OPEN, if_revision=1 << 40), 409),
+    ("U+202E as a key", rules('"\\u202Ex": 1'), 422), ("in settings", rules(OPEN, '"\\u202Ex": 1'), 422), ("in the request", rules(OPEN, **{"\u202ex": 1}), 400),
     ("no settings", rules(OPEN, settings_base64=None), 400), ("no trusted", rules(OPEN, trusted=None), 400), ("trusted as text", rules(OPEN, trusted="false"), 400),
     ("not base64", rules(OPEN, config_base64="%%"), 400), ("unknown field", rules(OPEN, force=True), 400), ("project", rules(OPEN, project="a/b"), 400),
     ("duplicate field", json.dumps(rules(OPEN)).replace("{", '{"trusted": true, ', 1).encode(), 400),
     ("body too large", b"x" * (1024 * 1024 + 1), 413), ("not JSON", b"\x00", 400),
 ]
-got = []
+got, slowest, at = [], 0, now("a")
 for what, body, want in bad:
+    if isinstance(body, dict):
+        body = {**at, **body}
+        body.pop({"no instance": "instance", "no revision": "if_revision"}.get(what), None)
+        body = json.dumps(body).encode()
+    t0 = time.time()
     code, b = api("PUT", "/v1/tenants/a/rules", body)
+    slowest = max(slowest, time.time() - t0)
     got.append("%s %d" % (what, code))
-    c(what, (code, "error" in b and "\n" not in b["error"]), (want, True))
+    c(what, (code, all(" " <= x <= "~" for x in b.get("error", "\n"))), (want, True))
     c(what + ": verdict", (dns("a", "allowed.example"), dns("a", "later.example")), (YES, NX))
+c("slowest answer", slowest, lambda t: t < 2)
 c("short body", raw(b"PUT /v1/tenants/a/rules HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}")[0], 400)
 c("chunked", raw(b"PUT /v1/tenants/a/rules HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")[0], 411)
 c("row", {k: v for k, v in tenants()["a"].items() if k != "guard"}, row0)
 c("connection", h.end(), ECHO)
 c.done(", ".join(got) + "; after each one the old verdicts hold (allowed.example answered, later.example not), the revision is the old one and the open connection works")
 
-# --- concurrent applies
+# --- concurrent applies: decided on the same revision, one is carried out
 c = Checks("api.rules.concurrent")
 SETS = ["allow_domains: [allowed.example, x.wild.example]", "allow_domains: [later.example, y.wild.example]"]
-rs = parallel([lambda i=i: (i % 2, apply("a", SETS[i % 2])) for i in range(24)])
-c("codes", {r[1][0] for r in rs}, {200})
-revs = {r[1][1]["revision"]: r[0] for r in rs}
-c("revisions", len(revs), 24)
-last = max(revs)
-c("in force", tenants()["a"]["applied"]["revision"], last)
-verdicts = [dns("a", n) == YES for n in ("allowed.example", "x.wild.example", "later.example", "y.wild.example")]
-c("one set, whole", verdicts, [[True, True, False, False], [False, False, True, True]][revs[last]])
-c.done("24 at once, two different sets: all 200 with their own revision; in force is the last one (%d), whole: %s" % (last, verdicts))
+PAD = "\nports: [%s]\n" % ("a," * 120000)  # takes the reader some milliseconds
+NAMES = ("allowed.example", "x.wild.example", "later.example", "y.wild.example")
+out = []
+for _ in range(3):
+    at = now("a")
+    rs = parallel([lambda i=i: (i % 2, apply("a", SETS[i % 2] + PAD, caller_keys=["ports"], **at)) for i in range(24)])
+    won = [(i, r[1]["revision"]) for i, r in rs if r[0] == 200]
+    c("one carried out", (len(won), {r[0] for _, r in rs}), (1, {200, 409}))
+    c("in force", now("a")["if_revision"], won[0][1])
+    out.append([dns("a", n) == YES for n in NAMES])
+    c("that set, whole", out[-1], [[True, True, False, False], [False, False, True, True]][won[0][0]])
+at = now("a")
+ok = [apply("a", SETS[i], **now("a"))[0] for i in (0, 1, 0)]
+c("one after the other", (ok, apply("a", SETS[1], **at)[0], dns("a", "later.example")), ([200] * 3, 409, NX))
+c.done("3 times 24 at once on the same revision, two sets: one 200 and 23 times 409 each time, the set answered with 200 is in force, whole: %s; one after the other, each with the revision before it: 200" % out)
+
+# --- a decision that arrives late is not carried out on what came since
+c = Checks("api.rules.late")
+WIDE, NARROW = "allow_domains: [allowed.example, later.example]", "allow_domains: [allowed.example]"
+
+
+class Late:
+    """An apply of which the last byte arrives at `end`."""
+
+    def __init__(self, z, config):
+        body = json.dumps(rules(config, **now(z))).encode()
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(SOCK)
+        self.s.sendall(b"PUT /v1/tenants/%s/rules HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % (z.encode(), len(body)) + body[:-1])
+        self.last = body[-1:]
+
+    def end(self):
+        self.s.sendall(self.last)
+        return int(self.s.recv(999).split()[1])
+
+
+apply("a", NARROW)
+late = Late("a", WIDE)
+c("narrower first", apply("a", NARROW)[0], 200)
+c("wide body ends after it", (late.end(), dns("a", "later.example")), (409, NX))
+# both under way: whichever is first, the one answered with 200 is in force
+order = []
+for wide_first in (True, False) * 4:
+    apply("a", NARROW)
+    at = now("a")
+    fs = [lambda: apply("a", WIDE + PAD, caller_keys=["ports"], **at)[0], lambda: time.sleep(0.004 if wide_first else 0) or apply("a", NARROW, **at)[0]]
+    got = parallel(fs)
+    c("at once", sorted(got), [200, 409])
+    c("in force", dns("a", "later.example"), YES if got[0] == 200 else NX)
+    order.append("wide" if got[0] == 200 else "narrow")
+create("b")
+apply("b", WIDE)
+late, old = Late("b", WIDE), now("b")
+delete("b")
+r = create("b")
+c("another instance", (r[0], r[1]["instance"] != old["instance"]), (201, True))
+c("body ends after delete and create", (late.end(), dns("b", "later.example")), (409, NX))
+c("whole request after it", (apply("b", WIDE, **old)[0], apply("b", WIDE, instance=old["instance"])[0], dns("b", "later.example")), (409, 409, NX))
+c("old stop, old delete", [api(m, "/v1/tenants/b" + p, {"instance": old["instance"]})[0] for m, p in (("POST", "/stop"), ("DELETE", ""))], [409, 409])
+# really queued: the delete waits for 20 open connections, create and apply behind it
+apply("b", WIDE)
+flood = subprocess.Popen(["ip", "netns", "exec", "zone-b", "python3", "-c",
+                          "import socket,time\nl=[socket.create_connection(('%s',443)) for _ in range(20)]\nprint('open',flush=True)\ntime.sleep(30)" % GOOD], stdout=subprocess.PIPE, text=True)
+flood.stdout.readline()
+old = now("b")
+queued = parallel([lambda: api("DELETE", "/v1/tenants/b", {"instance": old["instance"]})[0], lambda: time.sleep(0.05) or create("b")[0],
+                   lambda: time.sleep(0.1) or apply("b", WIDE, **old)[0]])
+flood.kill()
+c("queued behind delete and create", (queued, dns("b", "later.example")), ([200, 201, 409], NX))
+apply("b", WIDE)
+old = now("b")
+stop("b")
+r = create("b")
+c("stopped and started", (r[0], apply("b", WIDE, **old)[0], dns("b", "later.example")), (201, 409, NX))
+c.done("refused with 409 and nothing opened: a wide apply whose body ends after a narrower one was answered; one for a tenant deleted (or stopped) and made again, whether sent, ended or queued before that; an old stop and delete. Both under way: only one 200, and that one is in force (%s)" % ", ".join(order))
+
+# --- costly documents of one tenant and the others
+c = Checks("api.rules.costly")
+apply("b", "allow_domains: [allowed.example]")
+size = 256 * 1024
+costly = [WIDE + "\nports: " + "[" * 90 + "a," * ((size - 300) // 2) + "]" * 90, WIDE + "\nports:\n" + "- ? \n" * ((size - 100) // 5),
+          "ports: " + "[" * 240 + "a," * ((size - 300) // 2), "a: " + "[" * 260000, "a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000)]
+busy, codes = [True], []
+
+
+def feed(d, z):
+    while busy:
+        codes.append(apply(z, d, caller_keys=["ports"])[0])
+
+
+feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly for z in "aac"]
+for t in feeders:
+    t.start()
+answers, waits = [], []
+for i in range(12):
+    t0 = time.time()
+    answers.append(dns("b", "allowed.example"))
+    r = apply("b", ["allow_domains: [allowed.example]", "allow_domains: [allowed.example, x.wild.example]"][i % 2])[0]
+    waits.append(time.time() - t0)
+    c("b's apply", r, 200)
+busy.clear()
+for t in feeders:
+    t.join()
+rss = next(int(l.split()[1]) // 1024 for l in open("/proc/%d/status" % gw.pid) if l.startswith("VmHWM"))
+c("b's DNS", answers, [YES] * 12)
+c("slowest of b", max(waits), lambda t: t < 1)
+c("theirs were read", (codes.count(200) > 0, codes.count(422) > 0, set(codes) <= {200, 409, 422}), (True, True, True))
+c("memory at most, MiB", rss, lambda m: m < 400)
+c.done("15 callers applying the costliest documents to a and c without a pause (%d answers): b's DNS answers every time, a question and an apply of b together take at most %.2f s; the service's memory stayed under %d MiB" % (len(codes), max(waits), rss))
+
+# --- a refused address added by a reload
+c = Checks("api.deny.reload")
+apply("a", "allow_domains: [allowed.example, denied.example]")
+
+
+class Two:
+    """From zone a: a TLS connection to `name`, open, and an HTTP request half sent; both go on at `end`."""
+
+    def __init__(self, name, ip):
+        code = """import socket,ssl,sys
+h=socket.create_connection(("%s",80),3); h.settimeout(5); h.sendall(b"GET / HTTP/1.1\\r\\n")
+x=ssl.create_default_context(); x.check_hostname=False; x.verify_mode=0
+t=x.wrap_socket(socket.create_connection(("%s",443),3),server_hostname="%s"); t.settimeout(5); t.recv(200)
+print("ready",flush=True); sys.stdin.readline()
+def go(s,d):
+    try: s.sendall(d); return len(s.recv(400))>0
+    except OSError: return False
+print(go(h,b"Host: %s\\r\\n\\r\\n"), go(t,b"ping\\n"))
+""" % (ip, ip, name, name)
+        self.p = subprocess.Popen(["ip", "netns", "exec", "zone-a", "python3", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.p.stdout.readline()
+
+    def end(self):
+        return self.p.communicate("\n", timeout=20)[0].strip()
+
+
+def reload(extra):
+    config("managed", extra)
+    gw.send_signal(signal.SIGHUP)
+    time.sleep(0.5)
+
+
+hit, control = Two("denied.example", ELSE), Two("allowed.example", GOOD)
+saw = upstream_saw("denied.example")
+reload("deny: [%s]\n" % ELSE)
+c("reload", api("GET", "/v1/status")[1]["last_reload"]["ok"], True)
+c("closed at once", sum("name=denied.example" in l and "to=%s:443" % ELSE in l and "no longer allowed" in l for l in open(LOG)), 1)
+ends = hit.end(), control.end()
+c("half-sent, open", ends, ("False False", "True True"))
+c("reached the upstream", upstream_saw("denied.example") - saw, 0)
+c("new", (dns("a", "denied.example"), dns("a", "allowed.example")), (NX, YES))
+reload("")
+c("allowed again", tls("a", "denied.example", ELSE), lambda g: g.startswith("ok server elsewhere"))
+c.done("%s added to deny: an open TLS connection to it is closed at once, a request half sent before never reaches it; the same two to %s go on; after another reload without it: passes" % (ELSE, GOOD))
 
 # --- stop
 c = Checks("api.tenant.stop")
 for z in "ab":
     apply(z, "allow_domains: [allowed.example]")
 ha, hb = Hold("a", "allowed.example"), Hold("b", "allowed.example")
-r = api("POST", "/v1/tenants/b/stop")
+r = stop("b")
 c("stop", (r[0], r[1].get("state"), r[1].get("rules"), r[1].get("applied")), (200, "stopped", False, None))
-c("again", api("POST", "/v1/tenants/b/stop")[0], 200)
+c("again", stop("b")[0], 200)
 c("rules refused", apply("b", "allow_domains: [allowed.example]")[0], 409)
 c("b", (dns("b", "allowed.example"), tls("b", "allowed.example")), lambda g: all(map(refused, g)))
 c("status", api("GET", "/v1/status")[1], lambda s: s["state"] == "running" and s["tenants"]["stopped"] == 1)
 ends = ha.end(), hb.end()
 c("ends", ends, lambda g: g[0] == ECHO and refused(g[1]))
-r = api("PUT", "/v1/tenants/b", wire("b"))
+r = create("b")
 c("start", (r[0], r[1].get("rules")), (201, False))
 c("closed again", (dns("b", "allowed.example"), tls("b", "allowed.example")), lambda g: g[0] == NX and refused(g[1]))
 c("rules", (apply("b", "allow_domains: [allowed.example]")[0], dns("b", "allowed.example")), (200, YES))
 # a start that fails (its interface has another MAC) leaves it stopped, and it can start later
-api("POST", "/v1/tenants/b/stop")
+stop("b")
 subprocess.run(["ip", "-n", "gwt-b", "link", "set", "lan0", "address", "02:00:5e:10:02:99"], check=True)
-c("failed start", api("PUT", "/v1/tenants/b", wire("b"))[0], 500)
+c("failed start", create("b")[0], 500)
 c("still stopped", (tenants()["b"]["state"], ns_exists("b"), apply("b", OPEN)[0]), ("stopped", False, 409))
 subprocess.run(["ip", "-n", "gw-parked", "link", "set", "gx02005e100299", "address", "02:00:5e:10:02:01"], check=True)
-c("start after that", (api("PUT", "/v1/tenants/b", wire("b"))[0], dns("b", "allowed.example")), (201, NX))
+c("start after that", (create("b")[0], dns("b", "allowed.example")), (201, NX))
 # at once, with questions in flight: the upstream never answers slow.example
 flood = subprocess.Popen(["ip", "netns", "exec", "zone-b", "python3", "-c",
                           "import socket,time\ns=socket.socket(2,2)\nq=bytes.fromhex('5a5a01000001000000000000')+b'\\x04slow\\x07example\\0\\0\\1\\0\\1'\n"
@@ -450,7 +635,7 @@ codes = []
 for _ in range(4):
     apply("b", "allow_domains: [slow.example]")
     time.sleep(0.3)
-    codes += [api("POST", "/v1/tenants/b/stop")[0], api("PUT", "/v1/tenants/b", wire("b"))[0]]
+    codes += [stop("b")[0], create("b")[0]]
 flood.kill()
 c("stop and start under load", codes, [200, 201] * 4)
 c("closed after that", dns("b", "allowed.example"), NX)
@@ -460,36 +645,38 @@ c.done("b stopped: its connection '%s', DNS and TLS answer nothing, rules are re
 c = Checks("api.tenant.delete")
 apply("b", "allow_domains: [allowed.example]")
 ha, hb = Hold("a", "allowed.example"), Hold("b", "allowed.example")
-c("delete", api("DELETE", "/v1/tenants/b"), (200, {"name": "b", "deleted": True}))
+c("delete", delete("b"), (200, {"name": "b", "deleted": True}))
 ends = ha.end(), hb.end()
 c("ends", ends, lambda g: g[0] == ECHO and refused(g[1]))
-c("again", (api("DELETE", "/v1/tenants/b")[0], ns_exists("b"), sorted(tenants())), (404, False, ["a", "c"]))
+c("again", (delete("b")[0], ns_exists("b"), sorted(tenants())), (404, False, ["a", "c"]))
 parked = subprocess.run("ip -n gw-parked -o link show gx02005e100201", shell=True, capture_output=True, text=True).stdout
 c("parked", "state DOWN" in parked, True)
 ha = Hold("a", "allowed.example")
 seen, kinds = [], set()
 for i in range(12):
-    if api("PUT", "/v1/tenants/b", wire("b"))[0] != 201:
+    if create("b")[0] != 201:
         seen.append("not created")
-    end = (lambda: api("DELETE", "/v1/tenants/b")[0]) if i % 3 else (lambda: api("POST", "/v1/tenants/b/stop")[0])
-    fs = [lambda: apply("b", "allow_domains: [allowed.example]")[0] for _ in range(6)]
+    seen_b = now("b")
+    it = {"instance": seen_b["instance"]}
+    end = (lambda: api("DELETE", "/v1/tenants/b", it)[0]) if i % 3 else (lambda: api("POST", "/v1/tenants/b/stop", it)[0])
+    fs = [lambda: apply("b", "allow_domains: [allowed.example]", **seen_b)[0] for _ in range(6)]
     fs.insert(i % 7, end)
     got = parallel(fs)
     kinds |= set(got)
-    if got[i % 7] != 200 or not set(got) <= {200, 404, 409}:
+    if got.pop(i % 7) != 200 or not set(got) <= {200, 404, 409} or got.count(200) > 1:
         seen.append(got)
     after = dns("b", "allowed.example")
     if not refused(after):
         seen.append("open after: " + after)
     if i % 3 == 0:
-        api("DELETE", "/v1/tenants/b")
+        delete("b")
     if ns_exists("b") or "b" in tenants():
         seen.append("left behind")
     # the same name again starts closed, whatever was applied before
-    api("PUT", "/v1/tenants/b", wire("b"))
+    create("b")
     if dns("b", "allowed.example") != NX:
         seen.append("not closed when made again")
-    api("DELETE", "/v1/tenants/b")
+    delete("b")
 c("races", seen, [])
 c("a's connection through all of it", ha.end(), ECHO)
 c.done("b deleted: its connection '%s', a's '%s'; interface parked down. 12 rounds of 6 applies against a delete or a stop: answers %s, never open afterwards, closed when made again; a's connection works throughout" % (ends[1], ends[0], sorted(kinds)))
@@ -573,7 +760,7 @@ c("on disk", hits, [])
 gw = start()
 c("tenants", tenants(), {})
 c("before create", dns("a", "allowed.example"), refused)
-r = api("PUT", "/v1/tenants/a", wire("a"))
+r = create("a")
 c("create", (r[0], r[1].get("rules")), (201, False))
 c("closed", (dns("a", "allowed.example"), tls("a", "allowed.example")), lambda g: g[0] == NX and refused(g[1]))
 c("rules", (apply("a", "allow_domains: [allowed.example]")[0], dns("a", "allowed.example")), (200, YES))

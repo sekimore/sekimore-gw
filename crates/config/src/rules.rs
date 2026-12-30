@@ -29,7 +29,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
-use crate::{ConfigError, one_line, parse_tcp};
+use crate::yaml::{self, one_line, shown};
+use crate::{ConfigError, parse_tcp};
 
 /// The schemas of both documents this version reads.
 pub const SCHEMA_MIN: u64 = 1;
@@ -38,6 +39,8 @@ pub const SCHEMA_MAX: u64 = 1;
 pub const MAX_RULES_BYTES: usize = 256 * 1024;
 /// Entries of all lists of one document: every DNS question is held against them.
 pub const MAX_ENTRIES: usize = 2000;
+/// `[` and `{` in one document (see `yaml`). Lists can also be written with `- `.
+pub const MAX_BRACKETS: usize = 250;
 pub const MAX_PROJECT_NAME: usize = 64;
 
 const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp", "trusted"];
@@ -106,8 +109,8 @@ fn err<T>(m: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError(m.into()))
 }
 
-/// The document as plain data. Duplicate keys, more than one document, alias bombs and depth
-/// are refused by the YAML reader.
+/// The document as plain data. Duplicate keys and more than one document are refused by the
+/// YAML reader; what would cost it more than the size of the document, before it (`yaml`).
 fn document(bytes: &[u8]) -> Result<serde_yaml_ng::Mapping, ConfigError> {
     if bytes.len() > MAX_RULES_BYTES {
         return err(format!("larger than {MAX_RULES_BYTES} bytes"));
@@ -115,7 +118,7 @@ fn document(bytes: &[u8]) -> Result<serde_yaml_ng::Mapping, ConfigError> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return err("not UTF-8");
     };
-    let v: Value = serde_yaml_ng::from_str(text).map_err(|e| ConfigError(one_line(&e)))?;
+    let v: Value = yaml::read(text, MAX_BRACKETS)?;
     let Value::Mapping(m) = v else {
         return err("not a mapping of keys");
     };
@@ -151,10 +154,10 @@ fn plain(v: &Value, at: &str) -> Result<(), ConfigError> {
 fn typed<T: DeserializeOwned>(m: serde_yaml_ng::Mapping) -> Result<T, ConfigError> {
     for (k, v) in &m {
         let at = key(k)?;
-        plain(v, at)?;
+        plain(v, &shown(at))?;
         let one = serde_yaml_ng::Mapping::from_iter([(k.clone(), v.clone())]);
         if let Err(e) = serde_yaml_ng::from_value::<T>(Value::Mapping(one)) {
-            return err(format!("{at}: {}", one_line(&e)));
+            return err(format!("{}: {}", shown(at), one_line(&e)));
         }
     }
     serde_yaml_ng::from_value(Value::Mapping(m)).map_err(|e| ConfigError(one_line(&e)))
@@ -227,7 +230,7 @@ impl Project {
                 return err(format!("{k}: not supported by this version"));
             }
             if !PROJECT_KEYS.contains(&k) {
-                return err(format!("{k:?}: unknown key"));
+                return err(format!("\"{}\": unknown key", shown(k)));
             }
         }
         let p: Project = typed(m)?;
@@ -460,30 +463,69 @@ projects:
         let read = |b: &[u8]| Project::read(b, &own).unwrap_err().0;
         assert_eq!(read(b"allow_domains: [\xff]\n"), "not UTF-8");
         assert!(!read(b"allow_domains: [\"a\x00b\"]\n").is_empty());
-        let deep = format!("ports: {}{}", "[".repeat(5000), "]".repeat(5000));
-        assert!(
-            read(deep.as_bytes()).contains("recursion"),
-            "{}",
-            read(deep.as_bytes())
-        );
-        let mut bomb = String::from("ports:\n  - &a0 [x, x, x, x, x, x, x, x, x, x]\n");
-        for i in 1..12 {
-            let refs = vec![format!("*a{}", i - 1); 10].join(", ");
-            bomb.push_str(&format!("  - &a{i} [{refs}]\n"));
-        }
-        let t0 = std::time::Instant::now();
-        assert!(
-            read(bomb.as_bytes()).contains("repetition"),
-            "{}",
-            read(bomb.as_bytes())
-        );
-        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        let deep = "- ".repeat(MAX_RULES_BYTES / 2 - 10);
+        assert!(read(format!("ports:\n {deep}").as_bytes()).contains("recursion"));
+        assert!(read(format!("ports: {}", "[".repeat(251)).as_bytes()).contains("250"));
+        assert!(read(b"ports: [&a [x], *a]").contains("anchors"));
+        assert!(se("ceiling: &a {}").contains("anchors") && se(&"[".repeat(251)).contains("250"));
         let entries = |n: usize| {
             let l: Vec<String> = (0..n).map(|i| format!("h{i}.example")).collect();
             format!("allow_domains: [{}]\n", l.join(", "))
         };
         assert!(Project::read(entries(MAX_ENTRIES).as_bytes(), &[]).is_ok());
         assert!(e(&entries(MAX_ENTRIES + 1)).contains("entries"));
+    }
+
+    /// The documents that cost the reader most for their size, among those that pass `yaml`.
+    /// Bounds are loose: they tell linear from not, also in a debug build on a slow machine.
+    #[test]
+    fn the_costliest_documents_are_cheap() {
+        for d in costly() {
+            let t0 = std::time::Instant::now();
+            let _ = Project::read(d.as_bytes(), &["p".into()]);
+            let t = t0.elapsed();
+            assert!(t.as_secs() < 5, "{:?}...: {t:?}", d.get(..40));
+        }
+    }
+
+    fn costly() -> Vec<String> {
+        let fill = |head: String, unit: &str| {
+            let n = (MAX_RULES_BYTES - head.len()) / unit.len();
+            head + &unit.repeat(n)
+        };
+        vec![
+            fill(format!("p: {}", "[".repeat(MAX_BRACKETS)), "a,"),
+            fill(format!("p: {}", "[".repeat(100)), "a,"),
+            fill("p: [".into(), "a,"),
+            fill("p: [".into(), "a: b,"),
+            fill("p:\n".into(), "- - a\n"),
+            fill("p:\n".into(), "- !t a\n"),
+            fill("p:\n ".into(), "- "),
+            fill("p:\n ".into(), "? "),
+            fill("p: \"".into(), "\\n"),
+            fill("p: a".into(), "\n\n b"),
+            (0..20_000).map(|i| format!("k{i}: 1\n")).collect(),
+        ]
+    }
+
+    #[test]
+    fn messages_do_not_carry_what_acts_on_a_terminal_or_on_the_text_around() {
+        for t in [
+            "\"\\u202Ex\": []",
+            "\"\\e[2Jx\": []",
+            "trusted: {\"\\u202Ex\": []}",
+            "ceiling: {\"\\u202Ex\": []}",
+            "allow_domains: [\"\\u2066x\"]",
+            "projects: {\"\\u202Ex\": {}}",
+            "\"\\u202Ex\": ~",
+            "\u{202e}: [",
+        ] {
+            for m in [e(t), se(t)] {
+                assert!(m.bytes().all(|b| (b' '..=b'~').contains(&b)), "{t}: {m:?}");
+            }
+        }
+        assert!(e(&format!("{}: 1", "k".repeat(5000))).len() < 300);
+        assert!(e(&format!("trusted: {{{}: 1}}", "k".repeat(5000))).len() < 1100);
     }
 
     #[test]
