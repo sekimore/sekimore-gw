@@ -14,6 +14,7 @@
 //! | `GET /v1/events` | a stream of what the gateway asks (`events`): one at a time, the last one opened |
 //! | `POST /v1/events/{id}/answer` | the answer to one |
 //! | `POST /v1/secrets/{name}/forget` | drops the value in memory: the next request asks for it |
+//! | `POST /v1/logins` | a sign-in to a forge (`login`), told on this connection until it is done |
 //! | `GET /v1/records` | the streams of records there are |
 //! | `GET /v1/records/{source}/{stream}?after=N&limit=N` | a page of one |
 //!
@@ -36,6 +37,7 @@ use tokio::time::timeout;
 
 use crate::events;
 use crate::http::{self, Request};
+use crate::login;
 use crate::manage::{self, Refused};
 use crate::record;
 use crate::serve::{State, TenantState};
@@ -96,11 +98,13 @@ pub async fn serve(l: UnixListener, state: Arc<State>) {
         let (st, drains) = (state.clone(), drains.clone());
         // a task of its own: what it starts is not dropped when the client goes away
         tokio::spawn(async move {
-            let listens = handle(&mut s, st.clone()).await;
+            let then = handle(&mut s, st.clone()).await;
             // the next client does not wait for this one to hang up
             drop(slot);
-            if listens {
-                return st.shared.events.stream(s).await;
+            match then {
+                Then::Done => {}
+                Then::Listen => return st.shared.events.stream(s).await,
+                Then::Login(turn) => return login::run(turn, &st.shared, &st.records, s).await,
             }
             if let Ok(_drain) = drains.try_acquire() {
                 http::drain(&mut s).await;
@@ -109,9 +113,16 @@ pub async fn serve(l: UnixListener, state: Arc<State>) {
     }
 }
 
-/// Answers a request, or says that it is for the stream of events, which goes on until the client
-/// hangs up and so has no place among the others.
-async fn handle(s: &mut UnixStream, state: Arc<State>) -> bool {
+/// What is left to do once a request is read. What goes on until the client hangs up has no place
+/// among the others.
+enum Then {
+    /// It is answered
+    Done,
+    Listen,
+    Login(login::Turn),
+}
+
+async fn handle(s: &mut UnixStream, state: Arc<State>) -> Then {
     // held until the answer is taken, so that they never have all of MAX_CLIENTS
     let mut place = None;
     let is_records = |p: &str| {
@@ -137,8 +148,16 @@ async fn handle(s: &mut UnixStream, state: Arc<State>) -> bool {
     };
     let (code, body) = match timeout(CLIENT_TIMEOUT, request).await {
         Err(_) => (408, json!({"error": "the request did not arrive in time"})),
-        Ok(Err(http::Error::Closed)) => return false,
-        Ok(Ok(r)) if (r.method.as_str(), r.path.as_str()) == ("GET", events::PATH) => return true,
+        Ok(Err(http::Error::Closed)) => return Then::Done,
+        Ok(Ok(r)) if (r.method.as_str(), r.path.as_str()) == ("GET", events::PATH) => {
+            return Then::Listen;
+        }
+        Ok(Ok(r)) if (r.method.as_str(), r.path.as_str()) == ("POST", login::PATH) => {
+            match login(&state, &r.body) {
+                Ok(turn) => return Then::Login(turn),
+                Err(Refused(code, why)) => (code, json!({"error": one_line(&why)})),
+            }
+        }
         Ok(Err(http::Error::Bad(code, why))) => (code, json!({"error": why})),
         Ok(Ok(r)) => {
             let answer = route(&state, &r).await;
@@ -152,7 +171,16 @@ async fn handle(s: &mut UnixStream, state: Arc<State>) -> bool {
         }
     };
     let _ = timeout(CLIENT_TIMEOUT, http::respond(s, code, &body)).await;
-    false
+    Then::Done
+}
+
+fn login(state: &State, body: &[u8]) -> Result<login::Turn, Refused> {
+    if state.mode != Mode::Managed {
+        return Err(Refused(409, "mode: standalone has no secrets".into()));
+    }
+    let memory = state.shared.memory.ready();
+    memory.map_err(|e| Refused(503, format!("this gateway cannot keep secrets: {e}")))?;
+    state.shared.logins.begin(body)
 }
 
 /// What a request does to which tenant, if it is one that changes something.
@@ -229,7 +257,8 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
             _,
             [
                 "v1",
-                "version" | "status" | "health" | "tenants" | "requests:check" | "events",
+                "version" | "status" | "health" | "tenants" | "requests:check" | "events"
+                | "logins",
             ]
             | ["v1", "tenants", _]
             | ["v1", "tenants", _, "stop" | "rules" | "ca"]

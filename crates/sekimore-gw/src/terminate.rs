@@ -370,7 +370,7 @@ fn upstream_request(
 }
 
 /// Sends the request on a connection of its own, which ends when its set is dropped.
-async fn exchange(
+pub(crate) async fn exchange(
     name: &str,
     tls: &UpstreamTls,
     tcp: TcpStream,

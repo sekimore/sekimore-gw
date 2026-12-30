@@ -31,6 +31,7 @@ use tokio_rustls::rustls::ClientConfig;
 
 use crate::events::{Events, Question as Ask};
 use crate::log::{info, warning};
+use crate::login::Logins;
 use crate::record::{self, Conn, Question};
 use crate::secrets::{Known, Memory, Secrets};
 use crate::serve::Instance;
@@ -133,6 +134,7 @@ pub struct Shared {
     /// Where the host is asked for secrets
     pub events: Arc<Events>,
     pub memory: Memory,
+    pub logins: Arc<Logins>,
 }
 
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
@@ -1223,6 +1225,7 @@ mod tests {
                 upstream_tls: RwLock::new(Arc::new(Err("none".into()))),
                 events: Arc::default(),
                 memory: Memory::new(),
+                logins: Arc::default(),
             }),
             record::test_streams(),
         )

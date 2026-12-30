@@ -175,6 +175,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
                 events: Arc::default(),
                 memory,
+                logins: Arc::default(),
             }),
             records,
             records_config: config.records.clone(),
