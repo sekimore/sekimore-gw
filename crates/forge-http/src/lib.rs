@@ -164,7 +164,7 @@ async fn collect(mut body: Body, max: usize) -> Result<Bytes, String> {
 fn status(d: &Denied) -> StatusCode {
     match d.kind {
         "bad_request" | "malformed" => StatusCode::BAD_REQUEST,
-        "forge_reply" | "forge_silent" | "redirect" => StatusCode::BAD_GATEWAY,
+        "forge_reply" | "forge_silent" | "redirect" | "maybe_done" => StatusCode::BAD_GATEWAY,
         _ => StatusCode::FORBIDDEN,
     }
 }

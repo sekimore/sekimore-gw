@@ -151,9 +151,10 @@ pub struct Described {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     pub name: &'static str,
-    /// `text`, `number`, `flag`, `texts`, `number or null` or `object`
+    /// `text`, `int`, `flag`, `one_of` (of `values`), `texts` (a list), `int_or_null`, `inputs`
+    /// (names with a text, number or flag each) or `value` (of a field of a board)
     pub kind: &'static str,
-    /// All it can be, when that is a fixed list
+    /// All that a `one_of` can be
     pub values: &'static [&'static str],
     /// The gateway refuses the operation without it. The forge may want others too
     pub required: bool,
@@ -182,16 +183,16 @@ pub fn operations() -> Vec<Described> {
             Extra::NewRelease => &["tag_name"],
             _ => &[],
         };
-        let path = call::names(o.path).map(|n| field(n, if call::is_number(n) { "number" } else { "text" }, true));
+        let path = call::names(o.path).map(|n| field(n, if call::is_number(n) { "int" } else { "text" }, true));
         let more = o.query.iter().chain(o.body).map(|(n, kind)| {
             let (kind, values): (_, &[&str]) = match kind {
                 K::Text => ("text", &[]),
-                K::Int => ("number", &[]),
+                K::Int => ("int", &[]),
                 K::Flag => ("flag", &[]),
-                K::OneOf(list) => ("text", list),
+                K::OneOf(list) => ("one_of", list),
                 K::Texts => ("texts", &[]),
-                K::IntOrNull => ("number or null", &[]),
-                K::Inputs => ("object", &[]),
+                K::IntOrNull => ("int_or_null", &[]),
+                K::Inputs => ("inputs", &[]),
             };
             Field { name: n, kind, values, required: must.contains(n) }
         });
@@ -210,11 +211,11 @@ pub fn operations() -> Vec<Described> {
         };
         let about = about
             .iter()
-            .map(|n| field(n, if *n == "number" { "number" } else { "text" }, true));
+            .map(|n| field(n, if *n == "number" { "int" } else { "text" }, true));
         let own = o.fields.iter().map(|(n, _)| match *n {
-            "first" => field(n, "number", false),
+            "first" => field(n, "int", false),
             "after" => field(n, "text", false),
-            "value" => field(n, "object", true),
+            "value" => field(n, "value", true),
             n => field(n, "text", true),
         });
         Described {
@@ -423,6 +424,16 @@ impl Exchange {
             What::Rest { call, .. } => call.op.name,
             What::Graph { op, .. } => op.name,
         }
+    }
+
+    /// Whether the step on its way changes something at the forge. When no answer to it comes,
+    /// nobody knows whether it was done.
+    pub fn is_writing(&self) -> bool {
+        matches!(self.wait, Wait::Main)
+            && match &self.what {
+                What::Rest { call, .. } => call.op.method != "GET",
+                What::Graph { op, .. } => op.query.starts_with("mutation"),
+            }
     }
 
     /// Takes the reply to the last step and gives the next one.
@@ -646,6 +657,12 @@ impl Exchange {
         }
         let Ok(mut v) = serde_json::from_slice::<Value>(r.body) else {
             // as text nothing in it could be judged: whose it is, or whether it is all
+            if good && self.is_writing() {
+                return Err(Denied::new(
+                    "maybe_done",
+                    format!("the forge's reply cannot be read. {MAYBE_DONE}"),
+                ));
+            }
             if good && !is_log {
                 return Err(Denied::new(
                     "forge_reply",
@@ -725,6 +742,9 @@ impl Exchange {
         }
     }
 }
+
+/// What the zone is told when a change went out and no answer came back.
+pub const MAYBE_DONE: &str = "It may have been carried out: look before you send it again";
 
 fn get(target: String) -> Step {
     Step::Send(Request {

@@ -1,5 +1,6 @@
 //! The forge's API: each call is an [`Exchange`], whose steps are sent from here.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -7,6 +8,9 @@ use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, LINK, LOCATION};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step};
+use sekimore_gw_forge::permission::Permission;
+use sekimore_gw_forge::relay::Relay;
+use sekimore_gw_forge::rules::{Mode, Signing};
 use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
 use serde_json::{Map, Value, json};
 
@@ -45,22 +49,29 @@ fn failed(e: SendError) -> Refusal {
 }
 
 pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
+    let writing = AtomicBool::new(false);
     let slow = |_| {
-        no(
-            StatusCode::GATEWAY_TIMEOUT,
-            "failed",
-            "the forge takes too long",
-        )
+        let s = StatusCode::GATEWAY_TIMEOUT;
+        lost(&writing, no(s, "failed", "the forge takes too long"))
     };
     // a call holds its request and the forge's reply in memory
     let one = async {
         let _turn = ask.turns.calls.acquire().await;
-        call(ask, r).await
+        call(ask, r, &writing).await
     };
     tokio::time::timeout(MAX_TIME, one).await.map_err(slow)?
 }
 
-async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
+/// A failure on the way, or that nobody knows what became of a change.
+fn lost(writing: &AtomicBool, r: Refusal) -> Refusal {
+    if writing.load(Ordering::Relaxed) {
+        let why = format!("no answer of the forge came back. {}", forge::MAYBE_DONE);
+        return no(r.response.status(), "maybe_done", &why);
+    }
+    r
+}
+
+async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdict, Refusal> {
     if r.headers().contains_key(CONTENT_ENCODING) {
         let s = StatusCode::UNSUPPORTED_MEDIA_TYPE;
         return Err(no(s, "bad_request", "an encoded body is not read"));
@@ -78,7 +89,7 @@ async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
     let rules = &ask.relay.forge;
     let started = if path == OWN && head.method == Method::GET {
         let all: Vec<Value> = forge::operations().iter().map(describe).collect();
-        let body = json!({"operations": all}).to_string();
+        let body = json!({"operations": all, "rules": rules_of(&ask.relay)}).to_string();
         return Ok(answer("operations", StatusCode::OK, JSON, body.into()));
     } else if let Some(name) = path.strip_prefix(OWN).and_then(|p| p.strip_prefix('/')) {
         if head.method != Method::POST {
@@ -101,7 +112,10 @@ async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
     let redactor = Redactor::default();
     loop {
         let reply = match step {
-            Step::Send(q) => send(ask, operation, q).await,
+            Step::Send(q) => {
+                writing.store(exchange.is_writing(), Ordering::Relaxed);
+                send(ask, operation, q).await
+            }
             Step::Fetch(f) => {
                 if !ask.relay.log_hosts.allows_normalized(&f.host) {
                     let why = format!(
@@ -135,10 +149,15 @@ async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
                 return Ok(v);
             }
         };
-        let (head, body) = reply.map_err(failed)?.into_parts();
+        let (head, body) = reply
+            .map_err(|e| match e {
+                SendError::NoCredential(_) => failed(e),
+                e => lost(writing, failed(e)),
+            })?
+            .into_parts();
         let body = collect(body, MAX_REPLY).await.map_err(|why| {
             let why = format!("the forge's reply cannot be read: {why}");
-            no(StatusCode::BAD_GATEWAY, "forge_reply", &why)
+            lost(writing, no(StatusCode::BAD_GATEWAY, "forge_reply", &why))
         })?;
         let text = |h: HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok());
         let reply = Reply {
@@ -151,9 +170,38 @@ async fn call(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
     }
 }
 
+/// What the zone may do, as refusals would tell it one by one. No key and no secret's name.
+fn rules_of(relay: &Relay) -> Value {
+    let names =
+        |p: &mut dyn Iterator<Item = Permission>| -> Vec<&str> { p.map(|p| p.as_str()).collect() };
+    let repos: Vec<Value> = relay
+        .forge
+        .repos()
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "mode": if r.mode == Mode::ReadWrite { "read-write" } else { "read-only" },
+                "push": r.push, "tags": r.tags, "bases": r.bases,
+                "delete": r.delete, "force_push": r.force_push, "merge_any_head": r.merge_any_head,
+                "signed_tags": r.signed_tags,
+                "signing": if r.signing == Signing::Required { "required" } else { "optional" },
+                "permissions": names(&mut r.allowed()),
+            })
+        })
+        .collect();
+    let boards: Vec<Value> = relay
+        .forge
+        .boards()
+        .iter()
+        .map(|b| json!({"name": b.name, "permissions": names(&mut b.allowed())}))
+        .collect();
+    json!({"host": relay.host, "api": relay.api, "repos": repos, "boards": boards})
+}
+
 fn describe(o: &forge::Described) -> Value {
     let field = |f: &forge::Field| {
-        let mut v = json!({"name": f.name, "type": f.kind, "required": f.required});
+        let mut v = json!({"name": f.name, "kind": f.kind, "required": f.required});
         if !f.values.is_empty() {
             v["values"] = json!(f.values);
         }

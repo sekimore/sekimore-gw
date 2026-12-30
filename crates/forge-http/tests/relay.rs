@@ -161,6 +161,9 @@ impl Upstream for Up {
                 return Ok(Response::new(full(v.to_string().into())));
             }
             let (status, headers, text) = (self.0.api)(&target, &body);
+            if text == "LOST" {
+                return Err(SendError::Failed("the connection broke".into()));
+            }
             let mut out = Response::builder().status(status);
             for (k, v) in headers {
                 out = out.header(k, v);
@@ -575,10 +578,37 @@ async fn calls_of_the_api() {
     let v: Value = serde_json::from_slice(r.body()).unwrap();
     assert!(v["operations"].as_array().unwrap().contains(
         &json!({"name": "pr.ready", "permission": "pr:create", "fields": [
-            {"name": "repo", "type": "text", "required": true},
-            {"name": "number", "type": "number", "required": true},
+            {"name": "repo", "kind": "text", "required": true},
+            {"name": "number", "kind": "int", "required": true},
         ]})
     ));
+    let rules = &v["rules"];
+    assert_eq!(
+        (&rules["host"], &rules["api"]),
+        (&json!("git.example"), &json!("api.example"))
+    );
+    assert_eq!(
+        rules["repos"][0],
+        json!({
+            "name": "org/app", "mode": "read-write", "push": ["me/*"], "tags": [], "bases": ["main"],
+            "delete": false, "force_push": false, "merge_any_head": false, "signed_tags": true,
+            "signing": "required",
+            "permissions": ["ci:read", "issue:read", "pr:create", "pr:merge", "pr:read", "project:read", "repo:read"],
+        })
+    );
+    let only_reads = [
+        "ci:read",
+        "issue:read",
+        "pr:read",
+        "project:read",
+        "repo:read",
+    ];
+    assert_eq!(rules["repos"][1]["permissions"], json!(only_reads));
+    assert_eq!(
+        rules["boards"],
+        json!([{"name": "orgs/org/projects/3", "permissions": ["project:read"]}])
+    );
+    assert!(!rules.to_string().contains("secret"));
     let table: String = v["operations"]
         .as_array()
         .unwrap()
@@ -590,7 +620,7 @@ async fn calls_of_the_api() {
                 .iter()
                 .map(|f| {
                     let star = if f["required"] == true { "*" } else { "" };
-                    let mut kind = match f["type"].as_str().unwrap() {
+                    let mut kind = match f["kind"].as_str().unwrap() {
                         "text" => String::new(),
                         k => format!(" ({k})"),
                     };
@@ -611,6 +641,47 @@ async fn calls_of_the_api() {
         .collect();
     let doc = include_str!("../API.md");
     assert!(doc.contains(&table), "the table in API.md is not:\n{table}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_whose_answer_is_lost_may_have_been_made() {
+    let create = r#"{"title":"t","head":"me/x","base":"main"}"#;
+    for reply in ["{\"number\":", "LOST"] {
+        let w = World::new(move |_, _| (201, vec![], reply.into())).await;
+        for (method, body, kind) in [
+            ("POST", create, "maybe_done"),
+            (
+                "GET",
+                "",
+                if reply == "LOST" {
+                    "failed"
+                } else {
+                    "forge_reply"
+                },
+            ),
+        ] {
+            let (r, why) = w
+                .call("api.example", method, "/repos/org/app/pulls", body)
+                .await;
+            assert_eq!(
+                (r.status().as_u16(), why.as_deref()),
+                (502, Some(kind)),
+                "{reply} {method}"
+            );
+            let text = String::from_utf8(r.body().to_vec()).unwrap();
+            assert_eq!(
+                text.contains("may have been carried out"),
+                method == "POST",
+                "{text}"
+            );
+        }
+    }
+    // nothing went out yet that changes anything
+    let w = World::new(|_, _| (200, vec![], "LOST".into())).await;
+    let (_, why) = w
+        .call("api.example", "PUT", "/repos/org/app/pulls/7/merge", "{}")
+        .await;
+    assert_eq!(why.as_deref(), Some("failed"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
