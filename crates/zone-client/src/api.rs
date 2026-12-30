@@ -169,15 +169,22 @@ pub async fn call(
     }
 }
 
-/// Kinds of a 403 that say something else than that the rules do not permit it.
-const NO_REFUSAL: [&str; 7] = [
-    "forge",
-    "rate_limited",
-    "forge_sign_in",
-    "no_credential",
-    "board_not_found",
-    "moved",
-    "no_operation",
+/// Kinds of a 403 that say that the rules, or a check of the gateway, do not permit it.
+const REFUSALS: [&str; 14] = [
+    "not_permitted",
+    "repo_not_in_rules",
+    "repo_read_only",
+    "board_not_in_rules",
+    "base_not_allowed",
+    "head_not_allowed",
+    "not_own_comment",
+    "not_on_board",
+    "not_on_pull",
+    "no_tag",
+    "head_moved",
+    "host_not_allowed",
+    "not_in_target",
+    "masked_value",
 ];
 
 fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Answer, Fail> {
@@ -216,7 +223,7 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
         code: FAILED,
         why,
         status,
-        refused: status == 403 && kind.is_some_and(|k| !NO_REFUSAL.contains(&k)),
+        refused: status == 403 && kind.is_some_and(|k| REFUSALS.contains(&k)),
     })
 }
 
@@ -432,6 +439,7 @@ mod tests {
             (403, "", false),
             (403, "forge", false),
             (403, "no_credential", false),
+            (403, "of_a_newer_gateway", false),
             (404, "no_ref", false),
             (429, "rate_limited", false),
             (502, "failed", false),

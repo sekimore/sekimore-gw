@@ -280,18 +280,11 @@ impl Go<'_, '_> {
 
     /// The first `enough` items and whatever came with them on their page, or an error.
     pub async fn first(&self, name: &str, more: Value, enough: usize) -> Result<Vec<Value>, Fail> {
-        let (all, total) = self.up_to(name, more, enough).await?;
-        let n = all.len();
-        match total {
-            Some(t) if n < enough && t > n as u64 => fail(
-                FAILED,
-                format!("{name}: the forge gave only {n} of {t}: nothing can be said from it"),
-            ),
-            _ => Ok(all),
-        }
+        Ok(self.up_to(name, more, enough).await?.0)
     }
 
-    /// The same, and how many the forge says there are: it may have given fewer.
+    /// The same, and how many the forge says there are. Fewer than that and than `enough` is an
+    /// error: what is missing could be what matters.
     pub async fn up_to(
         &self,
         name: &str,
@@ -308,7 +301,18 @@ impl Go<'_, '_> {
                 return Ok((all, p.total));
             }
             match &at {
-                None => return Ok((all, p.total)),
+                None => {
+                    let n = all.len();
+                    return match p.total {
+                        Some(t) if t > n as u64 => fail(
+                            FAILED,
+                            format!(
+                                "{name}: the forge gave only {n} of {t}: nothing can be said from it"
+                            ),
+                        ),
+                        t => Ok((all, t)),
+                    };
+                }
                 Some(a) if !seen.insert(a.clone()) => break,
                 _ => {}
             }
