@@ -50,7 +50,7 @@ const BELOW: &[&str] = &[
 
 /// A text that becomes one segment of a path. A forge may undo the escapes before it takes the
 /// path apart, so nothing in it may be a step to somewhere else even then.
-fn segment(name: &str, s: &str) -> Result<String, Denied> {
+pub(super) fn segment(name: &str, s: &str) -> Result<String, Denied> {
     if is_number(name) {
         let ok = (1..=19).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
         return if ok {
@@ -112,9 +112,43 @@ pub(super) fn unescape(s: &str, plus: bool) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The notes of a review as the forge takes them: `line` is a number of the new file (`side` LEFT:
+/// of the old one), and `start_line` the first of several. The forge wants that left out, not
+/// null, and refuses it when it is the same line.
+fn notes(v: &Value) -> Result<Value, Denied> {
+    let form = || {
+        bad(
+            "comments is a list of up to 100, each with path, line and body, and if need be side, start_line and start_side",
+        )
+    };
+    let list = v.as_array().filter(|a| a.len() <= 100).ok_or_else(form)?;
+    let note = |n: &Value| {
+        let mut n = n.as_object()?.clone();
+        n.retain(|_, v| !v.is_null());
+        let fits = |(k, v): (&String, &Value)| match k.as_str() {
+            "path" | "body" => v.is_string(),
+            "line" | "start_line" => v.as_u64().is_some_and(|l| l > 0),
+            "side" | "start_side" => matches!(v.as_str(), Some("LEFT" | "RIGHT")),
+            _ => false,
+        };
+        let whole = ["path", "line", "body"].iter().all(|k| n.contains_key(*k));
+        if !whole || !n.iter().all(fits) {
+            return None;
+        }
+        if n.get("start_line") == n.get("line") && n.get("start_side") == n.get("side") {
+            n.remove("start_line");
+            n.remove("start_side");
+        }
+        Some(Value::Object(n))
+    };
+    let all: Option<Vec<Value>> = list.iter().map(note).collect();
+    Ok(all.ok_or_else(form)?.into())
+}
+
 /// Checks a field and gives it back as it goes into a body.
 pub(super) fn check(name: &str, kind: Kind, v: &Value) -> Result<Value, Denied> {
     let ok = match kind {
+        Kind::Notes => return notes(v),
         Kind::Text => v.is_string(),
         Kind::Int => v.is_u64(),
         Kind::IntOrNull => v.is_u64() || v.is_null(),
@@ -313,7 +347,12 @@ impl Call {
         if v.is_null() && *kind != Kind::IntOrNull {
             return Ok(());
         }
-        self.body.insert(n.to_string(), check(n, *kind, v)?);
+        let v = check(n, *kind, v)?;
+        // to the forge an empty list of notes is not the same as none
+        if *kind == Kind::Notes && v.as_array().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        self.body.insert(n.to_string(), v);
         Ok(())
     }
 
@@ -322,6 +361,28 @@ impl Call {
             .iter()
             .find(|p| p.0 == name)
             .map_or("", |p| p.1.as_str())
+    }
+
+    pub fn set_path_field(&mut self, name: &str, v: String) {
+        self.path
+            .iter_mut()
+            .filter(|p| p.0 == name)
+            .for_each(|p| p.1 = v.clone());
+    }
+
+    pub fn has_query(&self, name: &str) -> bool {
+        self.query.iter().any(|q| q.0 == name)
+    }
+
+    /// Takes a field out of the query.
+    pub fn take_query(&mut self, name: &str) -> Option<String> {
+        let i = self.query.iter().position(|q| q.0 == name)?;
+        Some(self.query.remove(i).1)
+    }
+
+    pub fn set_query(&mut self, name: &'static str, v: String) {
+        self.query.retain(|q| q.0 != name);
+        self.query.push((name, v));
     }
 
     /// The issue a comment is on, for a call that names only the comment.

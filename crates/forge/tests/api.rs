@@ -1,8 +1,9 @@
 //! Calls of the forge's API against a forge made of canned replies.
 //!
 //! The replies have the fields GitHub's REST and GraphQL APIs send, cut down to what matters.
-//! They are written from memory and from the fakes of the 0.3 gateway, not recorded: what the
-//! real forge answers is still to be checked against it.
+//! They are from the fakes of the 0.3 gateway where it has one, and else from memory. Seen at the
+//! real forge, through 0.3, are: the body of a 404, the 422 for a name of no commit, a commit's
+//! name as plain text for a branch with `%2F` in the path, and `parent_issue_url`.
 #![allow(clippy::unwrap_used)]
 
 use sekimore_gw_forge::api::{self, Answer, Exchange, Fetch, Redactor, Reply, Request, Step};
@@ -23,7 +24,7 @@ fn forge(allow: &str, more: &str) -> Forge {
     Forge::new(&serde_yaml_ng::from_str::<ForgeDoc>(&y).unwrap()).unwrap()
 }
 
-/// What the faked forge says: status, `Link` or `Location`, body.
+/// What the faked forge says: status, `Link` or `Location` or `retry <seconds>`, body.
 #[derive(Default)]
 struct Canned(u16, Option<String>, String);
 
@@ -106,6 +107,7 @@ fn run(
             status: canned.0,
             link: extra,
             location: extra,
+            retry_after: extra.and_then(|e| e.strip_prefix("retry ")?.parse().ok()),
             body: canned.2.as_bytes(),
         };
         next = ex.reply(r, &redactor).map(|s| (Some(ex), s));
@@ -732,6 +734,12 @@ fn a_log_is_fetched_from_its_host_without_the_credential() {
         body.contains("token [redacted by the gateway] end") && !body.contains(CREDENTIAL),
         "{body}"
     );
+    // in a log the name before a value counts, whichever way the log came
+    let line = "x-api-key: a1b2c3d4e5\n";
+    for r in [log(&[storage], line), log(&[], line)] {
+        let body = String::from_utf8(r.end.unwrap().body).unwrap();
+        assert_eq!(body, "x-api-key: [redacted by the gateway]\n");
+    }
     let r = log(&[storage, "/logs/2.txt?sig=B"], "x");
     assert_eq!(r.fetched[1].host, r.fetched[0].host);
     assert_eq!(log(&[storage; 5], "x").kind(), "redirect");
@@ -805,9 +813,10 @@ fn what_the_forge_says_comes_without_credentials() {
     let r = http(&f, "GET", "/repos/org/app", Value::Null, |_, _| {
         Canned(502, None, format!("<html>{CREDENTIAL}</html>"))
     });
+    let v = r.json();
     assert_eq!(
-        r.end.unwrap().body,
-        b"<html>[redacted by the gateway]</html>"
+        v["message"],
+        "the forge answers 502: <html>[redacted by the gateway]</html>"
     );
     let r = http(&f, "GET", "/repos/org/app", Value::Null, |_, _| {
         Canned(401, None, r#"{"message":"Bad credentials"}"#.into())
@@ -1419,6 +1428,221 @@ fn a_sub_issue_is_linked_by_its_number_and_both_repositories_permit_it() {
     assert_eq!(r.kind(), "no_operation");
 }
 
+#[test]
+fn a_link_that_is_there_already_is_no_change() {
+    let f = forge("issue:update", "");
+    let add = |parent: Value| {
+        let r = named(
+            &f,
+            "issue.sub_issue_add",
+            json!({"repo": "org/app", "number": 5, "child": 6}),
+            move |what, _| {
+                match what {
+                "GET /repos/org/app/issues/5" => ok(issue(5, false)),
+                "GET /repos/org/app/issues/6" => {
+                    ok(json!({"number": 6, "id": 6000, "parent_issue_url": parent}))
+                }
+                _ => Canned(
+                    422,
+                    None,
+                    json!({"message": "Validation Failed", "errors": [{"resource": "Issue", "code": "custom", "field": "sub_issue_id", "message": "Sub issue may only have one parent"}], "status": "422"}).to_string(),
+                ),
+            }
+            },
+        );
+        (r.sent.len(), r.json())
+    };
+    let at = |repo: &str, n: u64| json!(format!("https://api.github.com/repos/{repo}/issues/{n}"));
+    assert_eq!(add(at("Org/App", 5)), (2, json!({"changed": false})));
+    for other in [Value::Null, at("org/app", 15), at("my-org/app", 5)] {
+        let (sent, says) = add(other);
+        assert_eq!((sent, &says["message"]), (3, &json!("Validation Failed")));
+    }
+}
+
+#[test]
+fn a_review_says_things_of_lines() {
+    let f = forge("pr:review", "");
+    let review = |comments: Value| {
+        named(
+            &f,
+            "pr.review",
+            json!({"repo": "org/app", "number": 7, "event": "COMMENT", "body": "b", "comments": comments}),
+            |what, _| {
+                assert_eq!(what, "POST /repos/org/app/pulls/7/reviews");
+                ok(json!({"id": 80}))
+            },
+        )
+    };
+    let sent = |comments: Value| {
+        let r = review(comments);
+        assert_eq!(r.kind(), "answered");
+        r.sent[0].body.as_ref().unwrap().get("comments").cloned()
+    };
+    let one = json!({"path": "src/a.rs", "line": 40, "body": "x"});
+    let more =
+        json!({"path": "src/a.rs", "start_line": 38, "line": 40, "side": "RIGHT", "body": "x"});
+    assert_eq!(sent(json!([one, more])), Some(json!([one, more])));
+    // the forge takes neither an empty list, nor null, nor a range of one line
+    assert_eq!(sent(json!([])), None);
+    for start in [Value::Null, json!(40)] {
+        let mut n = one.clone();
+        n["start_line"] = start;
+        assert_eq!(sent(json!([n])), Some(json!([one])));
+    }
+    for bad in [
+        json!({"path": "a", "line": 1}),
+        json!({"path": "a", "line": 0, "body": "x"}),
+        json!({"path": "a", "line": "1", "body": "x"}),
+        json!({"path": "a", "line": 1, "body": "x", "side": "left"}),
+        json!({"path": "a", "line": 1, "body": "x", "in_reply_to": 5}),
+        json!("a:1:x"),
+    ] {
+        let r = review(json!([one, bad]));
+        assert_eq!((r.sent.len(), r.kind()), (0, "bad_request"), "{bad}");
+    }
+    let many = Value::from(vec![one; 101]);
+    assert_eq!(review(many).kind(), "bad_request");
+}
+
+#[test]
+fn an_answer_goes_to_the_start_of_its_conversation() {
+    let f = forge("pr:comment", "");
+    let reply = |comment: Value| {
+        named(
+            &f,
+            "pr.reply",
+            json!({"repo": "org/app", "number": 7, "id": 2452, "body": "done"}),
+            move |what, _| match what {
+                "GET /repos/org/app/pulls/comments/2452" => ok(comment.clone()),
+                _ => ok(json!({"id": 9})),
+            },
+        )
+    };
+    let on = |n: u64, more: Value| json!({"id": 2452, "pull_request_url": format!("https://api.github.com/repos/org/app/pulls/{n}"), "in_reply_to_id": more});
+    for (first, goes_to) in [(Value::Null, 2452), (json!(2451), 2451)] {
+        let r = reply(on(7, first));
+        let want = format!("POST /repos/org/app/pulls/7/comments/{goes_to}/replies");
+        assert_eq!((r.kind(), &r.asked()[1]), ("answered", &want));
+    }
+    for elsewhere in [on(17, Value::Null), on(8, json!(2451)), json!({"id": 2452})] {
+        let r = reply(elsewhere);
+        assert_eq!((r.sent.len(), r.kind()), (1, "not_on_pull"));
+    }
+}
+
+#[test]
+fn only_the_persons_own_comments_of_lines_change() {
+    let f = forge("pr:comment_update, pr:comment_delete", "");
+    let path = "/repos/org/app/pulls/comments/5";
+    for (method, body) in [("PATCH", json!({"body": "x"})), ("DELETE", Value::Null)] {
+        for (author, kind, sent) in [("me", "answered", 3), ("you", "not_own_comment", 2)] {
+            let r = http(&f, method, path, body.clone(), |what, _| match what {
+                "GET /repos/org/app/pulls/comments/5" => ok(
+                    json!({"id": 5, "user": {"login": author}, "pull_request_url": "https://api.github.com/repos/org/app/pulls/7"}),
+                ),
+                "GET /user" => ok(json!({"login": "me"})),
+                _ => ok(json!({"id": 5})),
+            });
+            assert_eq!((r.kind(), r.sent.len()), (kind, sent), "{method} {author}");
+        }
+        let issues = forge("issue:comment_update, issue:comment_delete", "");
+        let r = http(&issues, method, path, body, unasked);
+        assert_eq!(r.kind(), "not_permitted");
+    }
+}
+
+#[test]
+fn runs_are_found_by_the_name_of_a_branch_or_tag() {
+    let f = forge("ci:read", "");
+    let runs = |fields: Value, commit: Canned| {
+        let commit = std::cell::RefCell::new(Some(commit));
+        named(&f, "ci.runs", fields, |what, _| {
+            if what.contains("/commits/") {
+                return commit.borrow_mut().take().unwrap();
+            }
+            ok(json!({"total_count": 0, "workflow_runs": []}))
+        })
+    };
+    let r = runs(
+        json!({"repo": "org/app", "ref": "me/x", "per_page": 5}),
+        Canned(200, None, SHA.into()),
+    );
+    assert_eq!(
+        r.asked(),
+        [
+            "GET /repos/org/app/commits/me%2Fx".to_string(),
+            format!("GET /repos/org/app/actions/runs?per_page=5&head_sha={SHA}")
+        ]
+    );
+    // the whole commit can be larger than any reply that is read
+    assert_eq!(r.sent[0].accept, "application/vnd.github.sha");
+    assert_eq!(r.sent[1].accept, "application/vnd.github+json");
+    // a commit needs no question
+    let r = runs(json!({"repo": "org/app", "ref": SHA}), Canned::default());
+    assert_eq!(
+        r.asked(),
+        [format!("GET /repos/org/app/actions/runs?head_sha={SHA}")]
+    );
+    let none = json!({"message": "No commit found for SHA: v9", "status": "422"}).to_string();
+    let r = runs(
+        json!({"repo": "org/app", "ref": "v9"}),
+        Canned(422, None, none),
+    );
+    assert_eq!((r.sent.len(), r.kind()), (1, "no_ref"));
+    assert!(r.end.unwrap_err().message.contains("v9 in org/app"));
+    let r = runs(
+        json!({"repo": "org/app", "ref": "v9"}),
+        Canned(200, None, "{}".into()),
+    );
+    assert_eq!((r.sent.len(), r.kind()), (1, "forge_reply"));
+    for bad in [
+        json!({"repo": "org/app", "ref": "main/status"}),
+        json!({"repo": "org/app", "ref": "../x"}),
+        json!({"repo": "org/app", "ref": "me/x", "head_sha": SHA}),
+        json!({"repo": "org/app", "ref": "me/x", "branch": "me/x"}),
+    ] {
+        let r = runs(bad, Canned::default());
+        assert_eq!((r.sent.len(), r.kind()), (0, "bad_request"));
+    }
+}
+
+#[test]
+fn archived_items_come_only_when_asked_for() {
+    let f = forge("project:read", "");
+    let list = |archived: Option<&str>| {
+        let mut fields = json!({"board": "orgs/org/projects/3"});
+        if let Some(a) = archived {
+            fields["archived"] = a.into();
+        }
+        named(&f, "project.list", fields, |_, _| {
+            ok(json!({"data": {"owner": {"projectV2": {"id": "PVT_1"}}, "node": {}}}))
+        })
+    };
+    let query = |r: &Ran| r.sent[1].body.as_ref().unwrap()["query"].to_string();
+    let live = list(None);
+    assert!(!query(&live).to_lowercase().contains("archived"));
+    for (mode, states) in [
+        ("only", json!(["ARCHIVED"])),
+        ("include", json!(["ARCHIVED", "NOT_ARCHIVED"])),
+    ] {
+        let r = list(Some(mode));
+        let q = query(&r);
+        for part in [
+            "$archived:[ProjectV2ItemArchivedState!])",
+            "archivedStates:$archived)",
+            "isArchived",
+        ] {
+            assert!(q.contains(part), "{part} {q}");
+        }
+        assert_eq!(
+            r.sent[1].body.as_ref().unwrap()["variables"]["archived"],
+            states
+        );
+    }
+    assert_eq!(list(Some("yes")).kind(), "bad_request");
+}
+
 const TODO: &str = "Intro\n\n## One\n- [ ] build it\n- [x] test it\n\n## Two\n- [ ] build it\n";
 
 #[test]
@@ -1675,7 +1899,7 @@ fn merge_and_delete(rules: &str, edit: impl Fn(&str, &mut Canned)) -> (usize, St
                     "branch",
                     ok(json!({"name": "me/x", "commit": {"sha": SHA}, "protected": false})),
                 ),
-                "DELETE /repos/org/app/git/refs/heads/me/x" => {
+                "DELETE /repos/org/app/git/refs/heads/me%2Fx" => {
                     ("delete", Canned(204, None, String::new()))
                 }
                 w => panic!("{w}"),
@@ -1825,10 +2049,7 @@ fn each_request_names_the_owner_it_is_about() {
     assert_eq!(owners(&r), ["org", "me", "me"]);
     assert!(says(&r).contains("fine-grained token"), "{}", says(&r));
     let r = add("me/tool");
-    assert_eq!(
-        (owners(&r), says(&r)),
-        (vec!["me".into(); 3], String::new())
-    );
+    assert_eq!((owners(&r), says(&r)), (vec!["me".into(); 3], "no".into()));
     let r = named(
         &f,
         "project.archive",
@@ -1993,7 +2214,7 @@ fn a_secret_in_a_task_is_neither_shown_nor_guessed() {
         r.sent.len() == 1 && says.contains("2 items") && says.contains("rotate it"),
         "{says}"
     );
-    for guess in [token, "ghp_a", "rotate ghp_"] {
+    for guess in [token, "ghp_a", "rotate ghp_", "gho_The"] {
         let (r, says) = check(guess);
         assert!(
             r.sent.len() == 1 && says.contains("no item"),
@@ -2056,6 +2277,91 @@ fn an_operation_of_several_steps_keeps_to_what_was_asked() {
     }
 }
 
+/// A program tells a rule's refusal, the forge's and a limit apart by `kind` alone.
+#[test]
+fn every_error_has_a_kind() {
+    let f = forge("pr:read, ci:read, project:read", "");
+    let docs = "https://docs.github.com/rest";
+    let ask = |t: &str, status: u16, more: Option<&str>, body: String| {
+        let r = http(&f, "GET", t, Value::Null, |_, _| {
+            Canned(status, more.map(str::to_string), body.clone())
+        });
+        let v = r.json();
+        assert!(v["message"].is_string(), "{v}");
+        let status = r.end.unwrap().status;
+        (status, v["kind"].as_str().unwrap().to_string(), v)
+    };
+    let pulls = "/repos/org/app/pulls";
+    let checks = "/repos/org/app/commits/main/check-runs";
+    let text = |m: &str| json!({"message": m, "documentation_url": docs}).to_string();
+    for (status, body) in [
+        (404, text("Not Found")),
+        (403, text("Resource not accessible by integration")),
+        (422, text("Validation Failed")),
+        (500, String::new()),
+        (502, "<html>Bad Gateway</html>".into()),
+        (503, "[1]".into()),
+    ] {
+        let (s, kind, v) = ask(pulls, status, None, body);
+        assert_eq!((s, &kind[..]), (status, "forge"), "{v}");
+        assert!(v.get("retry_after").is_none());
+    }
+    let limit = "API rate limit exceeded for user ID 1.";
+    let second = "You have exceeded a secondary rate limit.";
+    for (t, status, more, body, after) in [
+        (pulls, 403, Some("retry 1800"), text(limit), json!(1800)),
+        (pulls, 403, None, text(second), Value::Null),
+        (pulls, 429, Some("retry 60"), String::new(), json!(60)),
+        (pulls, 403, Some("retry 5"), text("Slow down"), json!(5)),
+        // not what a kind of token cannot do
+        (checks, 403, Some("retry 60"), text(second), json!(60)),
+    ] {
+        let (s, kind, v) = ask(t, status, more, body);
+        assert_eq!(
+            (s, &kind[..], &v["retry_after"]),
+            (429, "rate_limited", &after),
+            "{v}"
+        );
+        assert!(!v.to_string().contains("fine-grained"));
+    }
+    let r = named(
+        &f,
+        "project.list",
+        json!({"board": "orgs/org/projects/3"}),
+        |_, _| {
+            let e = json!({"errors": [{"type": "RATE_LIMITED", "message": limit}]});
+            Canned(200, Some("retry 9".into()), e.to_string())
+        },
+    );
+    let v = r.json();
+    assert_eq!(
+        (&v["kind"], &v["message"]),
+        (&json!("rate_limited"), &json!(limit))
+    );
+    assert_eq!((r.end.unwrap().status, &v["retry_after"]), (429, &json!(9)));
+    // signing in again would not help here
+    let app = "Although you appear to have the correct authorization credentials, the `org` organization has enabled OAuth App access restrictions, meaning that data access to third-parties is limited.";
+    for (status, body) in [
+        (403, text(app)),
+        (
+            200,
+            json!({"errors": [{"type": "FORBIDDEN", "message": app}]}).to_string(),
+        ),
+    ] {
+        let board = json!({"board": "orgs/org/projects/3"});
+        let r = named(&f, "project.list", board, |_, _| {
+            Canned(status, None, body.clone())
+        });
+        assert_eq!(r.kind(), "app_not_approved");
+        assert!(
+            r.end
+                .unwrap_err()
+                .message
+                .contains("an owner of the organization")
+        );
+    }
+}
+
 /// Of a limit nobody is to read that an item is on another board.
 #[test]
 fn an_error_of_the_forge_is_not_taken_for_its_answer() {
@@ -2078,11 +2384,11 @@ fn an_error_of_the_forge_is_not_taken_for_its_answer() {
             assert_eq!((r.kind(), r.writing.contains(&true)), (want, false), "{op}");
             if want == "answered" {
                 assert!(r.json().to_string().contains("rate limit exceeded"));
-                assert_eq!(r.end.unwrap().status, 422);
+                assert_eq!(r.end.unwrap().status, 429);
             }
         }
     }
     let board = json!({"board": "orgs/org/projects/3"});
     let r = named(&f, "project.list", board, |_, _| ok(limited.clone()));
-    assert_eq!((r.sent.len(), r.end.unwrap().status), (1, 422));
+    assert_eq!((r.sent.len(), r.end.unwrap().status), (1, 429));
 }

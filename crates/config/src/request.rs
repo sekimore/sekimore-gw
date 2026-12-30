@@ -240,10 +240,17 @@ pub fn changes(
             .map(|((line, _), effect)| Change { line, effect })
             .collect()
     };
+    let (mut removed, mut added): (Vec<Change>, Vec<Change>) =
+        (with(removed, of_removed), with(added, of_added));
+    let before = approved.map_or(Ok(Vec::new()), Project::relays)?;
+    let (gone, come) = crate::forges::changes(&before, &requested.relays()?);
+    any |= gone.iter().chain(&come).any(|c| c.effect == Effect::Opens);
+    removed.extend(gone);
+    added.extend(come);
     let mut c = Changes {
         opens: any,
-        removed: with(removed, of_removed),
-        added: with(added, of_added),
+        removed,
+        added,
     };
     let (was, is) = (
         approved.is_some_and(|p| p.git_signing),
@@ -998,5 +1005,35 @@ mod tests {
         );
         assert!(held_back(&p(on), &s(key), "shop").unwrap().is_empty());
         assert!(held_back(&p("{}"), &s("{}"), "shop").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_of_a_forge_is_shown_and_opens() {
+        let doc = |repo: &str| {
+            let y = format!(
+                "allow_domains: [github.com, api.github.com]\nforges: [{{host: github.com, repos: [{repo}]}}]\n"
+            );
+            Project::read(y.as_bytes(), &[]).unwrap()
+        };
+        let none = Settings::read(b"{}").unwrap();
+        let (old, new) = (
+            doc("{name: org/app}"),
+            doc("{name: org/app, permissions: {allow: [pr:read]}}"),
+        );
+        let c = changes(Some(&old), &new, &none, "shop").unwrap();
+        let line = |c: &Change| (c.line.key, c.line.entry.clone(), c.effect);
+        assert!(c.opens && c.removed.is_empty());
+        let want = (
+            "forges",
+            "github.com org/app pr:read".to_string(),
+            Effect::Opens,
+        );
+        assert_eq!(c.added.iter().map(line).collect::<Vec<_>>(), [want]);
+        let c = changes(Some(&new), &old, &none, "shop").unwrap();
+        assert!(!c.opens && c.added.is_empty() && c.removed[0].effect == Effect::Closes);
+        // before the first approval every line is new
+        let c = changes(None, &new, &none, "shop").unwrap();
+        let of_forges = c.added.iter().filter(|c| c.line.key == "forges").count();
+        assert_eq!(of_forges, 3, "{:?}", c.added);
     }
 }
