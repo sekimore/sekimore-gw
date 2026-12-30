@@ -224,7 +224,8 @@ mod tests {
         assert!(sent.elapsed().as_secs() < 10);
         // what fails there fails alone
         let e = zones[0].work(WORK, || panic!("on purpose")).await;
-        assert_eq!(e.map(|()| ()).unwrap_err().kind, "failed");
+        let e: Result<(), Denied> = e;
+        assert_eq!(e.unwrap_err().kind, "failed");
         zones[0].work(WORK, || ()).await.unwrap();
     }
 

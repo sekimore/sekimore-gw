@@ -30,9 +30,11 @@ const REFS: &str = "/org/app.git/info/refs?service=git-receive-pack";
 const PUSH: &str = "/org/app.git/git-receive-pack";
 const PULLS: &str = "/repos/org/app/pulls";
 
+type Say = Box<dyn Fn(&str) -> Option<Response<Body>> + Send + Sync>;
+
 /// A forge that says what `say` gives, and nothing at all where it gives nothing.
 struct Up {
-    say: Box<dyn Fn(&str) -> Option<Response<Body>> + Send + Sync>,
+    say: Say,
     /// `operation host subject owner method target`
     log: Mutex<Vec<String>>,
 }

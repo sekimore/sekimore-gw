@@ -546,7 +546,7 @@ async fn a_push_for_which_there_is_no_room_is_told_to_come_again() {
     w.clone().await;
     for i in 0..12 {
         let text: Vec<u8> = (0..900_000u32)
-            .map(|b| ((b + i).wrapping_mul(2654435761) >> 13) as u8)
+            .map(|b| (b.wrapping_mul(2654435761 - 1000 * i) >> 13) as u8)
             .collect();
         std::fs::write(w.dir.join(format!("work/f{i}")), text).unwrap();
     }
