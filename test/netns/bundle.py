@@ -167,10 +167,13 @@ OK = ["ok"] * 3
 c = Checks("bundle.content")
 ba, bb = bundle("a"), bundle("b")
 files = {f["path"]: base64.b64decode(f["content_base64"]) for f in ba["files"]}
-program = files.pop("sekimore", b"")
+program, licenses = files.pop("sekimore", b""), files.pop("sekimore.licenses.txt", b"")
 files = {k: v.decode() for k, v in files.items()}
-c("keys", {k: v for k, v in ba.items() if k != "files"}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
-c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "services.json": "0444", "sekimore": "0555"})
+c("keys", {k: v for k, v in ba.items() if k not in ("files", "program")}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
+c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "services.json": "0444", "sekimore": "0555", "sekimore.licenses.txt": "0444"})
+c("the program", ba["program"], {"path": "sekimore", "arch": sh("dpkg", "--print-architecture").stdout.strip(), "version": sh("sekimore-gw", "--version").stdout.split()[-1]})
+c("its licences", [t in licenses.decode() for t in ("Apache License", "GNU LESSER GENERAL PUBLIC LICENSE", "rustls")], [True] * 3)
+c("nothing of who built it", [p for p in (b"/home/", b"/root/.cargo", b"/.cargo/") if p in program or p in open(os.path.realpath("/usr/bin/sekimore-gw"), "rb").read()], [])
 c("the gateway", json.loads(files["services.json"]), {"format": 1, "gateway": GW["a"], "services": []})
 c("the CA", files["ca.crt"], sh("sekimore-gw", "ca", "a").stdout)
 c("no private key", "PRIVATE" in json.dumps(files), False)
@@ -178,11 +181,11 @@ c("each tenant its own", ba["files"][0] != bb["files"][0], True)
 c("no such tenant, method", (api("GET", "/v1/tenants/x/bundle")[0], api("PUT", "/v1/tenants/a/bundle", {})[0]), (404, 405))
 p = sh("sekimore-gw", "bundle", "a", D + "/out")
 c("the CLI", (p.returncode, p.stdout, p.stderr, {n: open(D + "/out/" + n, "rb").read() for n in os.listdir(D + "/out")}),
-  (0, "", "", {**{k: v.encode() for k, v in files.items()}, "sekimore": program}))
+  (0, "", "", {**{k: v.encode() for k, v in files.items()}, "sekimore": program, "sekimore.licenses.txt": licenses}))
 p = sh("sekimore-gw", "bundle", "a", D + "/out")
 c("not over what is there", (p.returncode, p.stderr.count("\n")), (1, 1))
 c("the CLI, --json", json.loads(sh("sekimore-gw", "bundle", "a", "--json").stdout), ba)
-c.done("three files and no variable; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
+c.done("four files and no variable, the program for this processor with its version and licences; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
 
 # --- bundle.clients
 c = Checks("bundle.clients")

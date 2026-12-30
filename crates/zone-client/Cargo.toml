@@ -28,6 +28,11 @@ tokio-rustls.workspace = true
 [dev-dependencies]
 base64.workspace = true
 sekimore-gw-egress.workspace = true
+sekimore-gw-forge.workspace = true
+sekimore-gw-forge-http.workspace = true
+sekimore-gw-handler.workspace = true
+serde_yaml_ng.workspace = true
+tokio = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true
