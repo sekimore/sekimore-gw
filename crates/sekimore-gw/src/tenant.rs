@@ -285,7 +285,14 @@ impl Runtime {
             }
             Plan::Resolve(req, name) => {
                 let up = self.resolve(&name).await;
-                let (reply, ips, why) = answer::finish(&req, up, &self.filter());
+                // the rules may have changed while the upstream was asked
+                let rules = self.rules();
+                let (reply, ips, why) = if rules.set.resolves(&name) {
+                    answer::finish(&req, up, &self.filter())
+                } else {
+                    let r = wire::reply(&req, wire::NXDOMAIN, &[]);
+                    (r, Vec::new(), "no longer allowed")
+                };
                 // only names judged by address need remembering
                 if !ips.is_empty() && rules.set.is_tcp_name(&name) {
                     self.cache().record_given(
