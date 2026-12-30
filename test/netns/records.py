@@ -186,7 +186,7 @@ c("ops", [pick(r, "event", "tenant", "ok", "code") for r in ops[1:]],
    ("create", None, False, 400), ("delete", "a", False, 400)])
 c("rules", pick(ops[3], "instance", "revision", "project", "trusted"), (inst, 1, "shop", False))
 c("why", [r["error"] for r in ops if not r.get("ok", True)],
-  ["config refused", "tenant a has revision 1 in force, not 99; nothing applied", "refused", "body refused"])
+  ["config refused", "tenant a: the token is not its present one; nothing applied", "refused", "body refused"])
 c("documents on disk", subprocess.run("grep -rlaE 'marker-7f3a|unknown-7f3a' " + DIR, shell=True, capture_output=True, text=True).stdout, "")
 c("b stays readable", (streams()["tenant/b/dns"]["live"], [r["event"] for r in every("tenant/b/dns")]), (False, ["start", "start"]))
 c.done("created, rules applied and refused, stopped, deleted: each with code, instance and revision; of a refused document only that it was refused")

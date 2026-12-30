@@ -552,7 +552,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     if rt.token().as_deref() != Some(r.token.as_str()) {
         return refuse(
             409,
-            format!("tenant {name} has another token by now than the one named; nothing applied"),
+            format!("tenant {name}: the token is not its present one; nothing applied"),
         );
     }
     let (keys, tenant) = (state.approval_keys(), rt.cfg.clone());

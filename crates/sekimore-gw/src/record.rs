@@ -654,8 +654,8 @@ mod tests {
             (400, "hunter2: x", "refused"),
             (
                 409,
-                "tenant a has revision 2 in force",
-                "tenant a has revision 2 in force",
+                "tenant a: the token is not its present one",
+                "tenant a: the token is not its present one",
             ),
         ] {
             assert_eq!(reason(code, why), want);
