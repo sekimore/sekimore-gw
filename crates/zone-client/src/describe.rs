@@ -289,6 +289,12 @@ fn value(a: &Arg, name: &str, given: &mut Args) -> Result<Option<Value>, Fail> {
         }
         "list" => {
             let all = given.all(name)?;
+            if all.iter().any(|t| t.trim().is_empty()) {
+                return fail(
+                    USAGE,
+                    format!("--{name} is empty: give it a value or leave it out"),
+                );
+            }
             return Ok((!all.is_empty()).then(|| json!(all)));
         }
         "map" => {
@@ -392,6 +398,11 @@ mod tests {
         for (line, why) in [
             (&["note", "add"][..], "--text is missing"),
             (&["note", "add", "--text"], "--text needs a value"),
+            (&["note", "add", "--text="], "--text is empty"),
+            (
+                &["note", "add", "--text=a", "--due-day="],
+                "--due-day is empty",
+            ),
             (
                 &["note", "add", "--text=a", "--text=b"],
                 "--text is given twice",
@@ -441,6 +452,9 @@ mod tests {
             (None, Some("canvas".into()), Some("video".into()))
         );
         assert_eq!(d.commands.len(), 4);
+        let slow = json!({"protocol": 1, "commands": [{"name": "a", "permission": "x:read", "timeout_s": 300}]});
+        let slow = Description::read("x", &slow).unwrap().commands[0].way();
+        assert_eq!((slow.takes, slow.writes), (Some(300), false));
         assert_eq!(d.about, "Notes\\u{1b}[2J");
         assert_eq!(
             d.commands.iter().map(|c| c.reads).collect::<Vec<_>>(),

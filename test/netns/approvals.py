@@ -37,9 +37,18 @@ def narrow(z):
     return r
 
 
+def reloads():
+    """How many the service has ended, as it says in its log."""
+    return sum(l.startswith(("reloaded ", "reload refused")) for l in open(LOG, errors="replace"))
+
+
 def hup():
+    n = reloads()
     gw.send_signal(signal.SIGHUP)
-    time.sleep(0.5)
+    for _ in range(1000):
+        if reloads() > n:
+            break
+        time.sleep(0.01)
     return api("GET", "/v1/status")[1]
 
 
@@ -268,8 +277,8 @@ config("managed", keys=[OTHER.public])
 c("mended", (hup()["state"], api("GET", "/v1/status")[1]["approval_keys"]), ("running", [OTHER.public]))
 # taken out while an apply it signed is being read
 late = []
-SLOW = WIDE + "\nports:\n" + "".join(" %s%d.5\n" % ("? " * 50, i) for i in range(2300))  # some 0.2 s to read
-for i in range(12):
+SLOW = WIDE + "\nports:\n" + "".join(" %s%d.5\n" % ("? " * 50, i) for i in range(390))  # some 0.02 s to read
+for i in range(16):
     config("managed", keys=[KEY.public, OTHER.public])
     hup()
     c("narrow, the new key", put("a", signed("a", rules(NARROW, **now("a")), key=OTHER))[0], 200)
@@ -280,7 +289,7 @@ for i in range(12):
     t = threading.Thread(target=lambda: answer.append(put("a", body)[0]))
     config("managed", keys=[OTHER.public])
     t.start()
-    time.sleep(0.005 * i)
+    time.sleep(0.001 * i)
     gw.send_signal(signal.SIGHUP)
     while KEY.public in api("GET", "/v1/status")[1]["approval_keys"]:
         time.sleep(0.001)
@@ -295,6 +304,8 @@ for i in range(12):
         c("answered after the key was gone", code, 403)
         held(c, "answered after the key was gone")
 c("some were (%d)" % len(late), len(late), lambda n: n >= 3)
+# the last one can have been in time
+c("narrow again", put("a", signed("a", rules(NARROW, **now("a")), key=OTHER))[0], 200)
 # a key that is nobody's cannot be told from one of which the owner is not here: the refusal says where to look
 config("managed", keys=["ed25519:" + b64(bytes([2]) + bytes(31))])
 c("a point that is none", hup()["state"], "running")

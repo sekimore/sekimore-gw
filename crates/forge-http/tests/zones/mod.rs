@@ -50,7 +50,7 @@ pub const PULLS: &str = "/repos/org/app/pulls";
 pub const MIB: usize = 1 << 20;
 
 /// Says the same to everything, and sends the client on for a log.
-struct Up(Bytes);
+pub struct Up(pub Bytes);
 
 impl Upstream for Up {
     fn send(&self, r: Outgoing) -> Sending<'_> {

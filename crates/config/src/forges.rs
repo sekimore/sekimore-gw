@@ -109,7 +109,8 @@ impl Zones {
             Beside::Below(h) => self.open(&format!("?.{h}")),
             Beside::Zone(i, hosts) => {
                 let set = self.sets.get(*i);
-                set.is_some_and(|(s, _)| hosts.iter().any(|h| s.allows_name(h)))
+                let open = |s: &RuleSet, h: &str| s.allows_name(h) || s.allows_tcp(h, 22);
+                set.is_some_and(|(s, _)| hosts.iter().any(|h| open(s, h)))
             }
         }
     }

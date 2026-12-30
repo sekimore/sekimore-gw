@@ -613,6 +613,10 @@ impl PackReader {
             + self.kept
             + self.plain.values().next().map_or(0, |_| self.plain_kept)
             + self.waiting
+            + match &self.state {
+                State::Inflating(cur) => cur.body.capacity(),
+                _ => 0,
+            }
     }
 
     fn end(&mut self, cur: Current) -> Result<(), PackError> {

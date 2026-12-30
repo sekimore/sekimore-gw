@@ -542,7 +542,6 @@ async fn reload(state: &Arc<State>) {
     let new = match new {
         Ok(c) => c,
         Err(e) => {
-            warning!("reload refused, configuration unchanged: {e}");
             // the reason can quote the file: it is in the status
             state.records.manage().push(
                 Kind::Refused,
@@ -550,7 +549,9 @@ async fn reload(state: &Arc<State>) {
                 || json!({"ok": false, "error": "configuration refused"}),
             );
             *state.last_reload.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some((now_unix(), Err(e)));
+                Some((now_unix(), Err(e.clone())));
+            // last, as the line of a reload that is done: the status is that of this one
+            warning!("reload refused, configuration unchanged: {e}");
             return;
         }
     };

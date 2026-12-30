@@ -53,6 +53,8 @@ use tokio::time::{Instant, timeout};
 use crate::log::{info, warning};
 use crate::tenant::{InForce, Runtime, pause};
 
+/// A program that only repeats would have the person asked again and again.
+const ASK: &str = "Perhaps the person said no: ask them before you try again";
 const NONE: &str = "the host has opened no stream to the agent";
 /// Connections of a tenant to the port that are served at once.
 const CONNECTIONS: usize = 16;
@@ -347,7 +349,7 @@ impl Limits {
             return Ok(());
         }
         Err(format!(
-            "a pause after the agent on the host declined or did not answer: try again in {} seconds",
+            "a pause of {} seconds more after the agent on the host declined or did not answer. {ASK}",
             left.as_millis().div_ceil(1000)
         ))
     }
@@ -506,6 +508,7 @@ impl Runtime {
     ) -> Result<Answer, String> {
         let answer = self.shared().signer.exchange(&filter, r).await;
         let now = Instant::now();
+        let maybe_person = matches!(answer, Err(Failure::Asked(_)));
         let answer = match answer {
             Err(Failure::NotAsked) => {
                 return Err(NONE.into());
@@ -545,7 +548,11 @@ impl Runtime {
             }
             Err(why) => Ok(Answer {
                 message: REFUSAL.to_vec(),
-                why,
+                why: if maybe_person {
+                    format!("{why}. {ASK}")
+                } else {
+                    why
+                },
             }),
         }
     }
