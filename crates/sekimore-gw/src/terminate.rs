@@ -19,7 +19,10 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri, Version, client, server};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sekimore_gw_core::HandlerKind;
-use sekimore_gw_handler::{self as handler, Body, BoxError, Forward, Refusal, Verdict, full};
+use sekimore_gw_handler::{
+    self as handler, Body, BoxError, Forward, Outgoing, Refusal, Secret, SendError, Sending,
+    Upstream, Verdict, full,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -188,7 +191,8 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         shared: &Arc<Shared>,
     ) -> Result<Response<Body>, Stop> {
         let name = self.to.name;
-        let checked = handler::target::check(&r, name);
+        let handler = handler::of(self.to.handler);
+        let checked = handler::target::check(&r, name, handler.reads_escaped_slashes());
         end_to_end(r.headers_mut());
         let r = r.map(|body| {
             let shared = shared.clone();
@@ -199,10 +203,16 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             .boxed_unsync()
         });
         checked.map_err(Stop::Refused)?;
-        let judged = handler::of(self.to.handler).judge(r).await;
+        let judged = handler.judge(r, &NoUpstream).await;
         let Forward { operation, request } = match judged {
             Verdict::Refuse(why) => return Err(Stop::Refused(why)),
             Verdict::Forward(f) => f,
+            Verdict::Answer(a) => {
+                self.log(&format!("answer operation={}", a.operation));
+                let mut response = a.response;
+                end_to_end(response.headers_mut());
+                return Ok(response);
+            }
         };
         let request = upstream_request(name, request, shared).map_err(Stop::Failed)?;
         let head = *request.method() == Method::HEAD;
@@ -249,6 +259,20 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             }
             .boxed_unsync()
         }))
+    }
+}
+
+/// Until requests of a handler's own are supported.
+struct NoUpstream;
+
+impl Upstream for NoUpstream {
+    fn send(&self, _: Outgoing) -> Sending<'_> {
+        let why = "requests of a handler's own are not supported in this version";
+        Box::pin(std::future::ready(Err(SendError::Failed(why.into()))))
+    }
+
+    fn credential(&self) -> Option<Arc<Secret>> {
+        None
     }
 }
 
