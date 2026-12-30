@@ -8,6 +8,16 @@ pub const MAX_HEAD: usize = 8 * 1024;
 /// Three rule documents at their largest, as base64, with room for the rest.
 pub const MAX_BODY: usize = 1536 * 1024;
 
+/// A request of which the body is still to come.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Head {
+    pub method: String,
+    pub path: String,
+    length: usize,
+    /// What came of the body with the head
+    body: Vec<u8>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
@@ -61,7 +71,7 @@ fn parse_head(head: &[u8]) -> Result<(String, String, usize), Error> {
     Ok((method.into(), path.into(), length))
 }
 
-pub async fn read(s: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> {
+pub async fn read_head(s: &mut (impl AsyncRead + Unpin)) -> Result<Head, Error> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let end = loop {
@@ -80,20 +90,36 @@ pub async fn read(s: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> {
         }
     };
     let (method, path, length) = parse_head(buf.get(..end).unwrap_or_default())?;
-    let mut body = buf.split_off(end + 4);
+    let body = buf.split_off(end + 4);
     if body.len() > length {
         return Err(Error::Bad(400, "more than one request, or a longer body"));
     }
-    let have = body.len();
-    body.resize(length, 0);
-    s.read_exact(body.get_mut(have..).unwrap_or_default())
-        .await
-        .map_err(|_| Error::Closed)?;
-    Ok(Request { method, path, body })
+    Ok(Head {
+        method,
+        path,
+        length,
+        body,
+    })
+}
+
+impl Head {
+    pub async fn read_body(self, s: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> {
+        let mut body = self.body;
+        let have = body.len();
+        body.resize(self.length, 0);
+        s.read_exact(body.get_mut(have..).unwrap_or_default())
+            .await
+            .map_err(|_| Error::Closed)?;
+        Ok(Request {
+            method: self.method,
+            path: self.path,
+            body,
+        })
+    }
 }
 
 pub async fn respond(
-    s: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    s: &mut (impl AsyncWrite + Unpin),
     code: u16,
     body: &Value,
 ) -> std::io::Result<()> {
@@ -109,6 +135,7 @@ pub async fn respond(
         413 => "Content Too Large",
         422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let b = body.to_string();
@@ -117,14 +144,17 @@ pub async fn respond(
         b.len()
     );
     s.write_all(msg.as_bytes()).await?;
-    s.shutdown().await?;
-    // closing with bytes unread would take the response away from a client still sending
+    s.shutdown().await
+}
+
+/// After the response, for a moment: closing with bytes unread would take the response away from
+/// a client still sending.
+pub async fn drain(s: &mut (impl AsyncRead + Unpin)) {
     let mut sink = [0u8; 4096];
     let _ = timeout(Duration::from_secs(1), async {
         while matches!(s.read(&mut sink).await, Ok(n) if n > 0) {}
     })
     .await;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -133,7 +163,8 @@ mod tests {
     use super::*;
 
     async fn r(b: &[u8]) -> Result<Request, Error> {
-        read(&mut &b[..]).await
+        let mut b = b;
+        read_head(&mut b).await?.read_body(&mut b).await
     }
 
     async fn code(b: &str) -> u16 {

@@ -87,7 +87,8 @@ GET /v1/tenants
 - `leftovers` are namespaces an earlier run left. Create the tenant again, or delete it with
   `{"instance": null}`.
 - A refusal is `{"error": "<one line, plain ASCII>"}`: 400 for a request that is not well
-  formed, 404 for no such tenant, 409 as above, 422 for a document that is refused.
+  formed, 404 for no such tenant, 409 as above, 422 for a document that is refused, 503 for a
+  check when eight are under way (send it again later; the other requests do not wait for checks).
 
 `config_base64` is the approved copy of the project's `config.yml`:
 
@@ -116,8 +117,8 @@ projects:
 - A document that does not read, or has a key the gateway cannot enforce, changes nothing.
   `caller_keys` names the top-level keys the caller reads itself.
 - A document has at most 256 KiB, 2000 entries and 250 of `[` and `{`, also counted in comments
-  and quotes; YAML anchors, aliases and directives are refused. The costliest document within
-  that takes about 0.1 s and 60 MB to read. `gateway.yml` has the same limits, with 1 MiB and
+  and quotes; YAML anchors, aliases and directives are refused. The costliest document found within
+  that takes about 0.2 s and 100 MB to read. `gateway.yml` has the same limits, with 1 MiB and
   1000 brackets.
 - Rules replace the ones before them at once. Open connections the new rules still allow stay;
   the others are closed.
@@ -138,15 +139,22 @@ POST /v1/requests:check
              "removed": []},
  "over_ceiling": [{"key": "allow_domains", "entry": ".example.com", "whole": false,
                    "by": ["gist.example.com"], "by_count": 1}],
+ "held_back": [{"key": "trusted.add", "entry": "status.example", "whole": true,
+                "by": ["status.example"], "by_count": 1}],
  "approved_error": null}
 ```
 
 - It reads with the reader that applies: `ok` is whether the document would be applied, `errors`
-  why not. `changes` and `over_ceiling` are `null` when there is nothing to compare.
+  why not. `changes`, `over_ceiling` and `held_back` are `null` when there is nothing to compare.
 - `effect` is what a changed line does to what is enforced, with the ceiling and the person's
   settings for `project`: `opens`, `closes` or `none`. Removing a line can open (one of
   `trusted.remove`), and can do nothing (a wildcard covers it). `changes.opens` is whether
   anything at all would pass that is refused now, in either zone. `ok` does not say so.
+- `over_ceiling` and `held_back` are about every entry of the document, changed or not. `whole`:
+  nothing of the entry is left; otherwise a part of its wildcard is cut.
+- `held_back` are the entries that do nothing, or less than they say, in the trusted zone because
+  the person's own settings remove them there (`by`). They start to work when the person drops
+  that removal, without another approval: show them to who approves.
 - `others_keys` are the top-level keys that are not the gateway's. Show `shown`, compare `key`:
   that one is as written and can hold anything. `callers` is whether `caller_keys` has it.
   Everything else in the answer is plain ASCII and safe to show.

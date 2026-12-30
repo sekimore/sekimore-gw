@@ -375,6 +375,13 @@ c("a change", (said(r), [(x["entry"], x["whole"]) for x in r["over_ceiling"]]),
 HIDES = "allow_domains: [.wild.example]\ntrusted: {remove: [y.wild.example]}"
 r = check("allow_domains: [.wild.example]", HIDES)[1]
 c("less in the file, more in effect", (r["ok"], said(r)), (True, (True, ["-trusted.remove y.wild.example opens"])))
+KEEPS = "projects: {shop: {trusted: {remove: [later.example, y.wild.example]}}}"
+r = check("trusted: {add: [later.example, .wild.example, b-only.example]}", "{}", KEEPS)[1]
+c("held back by the person", (said(r), r["held_back"]),
+  ((True, ["+trusted.add later.example none", "+trusted.add .wild.example opens", "+trusted.add b-only.example opens"]),
+   [{"key": "trusted.add", "entry": "later.example", "whole": True, "by": ["later.example"], "by_count": 1},
+    {"key": "trusted.add", "entry": ".wild.example", "whole": False, "by": ["y.wild.example"], "by_count": 1}]))
+c("nothing held back", (check(PROJECT, settings=OWN, **own)[1]["held_back"], check("[", settings=KEEPS)[1]["held_back"]), ([], None))
 r = check("allow_domains: [.wild.example]", "allow_domains: [.wild.example, x.wild.example]")[1]
 c("less in the file, the same in effect", said(r), (False, ["-allow_domains x.wild.example none"]))
 r = check(PROJECT + '"\\u202Enope": 1\n', PROJECT, OWN, **own)[1]
@@ -390,6 +397,46 @@ c("three documents at the limit", (len(full), check(full, full, full)[1].get("ok
 c("one byte more", check(full + "\n", full, full)[1].get("ok"), False)
 c("nothing changed", ({k: v["applied"] for k, v in tenants().items()}, dns("a", "denied.example")), (row0, NX))
 c.done("a first request: every entry new, with what it opens, .wild.example cut in part by y.wild.example; layout, case and the caller's own keys are no change; an entry the ceiling cuts opens nothing; dropping an entry of trusted.remove: opens; dropping one a wildcard covers: none; an unknown key, U+202E in it: not ok, escaped in the error and in the form to show; the rules in force stay")
+
+# --- many checks at once leave room for an apply and a stop
+c = Checks("api.check.busy")
+
+
+class Slow:
+    """A check of which the last byte arrives at `end`."""
+
+    def __init__(self):
+        body = json.dumps({"config_base64": b64("{}"), "settings_base64": b64("{}"), "project": "shop"}).encode()
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(SOCK)
+        self.s.sendall(b"POST /v1/requests:check HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-1])
+
+    def answered(self):
+        self.s.settimeout(2)
+        try:
+            return int(self.s.recv(9999).split()[1])
+        except socket.timeout:
+            return None
+
+    def end(self):
+        self.s.sendall(b"}")
+        return self.answered()
+
+
+t0 = time.time()
+slow = [Slow() for _ in range(40)]
+c("apply, stop and start meanwhile", (apply("a", PROJECT, OWN, caller_keys=["ports"])[0], stop("c")[0], create("c")[0]), (200, 200, 201))
+took = time.time() - t0
+c("at once", took, lambda t: t < 0.7)
+early = parallel([x.answered for x in slow])
+c("beyond the places", (early.count(503), early.count(None)), (32, 8))
+more = check("{}")
+c("one more", (more[0], more[1].get("error")), (503, "too many checks at once"))
+c("those with a place", [x.end() for x, e in zip(slow, early) if e is None], [200] * 8)
+for x in slow:
+    x.s.close()
+c("room again", check("{}")[0], 200)
+c.done("40 checks that send their last byte late: 32 answered 503 before that, 8 answered 200 after it; an apply, a stop and a create in the meantime took %.2f s together" % took)
 
 c = Checks("api.rules.ceiling")
 in_wild = [(dns(z, "y.wild.example"), tls(z, "y.wild.example"), probe(z, "http", GOOD, "80", "--host", "y.wild.example")) for z in "ab"]
@@ -590,7 +637,8 @@ c = Checks("api.rules.costly")
 apply("b", "allow_domains: [allowed.example]")
 size = 256 * 1024
 costly = [WIDE + "\nports: " + "[" * 90 + "a," * ((size - 300) // 2) + "]" * 90, WIDE + "\nports:\n" + "- ? \n" * ((size - 100) // 5),
-          "ports: " + "[" * 240 + "a," * ((size - 300) // 2), "a: " + "[" * 260000, "a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000)]
+          "ports: " + "[" * 240 + "a," * ((size - 300) // 2), "a: " + "[" * 260000, "a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000),
+          WIDE + "\nports:\n" + "".join(" %d.5:\n" % i for i in range(27000)), WIDE + "\nports:\n" + "".join(" ? - %d.5\n" % i for i in range(20000))]
 busy, codes, checks = [True], [], []
 
 
@@ -621,7 +669,7 @@ c("slowest of b", max(waits), lambda t: t < 1)
 c("theirs were read", (codes.count(200) > 0, codes.count(422) > 0, set(codes) <= {200, 409, 422}), (True, True, True))
 c("checks", set(checks), {200})
 c("memory at most, MiB", rss, lambda m: m < 600)
-c.done("20 callers applying the costliest documents to a and c, or checking them, without a pause (%d applies, %d checks answered): b's DNS answers every time, a question and an apply of b together take at most %.2f s; the service's memory stayed under %d MiB" % (len(codes), len(checks), max(waits), rss))
+c.done("%d callers applying the costliest documents to a and c, or checking them, without a pause (%d applies, %d checks answered): b's DNS answers every time, a question and an apply of b together take at most %.2f s; the service's memory stayed under %d MiB" % (len(feeders), len(codes), len(checks), max(waits), rss))
 
 # --- a refused address added by a reload
 c = Checks("api.deny.reload")
