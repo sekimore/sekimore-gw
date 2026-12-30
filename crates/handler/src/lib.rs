@@ -12,6 +12,9 @@
 //!   therefore hold back the last piece until it has seen everything it judges.
 //! - The host is not the handler's to choose: the request goes to the name the client connected
 //!   to, whatever URI and `Host` the handler returns.
+//! - A handler that has to know more, or has to do more than one request, sends its own through
+//!   `Upstream` and may write the answer itself. It never sees a credential on its way: it says
+//!   that a request is to have one, and the gateway adds it if the rules tie it to that host.
 //! - `operation` and `why` are recorded. They name what was asked for in the words of the
 //!   rules (`git-fetch`), never a path, a query, a header or a part of a body.
 
@@ -22,6 +25,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -40,12 +44,80 @@ pub type Judging<'a> = Pin<Box<dyn Future<Output = Verdict> + Send + 'a>>;
 pub trait Handler: Send + Sync {
     /// Judges one request. It has passed `target::check`. Dropped when the client goes away or
     /// the rules change.
-    fn judge(&self, request: Request<Body>) -> Judging<'_>;
+    fn judge<'a>(&'a self, request: Request<Body>, up: Arc<dyn Upstream>) -> Judging<'a>;
+
+    /// Whether it takes a path apart before it undoes the escapes. `target::check` then lets an
+    /// encoded `/` pass, as APIs have it for a `/` in a name.
+    fn reads_escaped_slashes(&self) -> bool {
+        false
+    }
 }
+
+/// Requests of the gateway's own, made in the course of judging one. Several can be open at once.
+pub trait Upstream: Send + Sync {
+    /// Sends and gives the response, whose body comes as a stream. A redirect is a response like
+    /// any other. If the body of the request ends with an error, or this is dropped, the request
+    /// stays without its end.
+    fn send(&self, r: Outgoing) -> Sending<'_>;
+
+    /// Masks the credentials in a text the handler wrote. A response of `send` is masked already.
+    fn mask(&self, text: &mut Vec<u8>);
+}
+
+pub type Sending<'a> = Pin<Box<dyn Future<Output = Result<Response<Body>, SendError>> + Send + 'a>>;
+
+pub struct Outgoing {
+    /// For the record, as in `Forward`
+    pub operation: Cow<'static, str>,
+    /// A name in the tenant's rules: in `allow_domains`, or named by the rule the handler is for.
+    /// With a credential, one the rules tie that credential to.
+    pub host: String,
+    pub auth: Auth,
+    /// Of its URI only the path and query count
+    pub request: Request<Body>,
+}
+
+/// How the gateway writes the credential into `Authorization`.
+/// `secret` is its name in the rules: a handler never has the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Auth {
+    None,
+    Bearer {
+        secret: Arc<str>,
+    },
+    Basic {
+        user: &'static str,
+        secret: Arc<str>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// Nothing was sent: there is no such credential, or it is not for this host
+    NoCredential(String),
+    Failed(String),
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (SendError::NoCredential(why) | SendError::Failed(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl std::error::Error for SendError {}
 
 pub enum Verdict {
     Refuse(Refusal),
     Forward(Forward),
+    Answer(Answer),
+}
+
+/// The handler has done what was asked for, and this is what the client gets.
+pub struct Answer {
+    /// For the record, as in `Forward`
+    pub operation: Cow<'static, str>,
+    pub response: Response<Body>,
 }
 
 /// What goes upstream.

@@ -1,0 +1,242 @@
+//! The forge's API: each call is an [`Exchange`], whose steps are sent from here.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, LINK, LOCATION};
+use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use sekimore_gw_forge::Denied;
+use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step};
+use sekimore_gw_forge::permission::Permission;
+use sekimore_gw_forge::relay::Relay;
+use sekimore_gw_forge::rules::{Mode, Signing};
+use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
+use serde_json::{Map, Value, json};
+
+use crate::{Ask, collect, request, response, sign_in, status, status_of};
+
+/// What the zone sends in one call.
+const MAX_BODY: usize = 1 << 20;
+/// A reply of the forge or a log. It is searched for credentials as a whole.
+const MAX_REPLY: usize = 64 << 20;
+/// For all steps of one call.
+const MAX_TIME: Duration = Duration::from_secs(120);
+const OWN: &str = "/sekimore/v1/operations";
+const JSON: &str = "application/json";
+
+/// The body tells a program what was wrong as the forge's own errors do.
+fn no(status: StatusCode, kind: &str, message: &str) -> Refusal {
+    // the message can hold what the zone wrote, which is not for the record
+    let mut r = Refusal::new(status, kind);
+    let body = json!({"message": format!("sekimore-gw: {message}"), "kind": kind});
+    *r.response.body_mut() = body.to_string().into();
+    let json = HeaderValue::from_static(JSON);
+    r.response.headers_mut().insert(CONTENT_TYPE, json);
+    r
+}
+
+fn denied(d: Denied) -> Refusal {
+    no(status(&d), d.kind, &d.message)
+}
+
+fn failed(ask: &Ask, e: &SendError) -> Refusal {
+    match e {
+        SendError::NoCredential(_) => no(status_of(e), "no_credential", &sign_in(&ask.relay)),
+        SendError::Failed(why) => no(status_of(e), "failed", why),
+    }
+}
+
+pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
+    let writing = AtomicBool::new(false);
+    let slow = |_| {
+        let s = StatusCode::GATEWAY_TIMEOUT;
+        lost(&writing, no(s, "failed", "the forge takes too long"))
+    };
+    // a call holds its request and the forge's reply in memory
+    let one = async {
+        let _turn = ask.turns.calls.acquire().await;
+        call(ask, r, &writing).await
+    };
+    tokio::time::timeout(MAX_TIME, one).await.map_err(slow)?
+}
+
+/// A failure on the way, or that nobody knows what became of a change.
+fn lost(writing: &AtomicBool, r: Refusal) -> Refusal {
+    if writing.load(Ordering::Relaxed) {
+        let why = format!("no answer of the forge came back. {}", forge::MAYBE_DONE);
+        return no(r.response.status(), "maybe_done", &why);
+    }
+    r
+}
+
+async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdict, Refusal> {
+    if r.headers().contains_key(CONTENT_ENCODING) {
+        let s = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        return Err(no(s, "bad_request", "an encoded body is not read"));
+    }
+    let (head, body) = r.into_parts();
+    let bad = |why: String| {
+        no(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            &format!("the body: {why}"),
+        )
+    };
+    let body = collect(body, MAX_BODY).await.map_err(bad)?;
+    let (method, path) = (head.method.as_str(), head.uri.path());
+    let rules = &ask.relay.forge;
+    let started = if path == OWN && head.method == Method::GET {
+        let all: Vec<Value> = forge::operations().iter().map(describe).collect();
+        let body = json!({"operations": all, "rules": rules_of(&ask.relay)}).to_string();
+        return Ok(answer("operations", StatusCode::OK, JSON, body.into()));
+    } else if let Some(name) = path.strip_prefix(OWN).and_then(|p| p.strip_prefix('/')) {
+        if head.method != Method::POST {
+            return Err(no(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "bad_request",
+                "an operation is a POST",
+            ));
+        }
+        let fields: Map<String, Value> =
+            serde_json::from_slice(&body).map_err(|_| bad("it is not a JSON object".into()))?;
+        Exchange::named(rules, name, &fields)
+    } else {
+        let target = head.uri.path_and_query().map_or("/", |p| p.as_str());
+        Exchange::http(rules, method, target, &body)
+    };
+    let (mut exchange, mut step) = started.map_err(denied)?;
+    let operation = exchange.operation();
+    // the credential itself is masked by `send`
+    let redactor = Redactor::default();
+    loop {
+        let reply = match step {
+            Step::Send(q) => {
+                writing.store(exchange.is_writing(), Ordering::Relaxed);
+                send(ask, operation, q).await
+            }
+            Step::Fetch(f) => {
+                if !ask.relay.log_hosts.allows_normalized(&f.host) {
+                    let why = format!(
+                        "the forge keeps this at {}, which is not in log_hosts of the approved rules",
+                        f.host
+                    );
+                    return Err(no(StatusCode::FORBIDDEN, "host_not_allowed", &why));
+                }
+                let q = request(
+                    Method::GET,
+                    &f.target,
+                    &[(ACCEPT, "*/*")],
+                    full(Bytes::new()),
+                )?;
+                ask.send(operation, &f.host, Auth::None, q).await
+            }
+            Step::Answer(a) => {
+                let status = StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                let mut v = answer(operation, status, a.content_type, a.body.into());
+                if let (Verdict::Answer(v), Some(next)) = (&mut v, a.next) {
+                    let link = format!("<https://{}{next}>; rel=\"next\"", ask.relay.api);
+                    let link = HeaderValue::from_str(&link).map_err(|_| {
+                        no(
+                            StatusCode::BAD_GATEWAY,
+                            "forge_reply",
+                            "the next page has no address",
+                        )
+                    })?;
+                    v.response.headers_mut().insert(LINK, link);
+                }
+                return Ok(v);
+            }
+        };
+        let (head, body) = reply
+            .map_err(|e| match e {
+                SendError::NoCredential(_) => failed(ask, &e),
+                e => lost(writing, failed(ask, &e)),
+            })?
+            .into_parts();
+        let body = collect(body, MAX_REPLY).await.map_err(|why| {
+            let why = format!("the forge's reply cannot be read: {why}");
+            lost(writing, no(StatusCode::BAD_GATEWAY, "forge_reply", &why))
+        })?;
+        let text = |h: HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok());
+        let reply = Reply {
+            status: head.status.as_u16(),
+            link: text(LINK),
+            location: text(LOCATION),
+            body: &body,
+        };
+        step = exchange.reply(reply, &redactor).map_err(denied)?;
+    }
+}
+
+/// What the zone may do, as refusals would tell it one by one. No key and no secret's name.
+fn rules_of(relay: &Relay) -> Value {
+    let names =
+        |p: &mut dyn Iterator<Item = Permission>| -> Vec<&str> { p.map(|p| p.as_str()).collect() };
+    let repos: Vec<Value> = relay
+        .forge
+        .repos()
+        .iter()
+        .map(|r| {
+            json!({
+                "name": r.name,
+                "mode": if r.mode == Mode::ReadWrite { "read-write" } else { "read-only" },
+                "push": r.push, "tags": r.tags, "bases": r.bases,
+                "delete": r.delete, "force_push": r.force_push, "merge_any_head": r.merge_any_head,
+                "signed_tags": r.signed_tags,
+                "signing": if r.signing == Signing::Required { "required" } else { "optional" },
+                "permissions": names(&mut r.allowed()),
+            })
+        })
+        .collect();
+    let boards: Vec<Value> = relay
+        .forge
+        .boards()
+        .iter()
+        .map(|b| json!({"name": b.name, "permissions": names(&mut b.allowed())}))
+        .collect();
+    json!({"host": relay.host, "api": relay.api, "repos": repos, "boards": boards})
+}
+
+fn describe(o: &forge::Described) -> Value {
+    let field = |f: &forge::Field| {
+        let mut v = json!({"name": f.name, "kind": f.kind, "required": f.required});
+        if !f.values.is_empty() {
+            v["values"] = json!(f.values);
+        }
+        v
+    };
+    let fields: Vec<Value> = o.fields.iter().map(field).collect();
+    json!({"name": o.name, "permission": o.permission, "fields": fields})
+}
+
+fn answer(operation: &'static str, status: StatusCode, kind: &str, body: Bytes) -> Verdict {
+    Verdict::Answer(Answer {
+        operation: operation.into(),
+        response: response(status, kind, full(body)),
+    })
+}
+
+/// To the API host, with the credential.
+pub async fn send(
+    ask: &Ask,
+    operation: &'static str,
+    q: forge::Request,
+) -> Result<Response<Body>, SendError> {
+    let version = HeaderName::from_static("x-github-api-version");
+    let mut h = vec![
+        (ACCEPT, "application/vnd.github+json"),
+        (version, "2022-11-28"),
+    ];
+    let body = q.body.map(|b| b.to_string());
+    h.extend(body.iter().map(|_| (CONTENT_TYPE, JSON)));
+    let method = Method::from_bytes(q.method.as_bytes());
+    let bad = |why: String| SendError::Failed(why);
+    let method = method.map_err(|e| bad(e.to_string()))?;
+    let body = full(body.unwrap_or_default().into());
+    let r = request(method, &q.target, &h, body)
+        .map_err(|_| bad("the request cannot be sent on".into()))?;
+    let secret = ask.relay.secret.clone();
+    let auth = Auth::Bearer { secret };
+    ask.send(operation, &ask.relay.api, auth, r).await
+}
