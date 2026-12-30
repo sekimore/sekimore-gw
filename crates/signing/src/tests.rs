@@ -14,7 +14,14 @@ fn s(b: &[u8]) -> Vec<u8> {
 }
 
 fn key(name: &str) -> Vec<u8> {
-    [s(name.as_bytes()), s(&[7; 32])].concat()
+    match name {
+        "ssh-rsa" => rsa_key(256),
+        _ => [s(name.as_bytes()), s(&[7; 32])].concat(),
+    }
+}
+
+fn rsa_key(bytes: usize) -> Vec<u8> {
+    [s(b"ssh-rsa"), mpint(&[1, 0, 1]), mpint(&vec![0xc1; bytes])].concat()
 }
 
 fn filter(key: &[u8]) -> Filter {
@@ -56,7 +63,6 @@ fn a_git_signature_goes_on_as_it_was_asked_for() {
         ("sk-ssh-ed25519@openssh.com", 0),
         ("ecdsa-sha2-nistp256", 0),
         ("ecdsa-sha2-nistp384", 0),
-        ("ecdsa-sha2-nistp521", 0),
         ("sk-ecdsa-sha2-nistp256@openssh.com", 0),
         ("ssh-rsa", 2),
         ("ssh-rsa", 4),
@@ -144,6 +150,7 @@ fn only_the_permitted_key_with_fitting_flags() {
         ("ssh-ed25519", 2, Refused::Flags(2)),
         ("ssh-ed25519", 1 << 31, Refused::Flags(1 << 31)),
         ("ssh-dss", 0, Refused::KeyType),
+        ("ecdsa-sha2-nistp521", 0, Refused::KeyType),
         ("ssh-ed25519-cert-v01@openssh.com", 0, Refused::KeyType),
     ] {
         let k = key(name);
@@ -387,52 +394,21 @@ fn a_signature_goes_back_only_if_it_is_of_the_key_over_the_request() {
 }
 
 #[test]
-fn the_form_is_checked_of_what_cannot_be_verified() {
-    let p521 = [
-        s(b"ecdsa-sha2-nistp521"),
-        s(b"nistp521"),
-        s(&[&[4][..], &[7; 132]].concat()),
-    ]
-    .concat();
-    let short_rsa = [s(b"ssh-rsa"), mpint(&[1, 0, 1]), mpint(&[0xc1; 128])].concat();
-    let n = |len: usize| mpint(&vec![1; len]);
-    let ec = |a: Vec<u8>, b: Vec<u8>| [s(b"ecdsa-sha2-nistp521"), s(&[a, b].concat())].concat();
-    let rsa = |len: usize| [s(b"rsa-sha2-512"), s(&vec![3; len])].concat();
-    for (key, flags, good_form, bad_form) in [
-        (
-            p521,
-            0,
-            vec![ec(n(66), n(66)), ec(n(66), n(64))],
-            vec![
-                ec(n(67), n(66)),
-                ec(n(66), vec![]),
-                ec(n(66), [n(66), vec![0]].concat()),
-                ec(s(&[0, 1]), n(66)),
-                ec(s(&[0x80]), n(66)),
-                ec(s(b""), n(66)),
-                [ec(n(66), n(66)), vec![0]].concat(),
-            ],
-        ),
-        (
-            short_rsa,
-            4,
-            vec![rsa(128)],
-            vec![rsa(127), rsa(129), rsa(0), [rsa(128), vec![0]].concat()],
-        ),
+fn an_rsa_key_whose_signatures_cannot_be_verified_is_refused() {
+    for (bytes, ok) in [
+        (128, false),
+        (255, false),
+        (256, true),
+        (1024, true),
+        (1025, false),
     ] {
-        let f = filter(&key);
-        let request = f.request(&ask(&key, &good(), flags)).unwrap();
-        for g in good_form {
-            assert_eq!(f.reply(&request, &answer(&g)).unwrap().message, answer(&g));
-        }
-        for b in bad_form {
-            assert_eq!(
-                f.reply(&request, &answer(&b)),
-                Err(Failed::Signature),
-                "{b:02x?}"
-            );
-        }
+        let k = rsa_key(bytes);
+        let r = filter(&k).request(&ask(&k, &good(), 4));
+        assert_eq!(r.is_ok(), ok, "{bytes}");
+        assert!(ok || r == Err(Refused::KeyType));
     }
+    let cut = [s(b"ssh-rsa"), mpint(&[1, 0, 1])].concat();
+    assert!(filter(&cut).request(&ask(&cut, &good(), 4)).is_err());
 }
 
 #[test]

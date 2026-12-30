@@ -5,7 +5,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
 
-use crate::guard::{DNS_PORT, EGRESS_PORT};
+use crate::guard::{DNS_PORT, EGRESS_PORT, SIGNING_PORT};
 use crate::netns::in_netns;
 
 /// The tenant's sockets, opened inside its namespace; they stay there whichever thread uses them.
@@ -28,6 +28,15 @@ pub fn open(ns: &str, addr: Ipv4Addr) -> io::Result<Listeners> {
             dns_tcp,
             egress,
         })
+    })
+}
+
+/// Where the tenant's requests for signatures arrive, while its rules allow them.
+pub fn open_signing(ns: &str, addr: Ipv4Addr) -> io::Result<TcpListener> {
+    in_netns(ns, move || {
+        let l = TcpListener::bind(SocketAddrV4::new(addr, SIGNING_PORT))?;
+        l.set_nonblocking(true)?;
+        Ok(l)
     })
 }
 
