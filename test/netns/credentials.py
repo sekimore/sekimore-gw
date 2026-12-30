@@ -112,7 +112,7 @@ def curl(z, *a):
     """The status, the body with the headers, and the seconds it took."""
     t = time.time()
     p = sh("ip", "netns", "exec", "zone-" + z, "curl", "-sS", "-i", "--max-time", "40", "--cacert", "%s/ca-%s.pem" % (D, z), "--capath", D + "/none",
-           "-w", "\n%{http_code}", *a)
+           "-w", "\n%{http_code}", *a, errors="replace")
     body, _, code = p.stdout.rpartition("\n")
     return code, body or p.stderr.strip(), time.time() - t
 
@@ -216,7 +216,7 @@ for what, s in [("a forge", "gh: {to: [github.com], as: bearer, zone: both}"), (
                 ("not allowed", "a: {to: [other.example], as: bearer, zone: both}"), ("a value", "a: {to: [read.example], as: bearer, zone: both, value: x}"),
                 ("no zone", "a: {to: [read.example], as: bearer}"), ("two for a host", ONE + ", b: {to: [read.example], as: bearer, zone: both}")]:
     r = check(BASE + "secrets: {%s}\n" % s)[1]
-    c(what, (r["ok"], len(r["errors"]), "secrets: " in r["errors"][0]), (False, 1, True))
+    c(what, (r["ok"], len(r["errors"]), "secrets: " in "".join(r["errors"])), (False, 1, True))
     c(what + ", applied", apply("a", BASE + "secrets: {%s}\n" % s)[0], 422)
 c.done("each secret is a line with its host, the way it is added, the zone and what it opens; the hosts of a forge, a host that is not allowed, a value in the document: refused, by the check and when applied")
 
