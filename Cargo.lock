@@ -673,6 +673,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sekimore-gw-zone-client"
+version = "0.5.0-dev"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "sekimore-gw-dns",
+ "sekimore-gw-egress",
+ "sekimore-gw-zone-sign",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "sekimore-gw-zone-sign"
 version = "0.5.0-dev"
 dependencies = [
