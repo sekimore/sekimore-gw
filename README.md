@@ -385,9 +385,10 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
 
 The agent is reached over a stream that the host opens: a program there connects to
 `/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
-answers it. The last one to connect is used. That program should check the requests too
+answers it. A new connection replaces the one before and closes it. That program should check the requests too
 (`crates/signing` is the filter). `signing.agent` in `GET /v1/status` is whether a stream is there;
-without one a commit fails at once. The gateway closes the stream when an answer is late, does not fit
+without one a commit fails at once. If the end of the stream does not come through (a VM's vsock can hold
+it back until something is written), it stays true until the next request, which fails, or the next stream. The gateway closes the stream when an answer is late, does not fit
 its request or came unasked; the program then opens a new one.
 
 Each tenant has

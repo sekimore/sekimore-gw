@@ -183,6 +183,20 @@ async fn after_an_answer_that_is_late_or_wrong_the_stream_is_closed() {
     assert_eq!(ask(&rt, &sign(1)).await.unwrap(), signature(&sign(1)));
 }
 
+/// The host is gone and the end of its stream did not come: its next one closes that, also while
+/// nobody asks for a signature.
+#[tokio::test]
+async fn a_new_stream_ends_the_one_before_at_once() {
+    let shared = Shared::for_tests();
+    let rt = tenant(&shared);
+    let mut old = host(&shared);
+    assert!(shared.signer.is_there());
+    let new = host(&shared);
+    closed(&mut old).await;
+    tokio::spawn(answers(new));
+    assert_eq!(ask(&rt, &sign(1)).await.unwrap(), signature(&sign(1)));
+}
+
 /// Of the two streams the later one is used, also when the earlier one is just answering.
 #[tokio::test]
 async fn the_last_stream_wins() {
