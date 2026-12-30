@@ -5,6 +5,12 @@
 # are kept in memory only, and `tenants` stays empty; a change of mode needs a restart.
 mode: standalone
 
+# mode managed only: the public keys of the program that keeps what a person approved. Rules are
+# applied only with a signature of one of them; without a key, none are. Only root should be able
+# to write this file. Read again on reload.
+# approval:
+#   keys: ["ed25519:<base64 of the 32 bytes>"]
+
 # Upstream resolvers, asked from the service's own namespace. Default: the IPv4 nameservers of
 # /etc/resolv.conf.
 # dns:

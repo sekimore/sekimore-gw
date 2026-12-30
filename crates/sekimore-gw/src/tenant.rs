@@ -63,6 +63,9 @@ pub struct Applied {
     pub at_unix: u64,
     pub project: String,
     pub trusted: bool,
+    /// What the caller calls the approval, and the key that signed it
+    pub approval_id: String,
+    pub key: String,
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +125,7 @@ pub struct Runtime {
     guard_seen: tokio::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
 }
 
-pub fn read<T>(l: &RwLock<Arc<T>>) -> Arc<T> {
+pub fn read<T: ?Sized>(l: &RwLock<Arc<T>>) -> Arc<T> {
     l.read()
         .map(|g| g.clone())
         .unwrap_or_else(|p| p.into_inner().clone())

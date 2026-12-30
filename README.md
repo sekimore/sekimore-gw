@@ -27,7 +27,7 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   gave that tenant for that name. Open connections are closed when new rules no longer allow
   them, when their tenant is removed, and after 10 minutes without traffic.
 - API on a unix socket (`/run/sekimore-gw/api.sock`, for root and the group
-  `sekimore-gw-admin`; with `mode: managed` that group decides what the tenants may reach).
+  `sekimore-gw-admin`; with `mode: managed` that group can create, stop and delete tenants).
   The CLI reads from it:
 
   ```
@@ -45,14 +45,15 @@ A program on the host owns the tenants and the approved rules and gives them to 
 are in memory only: after a restart there are no tenants and nothing passes until they are given
 again.
 
-Access to the API's socket (its owner and the group `sekimore-gw-admin`) is the only
-authentication for now: whoever can write to it decides what the tenants may reach.
+Access to the API's socket (its owner and the group `sekimore-gw-admin`) is enough to create, stop
+and delete tenants, and so to cut them off. Rules also need a signature (below): without the
+approval key nobody can open anything for a tenant.
 
 | Request | |
 |---|---|
 | `GET /v1/version`, `/v1/status`, `/v1/tenants` | also with `mode: standalone` |
 | `PUT /v1/tenants/{name}` | create a tenant, or start a stopped one. Closed until it has rules |
-| `PUT /v1/tenants/{name}/rules` | put approved rules in force, as a whole |
+| `PUT /v1/tenants/{name}/rules` | put approved and signed rules in force, as a whole |
 | `POST /v1/requests:check` | what a requested `config.yml` would change (also with `mode: standalone`) |
 | `POST /v1/tenants/{name}/stop` | drop its rules, close its connections, take its interface down |
 | `DELETE /v1/tenants/{name}` | the same, and delete its namespace; the interface is parked |
@@ -68,18 +69,19 @@ PUT /v1/tenants/sandbox
 PUT /v1/tenants/sandbox/rules
 {"instance": "5f0c...", "if_revision": 0,
  "config_base64": "...", "settings_base64": "...", "project": "shop", "trusted": false,
- "caller_keys": ["ports"]}
+ "caller_keys": ["ports"], "approval_id": "4f4e67c", "signature_base64": "..."}
 
 200
 {"name": "sandbox", "instance": "5f0c...", "revision": 1, "project": "shop", "trusted": false,
- "own_section": true}
+ "own_section": true, "approval_id": "4f4e67c", "key": "ed25519:..."}
 
 POST /v1/tenants/sandbox/stop      {"instance": "5f0c..."}     200, the tenant's row
 DELETE /v1/tenants/sandbox         {"instance": "5f0c..."}     200, {"name": "sandbox", "deleted": true}
 
 GET /v1/tenants
 {"tenants": [{"name": "sandbox", "instance": "5f0c...", "state": "up", "rules": true,
-              "applied": {"revision": 1, "at_unix": 1700000000, "project": "shop", "trusted": false}, ...}],
+              "applied": {"revision": 1, "at_unix": 1700000000, "project": "shop", "trusted": false,
+                          "approval_id": "4f4e67c", "key": "ed25519:..."}, ...}],
  "leftovers": [{"name": "old", "netns": "gwt-old"}]}
 ```
 
@@ -90,7 +92,7 @@ GET /v1/tenants
 - `leftovers` are namespaces an earlier run left. Create the tenant again, or delete it with
   `{"instance": null}`.
 - A refusal is `{"error": "<one line, plain ASCII>"}`: 400 for a request that is not well
-  formed, 404 for no such tenant, 409 as above, 422 for a document that is refused, 503 for a
+  formed, 403 for rules without the right signature, 404 for no such tenant, 409 as above, 422 for a document that is refused, 503 for a
   check when eight are under way (send it again later; the other requests do not wait for checks).
 
 `config_base64` is the approved copy of the project's `config.yml`:
@@ -128,6 +130,68 @@ projects:
 - A stopped tenant takes no rules until it is created again. A tenant whose interface was
   replaced must be stopped or deleted first.
 
+### The approval signature
+
+The program that keeps what a person approved has an Ed25519 key. The gateway has the public part,
+in `gateway.yml`:
+
+```yaml
+mode: managed
+approval:
+  keys: ["ed25519:<base64 of the 32 bytes>"]     # up to 4
+```
+
+- Only who may write that file (root) can change the keys. Nothing in the API can.
+- Without a key every apply is refused (403), `status` is `degraded` and says so. There is no
+  setting that turns the check off.
+- To change the key: add the new one, `systemctl reload`, sign with it, take the old one out,
+  reload. Rules in force stay when the key that signed them is taken out: if that key was stolen,
+  apply the rules again or stop the tenants. `applied.key` says which key it was.
+- `GET /v1/version` has `approval_schema`, the formats of the signed message the gateway takes
+  (now 1); a gateway without it does not take signatures. `GET /v1/status` has `approval_keys`.
+
+Signed is the concatenation of these fields, each after its length in bytes as 8 bytes, the
+highest first. The signature is plain Ed25519 (RFC 8032) over all of it, 64 bytes, in base64.
+
+| Field | |
+|---|---|
+| format | `sekimore-gw approved rules v1` |
+| tenant | the name in the path |
+| wire, four fields | `mac`, `address`, `peer.mac`, `peer.address` the tenant is meant to have: MACs in lower case, `address` with the prefix length |
+| `instance` | from the answer to the create, or `GET /v1/tenants` |
+| `if_revision` | decimal |
+| `approval_id` | 1 to 128 of `A-Z a-z 0-9 - _ . : @ /`. The gateway shows and records it, no more |
+| `project` | |
+| `trusted` | `true` or `false` |
+| `caller_keys` | first a field with their number, decimal, then one for each, in the order of the request |
+| config | the bytes of the approved copy, not their base64 |
+| settings | the bytes of the person's document |
+
+[test/netns/approval-vectors.json](test/netns/approval-vectors.json) has requests with their message
+and signature, [test/netns/approval.py](test/netns/approval.py) a signer in 20 lines.
+
+- **Sign what you hold, not what you are told.** Take the wire and the documents from your own
+  records and only `instance` and `revision` from the gateway. The gateway puts in the wire the
+  tenant really has, so rules meant for one wire do not apply to another that was given its name.
+- **A signature is good once.** `instance` is random and new at each create and start, and the
+  revision only goes up. So a signature made earlier is refused after any later apply, after a stop
+  or delete, after a restart, and by another gateway.
+- **So sign again for each apply**, also after a restart, when the tenants are created again: the
+  approval is the same, the signature is new, and the program needs its key then, without a person.
+  On 409, read the tenant again and sign for what is there now.
+- Changed settings need a new signature like a changed `config.yml`, also what `held_back` lists.
+
+Not prevented:
+
+- Who holds the private key, or is root where the gateway runs, can apply anything.
+- Who can reach the API can stop and delete tenants, or make one on a wrong wire: closed, not open.
+- A signed request that was never applied stays good while its instance and revision are there. Who
+  can keep it from arriving can send it later, but not after another one was applied.
+- If the memory of the running gateway is put back to an earlier state (a snapshot of its VM), what
+  was signed after that state is good again. Start the service anew after that.
+
+### Checking a request
+
 Before a person approves a changed `config.yml`:
 
 ```
@@ -157,7 +221,7 @@ POST /v1/requests:check
   nothing of the entry is left; otherwise a part of its wildcard is cut.
 - `held_back` are the entries that do nothing, or less than they say, in the trusted zone because
   the person's own settings remove them there (`by`). They start to work when the person drops
-  that removal, without another approval: show them to who approves.
+  that removal, without another approval (but with a new signature): show them to who approves.
 - `others_keys` are the top-level keys that are not the gateway's. Show `shown`, compare `key`:
   that one is as written and can hold anything. `callers` is whether `caller_keys` has it.
   Everything else in the answer is plain ASCII and safe to show.

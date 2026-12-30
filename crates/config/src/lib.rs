@@ -14,6 +14,8 @@
 //!   dir: /var/lib/sekimore-gw/records
 //!   stream_mib: 64                 # at most, for each stream of a tenant
 //!   total_mib: 512                 # at most, for all
+//! approval:                        # mode managed only: who signs the rules
+//!   keys: ["ed25519:<base64>"]     # public keys; without one no rules are applied
 //! deny: [203.0.113.7]             # optional; added to the built-in refused ranges
 //! tenants:
 //!   - name: sandbox
@@ -36,6 +38,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+use sekimore_gw_approval::Key;
 use sekimore_gw_core::{AllowList, RuleSet, normalize_host, parse_cidr};
 use serde::Deserialize;
 
@@ -53,6 +56,8 @@ const MAX_BRACKETS: usize = 1000;
 pub const MAX_TENANT_NAME: usize = 11;
 pub const MAX_TENANTS: usize = 64;
 pub const MAX_LABEL: usize = 64;
+/// One in use, one it is being changed to, and room.
+const MAX_APPROVAL_KEYS: usize = 4;
 
 /// Where tenants and their rules come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +94,8 @@ pub struct Config {
     pub dns_upstream: Vec<Ipv4Addr>,
     pub api_socket: PathBuf,
     pub records: Records,
+    /// Rules that come through the API need a signature of one of these
+    pub approval_keys: Vec<Key>,
     /// Ranges no name may resolve to or be connected to, on top of the built-in ones
     pub deny: Vec<(Ipv4Addr, u8)>,
     pub tenants: Vec<Tenant>,
@@ -239,6 +246,8 @@ struct RawConfig {
     #[serde(default)]
     records: Option<RawRecords>,
     #[serde(default)]
+    approval: Option<RawApproval>,
+    #[serde(default)]
     deny: Vec<String>,
     #[serde(default)]
     tenants: Vec<RawTenant>,
@@ -248,6 +257,12 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawDns {
     upstream: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawApproval {
+    keys: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -316,6 +331,15 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
             "tenants: not in mode managed, where they come through the API".into(),
         ));
     }
+    let approval_keys = match raw.approval {
+        None => Vec::new(),
+        Some(_) if mode == Mode::Standalone => {
+            return Err(ConfigError(
+                "approval: only in mode managed; here the rules come from this file".into(),
+            ));
+        }
+        Some(a) => approval_keys(&a.keys)?,
+    };
     let dns_upstream = match raw.dns {
         None => Vec::new(),
         Some(d) => {
@@ -367,9 +391,26 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         dns_upstream,
         api_socket,
         records,
+        approval_keys,
         deny,
         tenants,
     })
+}
+
+fn approval_keys(raw: &[String]) -> Result<Vec<Key>, ConfigError> {
+    let e = |m: String| Err(ConfigError(format!("approval.keys: {m}")));
+    if raw.is_empty() || raw.len() > MAX_APPROVAL_KEYS {
+        return e(format!("1 to {MAX_APPROVAL_KEYS} keys"));
+    }
+    let mut keys = Vec::new();
+    for k in raw {
+        match Key::parse(k) {
+            Err(why) => return e(format!("{k:?} {why}")),
+            Ok(key) if keys.contains(&key) => return e(format!("{k:?} is listed twice")),
+            Ok(key) => keys.push(key),
+        }
+    }
+    Ok(keys)
 }
 
 fn records(r: RawRecords) -> Result<Records, ConfigError> {
@@ -686,6 +727,37 @@ tenants:
         }
         // the default for a stream fits the smallest total
         assert_eq!(r("records: {total_mib: 64}").unwrap().stream_mib, 8);
+    }
+
+    #[test]
+    fn approval_keys_are_for_managed_mode_and_checked() {
+        const K: &str = "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+        const L: &str = "ed25519:PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=";
+        let read = |a: &str| parse(&format!("mode: managed\n{a}")).map(|c| c.approval_keys);
+        // none: it reads, and no rules are applied
+        for none in ["", "approval:"] {
+            assert!(read(none).unwrap().is_empty());
+        }
+        let two = read(&format!("approval: {{keys: ['{K}', '{L}']}}")).unwrap();
+        assert_eq!(two.iter().map(Key::to_string).collect::<Vec<_>>(), [K, L]);
+        let zero = format!("approval: {{keys: ['ed25519:{}=']}}", "A".repeat(43));
+        for (bad, want) in [
+            ("approval: {}", "keys"),
+            ("approval: {keys: []}", "1 to 4"),
+            ("approval: {keys: [x]}", "base64"),
+            (&format!("approval: {{keys: ['{K}', '{K}']}}"), "twice"),
+            (
+                &format!("approval: {{keys: ['{K}'], required: false}}"),
+                "required",
+            ),
+            (&zero, "anyone"),
+        ] {
+            let got = read(bad).unwrap_err().0;
+            assert!(got.contains(want), "{bad}: {got}");
+        }
+        assert!(
+            err(&format!("mode: standalone\napproval: {{keys: ['{K}']}}\n")).contains("managed")
+        );
     }
 
     #[test]

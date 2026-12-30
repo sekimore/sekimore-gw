@@ -51,7 +51,7 @@ gw.wait()
 gw = start()
 c = Checks("api.managed.none")
 v = api("GET", "/v1/version")[1]
-c("version", (v["mode"], v["api"], v["rules_schema"]), ("managed", {"min": 1, "max": 1}, {"min": 1, "max": 1}))
+c("version", (v["mode"], v["api"], v["rules_schema"], v["approval_schema"]), ("managed", *[{"min": 1, "max": 1}] * 3))
 c("tenants", api("GET", "/v1/tenants"), (200, {"tenants": [], "leftovers": [{"name": z, "netns": "gwt-" + z} for z in "ab"]}))
 st = api("GET", "/v1/status")[1]
 c("status", (st["state"], st["tenants"]), ("running", {"total": 0, "up": 0, "stopped": 0, "failed": 0}))
@@ -324,12 +324,13 @@ for what, body, want in bad:
     if isinstance(body, dict):
         body = {**at, **body}
         body.pop({"no instance": "instance", "no revision": "if_revision"}.get(what), None)
+        body = signed("a", body)
         body = json.dumps(body).encode()
     t0 = time.time()
     code, b = api("PUT", "/v1/tenants/a/rules", body)
     slowest = max(slowest, time.time() - t0)
     if code == 422:
-        r = check(None, **{k: v for k, v in json.loads(body).items() if k not in ("trusted", "instance", "if_revision")})
+        r = check(None, **{k: v for k, v in json.loads(body).items() if k not in ("trusted", "instance", "if_revision", "approval_id", "signature_base64")})
         reasons.append((what, [b["error"]], [e + "; nothing applied" for e in r[1]["errors"]], r[1]["ok"]))
     got.append("%s %d" % (what, code))
     c(what, (code, all(" " <= x <= "~" for x in b.get("error", "\n"))), (want, True))
@@ -375,7 +376,7 @@ class Late:
     """An apply of which the last byte arrives at `end`."""
 
     def __init__(self, z, config):
-        body = json.dumps(rules(config, **now(z))).encode()
+        body = json.dumps(signed(z, rules(config, **now(z)))).encode()
         self.s = socket.socket(socket.AF_UNIX)
         self.s.connect(SOCK)
         self.s.sendall(b"PUT /v1/tenants/%s/rules HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % (z.encode(), len(body)) + body[:-1])

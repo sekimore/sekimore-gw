@@ -2,6 +2,7 @@
 from the zones, and the service itself. Standard library only."""
 
 import base64
+import binascii
 import json
 import os
 import signal
@@ -11,6 +12,8 @@ import sys
 import threading
 import time
 
+from approval import Signer
+
 OUT, LOG = sys.argv[1], sys.argv[2]
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOCK = "/run/sekimore-gw/api.sock"
@@ -19,6 +22,8 @@ GOOD, ELSE, GIT = "198.51.100.10", "198.51.100.20", "198.51.100.30"
 GW = {"a": "10.100.1.1", "b": "10.100.2.1", "c": "10.100.3.1"}
 NX, YES = "ok rcode=3 answers=", "ok rcode=0 answers=" + GOOD
 SETTINGS = "{}"
+# the approval key, a new one for each run; the gateway is given the public part only (`config`)
+KEY = Signer(os.urandom(32))
 fails = 0
 
 
@@ -92,6 +97,16 @@ def rules(config, settings=SETTINGS, trusted=False, **over):
     return {k: v for k, v in r.items() if v is not None}
 
 
+def signed(z, r, key=KEY, name=None, wired=None, **meant):
+    """The request with the signature of the approval key: for tenant `name` on the wire `wired`, z's
+    own if not said, and with the fields as they are in it, unless `meant` has another value."""
+    r = {"approval_id": "4f4e67c", **r}
+    try:
+        return {**r, "signature_base64": key.signed(name or z, wired or wire(z), {**r, **meant})["signature_base64"]}
+    except (KeyError, AttributeError, TypeError, binascii.Error):
+        return {**r, "signature_base64": b64("nothing to sign")}  # refused for what is missing
+
+
 def check(config, approved=None, settings=SETTINGS, **over):
     r = {"config_base64": b64(config or ""), "settings_base64": b64(settings), "project": "shop"}
     if approved is not None:
@@ -110,8 +125,12 @@ def now(z):
     return {"instance": t["instance"], "if_revision": (t["applied"] or {"revision": 0})["revision"]} if t else {"instance": "none", "if_revision": 0}
 
 
+def put(z, body):
+    return api("PUT", "/v1/tenants/%s/rules" % z, body)
+
+
 def apply(z, *a, **k):
-    return api("PUT", "/v1/tenants/%s/rules" % z, rules(*a, **{**now(z), **k}))
+    return put(z, signed(z, rules(*a, **{**now(z), **k})))
 
 
 def create(z, **k):
@@ -191,7 +210,10 @@ def start():
     raise SystemExit("the service did not start")
 
 
-def config(mode, extra=""):
+def config(mode, extra="", keys=None):
+    """`keys` are the public approval keys, KEY's if not said."""
+    if mode == "managed" and keys != []:
+        extra += "approval: {keys: %s}\n" % json.dumps(keys or [KEY.public])
     with open(CONF, "w") as f:
         f.write("mode: %s\ndns:\n  upstream: [198.51.100.53]\n%s" % (mode, extra))
 
