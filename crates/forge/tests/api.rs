@@ -942,7 +942,7 @@ fn a_graphql_error_is_not_a_success() {
                 body.unwrap()["variables"],
                 json!({"id": "PR_kwDOAAABc84AAAAB"})
             );
-            ok(json!({"data": null, "errors": [{"message": "no"}]}))
+            ok(json!({"data": null, "errors": [{"type": "FORBIDDEN", "message": "no"}]}))
         },
     );
     assert_eq!((r.sent.len(), r.end.unwrap().status), (2, 422));
@@ -2026,7 +2026,7 @@ fn each_request_names_the_owner_it_is_about() {
         } else if q.contains("projectV2(number") {
             ok(json!({"data": {"owner": {"projectV2": {"id": "P"}}}}))
         } else if q.starts_with("mutation") {
-            ok(json!({"errors": [{"message": "no"}]}))
+            ok(json!({"errors": [{"type": "NOT_FOUND", "message": "no"}]}))
         } else {
             ok(json!({"data": {"item": on, "field": on}}))
         }
@@ -2333,6 +2333,24 @@ fn a_change_the_forge_fails_at_may_have_been_made() {
         );
         assert_eq!(end(r).1, "maybe_done");
     }
+    let (new, t) = (
+        json!({"title": "t", "head": "me/x", "base": "main"}),
+        "/repos/org/app/pulls",
+    );
+    let r = http(&f, "POST", t, new.clone(), |_, _| {
+        Canned(408, None, String::new())
+    });
+    let (s, kind, _) = end(r);
+    assert_eq!((s, &kind[..]), (500, "maybe_done"));
+    // it is made, whatever else the answer says
+    let r = http(&f, "POST", t, new, |_, _| {
+        Canned(
+            201,
+            Some("<x>; rel=\"next\"".into()),
+            "{\"number\": 8}".into(),
+        )
+    });
+    assert_eq!(r.end.unwrap().status, 201);
     // a refusal is one
     let r = http(
         &f,
@@ -2342,6 +2360,62 @@ fn a_change_the_forge_fails_at_may_have_been_made() {
         |_, _| Canned(422, None, "{\"message\":\"Validation Failed\"}".into()),
     );
     assert_eq!(end(r).1, "upstream");
+}
+
+/// GraphQL answers 200 to all of it.
+#[test]
+fn a_graphql_change_is_refused_only_where_it_says_so() {
+    let f = forge("pr:read, pr:create, project:read", "");
+    let ready = |said: Value| {
+        let args = json!({"repo": "org/app", "number": 7});
+        let r = named(&f, "pr.ready", args, move |what, _| match what {
+            "GET /repos/org/app/pulls/7" => ok(json!({"number": 7, "node_id": "N"})),
+            _ => ok(said.clone()),
+        });
+        let v = r.json();
+        (
+            r.end.unwrap().status,
+            v["kind"].as_str().unwrap().to_string(),
+        )
+    };
+    let error = |kind: &str, m: &str| json!({"type": kind, "message": m});
+    let nothing = json!({"markPullRequestReadyForReview": null});
+    for kind in [
+        "FORBIDDEN",
+        "NOT_FOUND",
+        "UNPROCESSABLE",
+        "INSUFFICIENT_SCOPES",
+    ] {
+        let said = json!({"data": nothing, "errors": [error(kind, "no")]});
+        assert_eq!(ready(said), (422, "upstream".into()), "{kind}");
+    }
+    for e in [
+        error("RATE_LIMITED", "x"),
+        json!({"message": "You have exceeded a secondary rate limit"}),
+    ] {
+        assert_eq!(ready(json!({"errors": [e]})), (429, "rate_limited".into()));
+    }
+    let timeout = json!({"message": "Something went wrong while executing your query. This may be the result of a timeout"});
+    let made = json!({"markPullRequestReadyForReview": {"pullRequest": {"isDraft": false}}});
+    for said in [
+        json!({"data": null, "errors": [timeout]}),
+        json!({"errors": [error("INTERNAL", "x")]}),
+        json!({"errors": [error("FORBIDDEN", "x"), timeout]}),
+        json!({"data": made, "errors": [error("FORBIDDEN", "a field of the answer")]}),
+    ] {
+        assert_eq!(ready(said.clone()), (502, "maybe_done".into()), "{said}");
+    }
+    // a list changes nothing
+    let r = named(
+        &f,
+        "project.list",
+        json!({"board": "orgs/org/projects/3"}),
+        |_, _| ok(json!({"errors": [timeout]})),
+    );
+    assert_eq!(
+        (r.json()["kind"].clone(), r.end.unwrap().status),
+        (json!("upstream"), 422)
+    );
 }
 
 #[test]
@@ -2385,6 +2459,10 @@ fn every_error_has_a_kind() {
         (404, text("Not Found")),
         (403, text("Resource not accessible by integration")),
         (403, text("Must have admin rights to Repository.")),
+        (
+            403,
+            text("Resource protected by organization SAML enforcement."),
+        ),
         (422, text("Validation Failed")),
         (500, String::new()),
         (502, "<html>Bad Gateway</html>".into()),

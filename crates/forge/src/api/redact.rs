@@ -158,7 +158,7 @@ fn is_value(v: &str) -> bool {
 static IN_LOG: LazyLock<Rule> = LazyLock::new(|| {
     Rule {
     re: Regex::new(
-        r#"(?i)(?:(?:passwords?|passwd|pwd|passphrase|secrets?|token|credentials?|(?:api|access|private|secret)[_ -]?keys?(?:_base)?|[a-z0-9][_.-]pass|(?-i:[a-z0-9]Pass)|(?:\b|_)pw|認証情報|認証キー|パスワード|シークレット|トークン|アクセスキー|秘密鍵|ログイン情報|接続情報)["']?\s*(?:[(（][^)）\n]{0,40}[)）]\s*)?[:：=]|\bpass["']?\s*=)\s*("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
+        r#"(?i)(?:(?:passwords?|passwd|pwd|passphrase|secrets?|token|credentials?|(?:api|access|private|secret)[_ -]?keys?(?:_base)?|[a-z0-9][_.-]pass|(?-i:[a-z0-9]Pass)|(?:\b|_)pw|認証情報|認証キー|パスワード|シークレット|トークン|アクセスキー|秘密鍵|ログイン情報|接続情報)["']?\s*(?:[(（][^)）\n]{0,40}[)）]\s*)?[:：=]|(?:\bpass|(?-i:[A-Z0-9]PASS))["']?\s*=)\s*("[^"\n]*"|'[^'\n]*'|[^\s"',;]+)"#,
     )
     .unwrap(),
     group: 1,
@@ -178,14 +178,16 @@ static IN_LOG: LazyLock<Rule> = LazyLock::new(|| {
 }
 });
 
-/// `pin: 482913`. Shorter numbers than any other secret, so the name has to stand alone.
+/// `pin: 482913`. Shorter numbers than any other secret, so the name has to be a word of its own.
 #[allow(clippy::unwrap_used)]
-static PIN: LazyLock<Rule> = LazyLock::new(|| Rule {
-    re: Regex::new(r#"(?i)(?:\bpin(?:[_ -]?code)?|暗証番号)["']?\s*[:：=]\s*["']?([0-9]{4,12})\b"#)
+static PIN: LazyLock<Rule> = LazyLock::new(|| {
+    Rule {
+    re: Regex::new(r#"(?i)(?:(?:(?:\b|_)pin|(?-i:[a-z0-9]Pin))(?:[_ -]?code)?|暗証番号)["']?\s*[:：=]\s*["']?([0-9]{4,12})\b"#)
         .unwrap(),
     group: 1,
     bounded: false,
     check: |_| true,
+}
 });
 
 /// Not a word of a sentence.
@@ -456,6 +458,7 @@ mod tests {
             "credentials: ",
             "AccessKey=",
             "dbPass: ",
+            "DBPASS=",
             "admin_pw=",
             "pw: ",
             "管理者パスワード（仮）：",
@@ -463,7 +466,7 @@ mod tests {
         ] {
             assert_eq!(log(&format!("{name}a1b2c3d4 x")), format!("{name}{MASK} x"));
         }
-        for name in ["PIN: ", "pin_code=", "暗証番号："] {
+        for name in ["PIN: ", "pin_code=", "user_pin: ", "userPin=", "暗証番号："] {
             assert_eq!(log(&format!("{name}4829 x")), format!("{name}{MASK} x"));
         }
         for s in [

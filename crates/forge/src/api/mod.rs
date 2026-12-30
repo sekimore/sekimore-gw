@@ -1031,7 +1031,10 @@ impl Exchange {
                     }
                     _ => {}
                 }
-                out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
+                // only a list has a next page; what a change says there does not undo it
+                if call.op.method == "GET" {
+                    out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
+                }
             }
             // GraphQL says 200 to everything
             What::Graph { op, number, .. } if r.status == 200 => {
@@ -1049,7 +1052,9 @@ impl Exchange {
                     ));
                 }
                 if failed {
-                    return fault(Reply { status: 422, ..r }, v, false, redactor);
+                    let unsure = self.changed && !is_refusal(&v);
+                    let status = if unsure { 502 } else { 422 };
+                    return fault(Reply { status, ..r }, v, unsure, redactor);
                 }
             }
             _ => {}
@@ -1173,7 +1178,7 @@ fn fault(r: Reply<'_>, v: Value, changed: bool, redactor: &Redactor) -> Result<A
     let limited = r.status == 429
         || says("rate limit")
         // every answer counts what is left, also one that refuses for another reason
-        || r.status == 403 && r.retry_after.is_some() && !(says("not accessible") || says("must have"))
+        || r.status == 403 && r.retry_after.is_some() && !(says("not accessible") || says("must have") || says("saml"))
         || v.pointer("/errors/0/type").and_then(Value::as_str) == Some("RATE_LIMITED");
     let mut status = r.status;
     let mut kind = "upstream";
@@ -1187,11 +1192,11 @@ fn fault(r: Reply<'_>, v: Value, changed: bool, redactor: &Redactor) -> Result<A
         let first = v.pointer("/errors/0/message").and_then(Value::as_str);
         v["message"] = first.unwrap_or("the forge refuses this").into();
     }
-    if changed && status >= 500 {
-        kind = "maybe_done";
+    if changed && (status >= 500 || status == 408) {
+        (status, kind) = (status.max(500), "maybe_done");
         let says = v.get("message").and_then(Value::as_str);
         v["message"] = format!(
-            "{} (the forge answers {status}. {MAYBE_DONE})",
+            "{} (the forge failed at it. {MAYBE_DONE})",
             says.unwrap_or_default()
         )
         .into();
@@ -1204,6 +1209,26 @@ fn fault(r: Reply<'_>, v: Value, changed: bool, redactor: &Redactor) -> Result<A
         body: v.to_string().into_bytes(),
         next: None,
     })
+}
+
+/// Whether GraphQL says that it did not do what it was asked for: nothing came of it, and each
+/// error is of a kind that means a refusal. Anything else, such as a timeout, leaves it open.
+fn is_refusal(v: &Value) -> bool {
+    const KINDS: &[&str] = &[
+        "FORBIDDEN",
+        "INSUFFICIENT_SCOPES",
+        "NOT_FOUND",
+        "RATE_LIMITED",
+        "UNPROCESSABLE",
+    ];
+    let done = v.get("data").and_then(Value::as_object);
+    let done = done.is_some_and(|d| d.values().any(|v| !v.is_null()));
+    let refused = |e: &Value| {
+        let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default();
+        KINDS.contains(&text("type")) || text("message").to_ascii_lowercase().contains("rate limit")
+    };
+    let all = v.get("errors").and_then(Value::as_array);
+    !done && all.is_some_and(|a| a.iter().all(refused))
 }
 
 /// What only an owner of the organization can change.
