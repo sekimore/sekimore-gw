@@ -455,7 +455,9 @@ POST /v1/events/5f…/answer
 - `"hint": "…"` next to `"missing": true` is what the person can do (up to 200 printable ASCII characters).
   The zone reads it with the 403.
 - After `"missing": true` the gateway says so for 30 seconds before it asks again, or until `forget`.
-- A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`.
+- A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`. Better take one of 24 or
+  more: a zone that has a server repeat its guesses many times can measure when the last 8 characters
+  of a value with 12 to 16 are right.
 - `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again. An
   answer to a question from before it is not used.
 - Values are in memory only, and dropped when other rules are applied and when the tenant stops. The
