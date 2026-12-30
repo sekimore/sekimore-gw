@@ -248,6 +248,11 @@ impl Own {
                 let Some(id) = v.get("id").and_then(Value::as_u64) else {
                     return unread("the id of the issue");
                 };
+                let under = v.get("parent_issue_url").and_then(Value::as_str);
+                let here = format!("/repos/{}/issues/{number}", repo.name).to_ascii_lowercase();
+                if *add && under.is_some_and(|u| u.to_ascii_lowercase().ends_with(&here)) {
+                    return Ok(Next::Answer(json!({"changed": false})));
+                }
                 self.at = At::Change;
                 let (method, path) = match add {
                     true => ("POST", "sub_issues"),
@@ -257,6 +262,7 @@ impl Own {
                     method,
                     target: format!("/repos/{}/issues/{number}/{path}", repo.name),
                     body: Some(json!({"sub_issue_id": id})),
+                    accept: super::JSON,
                     owner: repo.owner().into(),
                 }))
             }
@@ -347,6 +353,7 @@ impl Own {
                 Some(id) => format!("/repos/{}/issues/comments/{id}", self.repo.name),
             },
             body: Some(json!({"body": new})),
+            accept: super::JSON,
             owner: self.repo.owner().into(),
         }))
     }

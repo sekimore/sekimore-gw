@@ -482,7 +482,10 @@ impl PushJudge {
                 // delete and create again leaves the same as a move, so both need the same right
                 now.is_none() || repo.delete || c.is_delete()
             } else {
-                return no("ref_not_allowed", "only branches and tags can be pushed");
+                return no(
+                    "ref_not_allowed",
+                    "only branches and tags can be pushed. For a pull request push its branch, then use pr.create",
+                );
             };
             if !allowed {
                 return no(
