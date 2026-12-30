@@ -136,7 +136,7 @@ os.makedirs(FOLDER)
 for f in b["files"]:
     open(FOLDER + "/" + f["path"], "wb").write(base64.b64decode(f["content_base64"]))
     os.chmod(FOLDER + "/" + f["path"], int(f["mode"], 8))
-c("the service", json.load(open(FOLDER + "/services.json")), {"format": 1, "services": [{"name": "github", "url": "https://%s/sekimore/v1/github" % API}]})
+c("the service", json.load(open(FOLDER + "/services.json")), {"format": 1, "gateway": GW["a"], "services": [{"name": "github", "url": "https://%s/sekimore/v1/github" % API}]})
 c.done("a person is shown where the credential goes and that the hosts are judged; a token for a host that no forge has, or added in another way, is refused; both hosts have the forge's handler; the files say where the command finds the service")
 
 # --- forge.git

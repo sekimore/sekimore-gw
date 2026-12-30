@@ -708,3 +708,22 @@ fn notify(msg: &str) {
         sock.send_to(msg.as_bytes(), &path)
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_is_the_machines_or_what_the_group_may_have() {
+        let info = "MemFree:  1 kB\nMemTotal:        2048 kB\nBuffers: 9 kB\n";
+        for (limit, bytes) in [
+            ("", 2 << 20),
+            ("max\n", 2 << 20),
+            ("1048576\n", 1 << 20),
+            ("99999999999\n", 2 << 20),
+        ] {
+            assert_eq!(memory_of(info, limit), bytes, "{limit:?}");
+        }
+        assert_eq!(memory_of("", "max"), 0);
+    }
+}
