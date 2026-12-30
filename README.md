@@ -205,6 +205,7 @@ approval key nobody can open anything for a tenant.
 | `POST /v1/tenants/{name}/stop` | drop its rules, close its connections, take its interface down |
 | `DELETE /v1/tenants/{name}` | the same, and delete its namespace; the interface is parked |
 | `GET /v1/events`, `POST /v1/events/{id}/answer`, `POST /v1/secrets/{name}/forget` | [secrets](#secrets) |
+| `POST /v1/logins` | [sign in to a forge](#signing-in-to-a-forge) |
 
 ```
 PUT /v1/tenants/sandbox
@@ -479,6 +480,55 @@ POST /v1/events/5f…/answer
   `sekimore-gw status` and `GET /v1/status` say so from the start. Memory is overwritten when it
   is freed, that of the buffers of TLS and HTTP as well.
 - Logs and records have the name, never the value.
+
+## Signing in to a forge
+
+The token for GitHub comes from OAuth's device flow: a person opens a page and types a code. A program on
+the host starts it and keeps the token; the gateway talks to the forge and keeps nothing.
+
+```
+POST /v1/logins
+{"name": "github", "host": "github.com", "client_id": "…", "scopes": ["repo", "project", "security_events"]}
+
+{"event":"device","url":"https://github.com/login/device","code":"ABCD-1234","scopes":[…],"expires_secs":900,…}
+{"event":"alive"}
+{"event":"value","value_base64":"…","scopes":[…],"missing_scopes":[],"extra_scopes":[],…}
+{"event":"who","login":"octocat","note":null}
+```
+
+- The answer is on this connection only. Close it to stop: then the token, if there was one, is gone.
+- Instead of `value`: `{"event":"failed","why":"…"}`. `alive` comes every 15 seconds; skip events you do not know.
+- One sign-in at a time for each `name`: a new one ends the old one. 8 in all (429).
+- Make sure that a token can be stored before you start: nobody else has it once it is issued.
+- Show the person `scopes` and `client_id` before they open the page. They come from the person's own
+  settings; a project's `config.yml` cannot set them.
+- Tell them too what the token can do by itself: with these scopes it reaches every repository and project
+  the person can reach. It is the gateway that holds a zone to the approved rules.
+- Store the token, then `POST /v1/secrets/{name}/forget`: it counts from the next request. If it cannot be
+  stored, say so and drop it, and revoke it on the forge.
+- `login` is null if the API did not say whose token it is, and `note` says why.
+- The page has to be on `host` itself, over https. The forge is asked at most every 5 seconds, and more
+  slowly when it says so.
+- `host` has to resolve to a public address, like every destination. A server at a private address
+  cannot be reached in this version.
+
+**Tokens are limited.** As far as we know, GitHub keeps 10 tokens for one user, app and set of scopes and
+revokes the oldest when there is one more. Every program that signs in with the same client ID counts, so
+many sign-ins on one account can end a token that another installation still uses. An own client ID keeps
+them apart.
+
+### For administrators
+
+An own client ID is needed for each GitHub Enterprise Server, and possible for github.com:
+
+1. On that server, register an OAuth app: Settings, Developer settings, OAuth Apps. The callback URL is not
+   used; write the address of the server.
+2. Switch on **Enable Device Flow** in the settings of the app.
+3. Give people the client ID. It is not a secret, and no client secret is needed.
+
+An organization on github.com can restrict OAuth apps. The sign-in then works, and requests to that
+organization's repositories are refused until an owner of the organization approves the app (organization
+settings, Third-party access).
 
 ## Signed commits
 

@@ -175,6 +175,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
                 events: Arc::default(),
                 memory,
+                logins: Arc::default(),
                 signer: crate::signing::Signer::start(&config.api_socket),
             }),
             records,
