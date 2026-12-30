@@ -462,6 +462,8 @@ python3 "$here/approvals.py" "$OUT" "$LOG" || fails=$((fails + 1))
 python3 "$here/terminate.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- secrets.*: asked for from the host, added to requests, taken out of responses
 python3 "$here/credentials.py" "$OUT" "$LOG" || fails=$((fails + 1))
+# --- bundle.*: the files for a zone's container, used there by the real git, curl and Python
+python3 "$here/bundle.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- records.*: what the service records, read through the API and the CLI
 python3 "$here/records.py" "$OUT" "$LOG" || fails=$((fails + 1))
 

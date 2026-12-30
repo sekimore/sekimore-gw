@@ -6,6 +6,8 @@
 //! | `GET /v1/version` | version, mode, the ranges of API and rule format versions |
 //! | `GET /v1/status`, `GET /v1/health` | the service as a whole |
 //! | `GET /v1/tenants` | one row per tenant |
+//! | `GET /v1/tenants/{t}/ca` | the certificate its zone has to trust |
+//! | `GET /v1/tenants/{t}/bundle` | that and the settings for its container, as files |
 //! | `PUT /v1/tenants/{t}` | create it, or start it again once stopped; closed until it has rules |
 //! | `POST /v1/tenants/{t}/stop` | close it, keep its namespace |
 //! | `DELETE /v1/tenants/{t}` | close it, delete its namespace |
@@ -34,12 +36,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use crate::bundle;
 use crate::events;
 use crate::http::{self, Request};
 use crate::manage::{self, Refused};
 use crate::record;
 use crate::serve::{State, TenantState};
-use crate::tenant::InForce;
+use crate::tenant::{InForce, Runtime};
 use crate::{API_MAX, API_MIN, VERSION};
 
 pub const ADMIN_GROUP: &str = "sekimore-gw-admin";
@@ -183,6 +186,7 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
         ("GET", ["v1", "status" | "health"]) => Ok((200, status(state))),
         ("GET", ["v1", "tenants"]) => Ok((200, tenants(state).await)),
         ("GET", ["v1", "tenants", t, "ca"]) => Ok((200, ca(state, t)?)),
+        ("GET", ["v1", "tenants", t, "bundle"]) => Ok((200, bundle(state, t)?)),
         ("PUT", ["v1", "tenants", t]) => {
             let created = manage::create(state, t, &r.body).await?;
             Ok((if created { 201 } else { 200 }, one(state, t).await))
@@ -232,7 +236,7 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
                 "version" | "status" | "health" | "tenants" | "requests:check" | "events",
             ]
             | ["v1", "tenants", _]
-            | ["v1", "tenants", _, "stop" | "rules" | "ca"]
+            | ["v1", "tenants", _, "stop" | "rules" | "ca" | "bundle"]
             | ["v1", "events", _, "answer"]
             | ["v1", "secrets", _, "forget"],
         ) => refuse(405, "method not allowed"),
@@ -240,16 +244,34 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
     }
 }
 
-/// The certificate a zone has to trust for the names with a handler. The key stays here.
-fn ca(state: &State, name: &str) -> Result<Value, Refused> {
+/// A tenant that is running, and the certificate of its CA. The key stays here.
+fn with_ca(state: &State, name: &str) -> Result<(Arc<Runtime>, String), Refused> {
     match state.lock_tenants().get(name) {
         None => Err(Refused(404, format!("no tenant {name}"))),
         Some(TenantState::Up(rt)) => match rt.ca() {
-            Ok(ca) => Ok(json!({"name": name, "certificate": ca.pem()})),
+            Ok(ca) => Ok((rt.clone(), ca.pem())),
             Err(e) => Err(Refused(500, format!("no CA: {e}"))),
         },
         Some(_) => Err(Refused(409, format!("tenant {name} is not running"))),
     }
+}
+
+/// The certificate a zone has to trust for the names with a handler.
+fn ca(state: &State, name: &str) -> Result<Value, Refused> {
+    let (_, pem) = with_ca(state, name)?;
+    Ok(json!({"name": name, "certificate": pem}))
+}
+
+fn bundle(state: &State, name: &str) -> Result<Value, Refused> {
+    let (rt, pem) = with_ca(state, name)?;
+    let r = rt.rules();
+    Ok(bundle::of(
+        name,
+        rt.instance.as_deref(),
+        &pem,
+        &r.set,
+        &r.handlers,
+    ))
 }
 
 fn version(state: &State) -> Value {
