@@ -457,7 +457,14 @@ pub fn done(r: &Records, by: &str, op: &str, tenant: &str, answer: &Result<(u16,
             Ok((code, v)) => {
                 m.insert("ok".into(), true.into());
                 m.insert("code".into(), (*code).into());
-                for k in ["instance", "revision", "project", "trusted"] {
+                for k in [
+                    "instance",
+                    "revision",
+                    "project",
+                    "trusted",
+                    "approval_id",
+                    "key",
+                ] {
                     if let Some(v) = v.get(k).filter(|v| !v.is_null()) {
                         m.insert(k.into(), v.clone());
                     }
@@ -647,8 +654,8 @@ mod tests {
             (400, "hunter2: x", "refused"),
             (
                 409,
-                "tenant a has revision 2 in force",
-                "tenant a has revision 2 in force",
+                "tenant a: the token is not its present one",
+                "tenant a: the token is not its present one",
             ),
         ] {
             assert_eq!(reason(code, why), want);

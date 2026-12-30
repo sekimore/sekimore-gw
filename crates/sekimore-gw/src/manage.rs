@@ -1,6 +1,9 @@
 //! What the API changes in `mode: managed`: tenants are created, stopped and deleted, and
 //! approved rules are applied. All of it is in memory only; a restart starts with no tenants.
 //!
+//! Rules need a signature of the approval key: access to the API alone does not widen anything. A
+//! tenant is created closed, and stopping or deleting one only closes, so those need none.
+//!
 //! Operations on one tenant run one after the other; those on different tenants do not wait for
 //! each other. Each runs to its end whether or not the caller is still there.
 
@@ -11,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use sekimore_gw_approval::{self as approval, Key, Statement};
 use sekimore_gw_config::request::{self, Request};
 use sekimore_gw_config::rules::{self, Project, Settings};
 use sekimore_gw_config::yaml::one_line;
@@ -24,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::log::{info, warning};
-use crate::serve::{self, Instance, State, TenantState, now_unix};
+use crate::serve::{self, State, TenantState, now_unix};
 use crate::tenant::{Applied, TenantRules};
 
 /// Documents of different tenants that are read at once. A tenant has at most one being read
@@ -112,8 +116,9 @@ pub struct RulesRequest {
     config_base64: String,
     /// The making of the tenant these are for, as `create` returned it
     instance: String,
-    /// The revision the caller knows to be in force; 0 if none was applied yet
-    if_revision: u64,
+    /// The tenant's token, as the create, the last apply or the list returned it: these rules
+    /// replace the ones that were in force then
+    token: String,
     /// The person's gateway settings. Required, so that a ceiling is never left out by mistake:
     /// "no settings" is written as an empty document, `{}`.
     settings_base64: String,
@@ -125,6 +130,10 @@ pub struct RulesRequest {
     /// Top-level keys of `config.yml` the caller reads itself
     #[serde(default)]
     caller_keys: Vec<String>,
+    /// What the caller calls the approval. Shown and recorded, and part of what is signed
+    approval_id: String,
+    /// Over all of the above and the tenant's name and wire (`Statement`)
+    signature_base64: String,
 }
 
 /// The body of a stop and of a delete.
@@ -136,11 +145,12 @@ struct Target {
     instance: Option<String>,
 }
 
-fn new_instance() -> std::io::Result<Instance> {
+/// 128 random bits.
+fn random() -> std::io::Result<Arc<str>> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Some(hex.into()))
+    Ok(hex.into())
 }
 
 /// To be called in the tenant's turn: what it finds stays so until the turn ends.
@@ -195,7 +205,9 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
     let t = body::<NewTenant>(req)?
         .check(name)
         .or_else(|e| refuse(400, e.0))?;
-    let instance = new_instance().or_else(|e| refuse(500, format!("no random numbers: {e}")))?;
+    let no_random = |e| refuse(500, format!("no random numbers: {e}"));
+    let instance = Some(random().or_else(no_random)?);
+    let token = random().or_else(no_random)?;
     let _turn = state.manage.turn(name).await;
     let before = {
         let mut ts = state.lock_tenants();
@@ -252,7 +264,7 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
         warning!("tenant {name} not created: {e}");
         return refuse(500, format!("tenant {name}: {e}"));
     }
-    match serve::bring_up(state, &t, instance).await {
+    match serve::bring_up(state, &t, instance, Some(token)).await {
         Ok(rt) => {
             state
                 .lock_tenants()
@@ -444,64 +456,146 @@ async fn reading<T: Send + 'static>(
     .or_else(|e| refuse(500, format!("reading the documents: {e}")))
 }
 
-/// The rules in effect, and whether the settings have a section for that project. Takes a
-/// while for a large document: not for the async workers.
-fn read_rules(r: &RulesRequest) -> Result<(RuleSet, bool), Refused> {
+/// The key that signed the request for this tenant as it is here. Any other field, wire, instance
+/// or token than the signer meant is another message.
+fn check_signature(
+    keys: &[Key],
+    t: &Tenant,
+    r: &RulesRequest,
+    config: &[u8],
+    settings: &[u8],
+) -> Result<Key, Refused> {
+    let signature = decode("signature_base64", &r.signature_base64)?;
+    if keys.is_empty() {
+        return refuse(
+            403,
+            "no approval.keys in the gateway's configuration; nothing applied",
+        );
+    }
+    let message = Statement {
+        tenant: &t.name,
+        mac: &t.mac.to_string(),
+        address: &format!("{}/{}", t.address, t.prefix),
+        peer_mac: &t.peer_mac.to_string(),
+        peer_address: &t.peer_address.to_string(),
+        instance: &r.instance,
+        token: &r.token,
+        approval_id: &r.approval_id,
+        project: &r.project,
+        trusted: r.trusted,
+        caller_keys: &r.caller_keys,
+        config,
+        settings,
+    }
+    .message();
+    match approval::signer(keys, &message, &signature) {
+        Some(k) => Ok(k.clone()),
+        None => refuse(
+            403,
+            format!(
+                "tenant {}: not signed by an approval key for this tenant, wire, instance, token and content (if none ever is, compare approval.keys with the signer's public key); nothing applied",
+                t.name
+            ),
+        ),
+    }
+}
+
+/// What a signed request asks for.
+struct Signed {
+    set: RuleSet,
+    /// Whether the settings have a section for that project
+    own_section: bool,
+    key: Key,
+}
+
+/// Checks the signature, and only then reads the documents, from the bytes that were signed.
+/// Takes a while for a large document: not for the async workers.
+fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refused> {
     let config = decode("config_base64", &r.config_base64)?;
     let settings = decode("settings_base64", &r.settings_base64)?;
+    let key = check_signature(keys, t, r, &config, &settings)?;
     let p = Project::read(&config, &r.caller_keys)
         .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     let s = Settings::read(&settings)
         .or_else(|e| refuse(422, format!("settings: {e}; nothing applied")))?;
     let set = rules::effective(&p, &s, &r.project, r.trusted)
         .or_else(|e| refuse(422, format!("{e}; nothing applied")))?;
-    Ok((set, s.projects.contains_key(&r.project)))
+    Ok(Signed {
+        set,
+        own_section: s.projects.contains_key(&r.project),
+        key,
+    })
 }
 
 /// Puts rules in force, all at once. Both documents are read before anything changes, so a
 /// refusal leaves the rules there were. Only on what the caller decided about: the tenant
-/// running as that instance, with that revision in force. Compared and changed in one turn, so
-/// of several decisions made on the same revision one is carried out.
+/// running as that instance, with those rules in force. Compared and changed in one turn, so
+/// of several decisions made on the same rules one is carried out. Signed for exactly that, so
+/// no signature is good a second time.
 pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome, Refused> {
     may_write(state, name)?;
     let r: RulesRequest = body(req)?;
     rules::check_project_name(&r.project).or_else(|e| refuse(400, e.0))?;
+    if !approval::is_id(&r.approval_id) {
+        return refuse(
+            400,
+            format!(
+                "approval_id: 1 to {} of A-Z a-z 0-9 - _ . : @ /",
+                approval::MAX_ID
+            ),
+        );
+    }
     let _turn = state.manage.turn(name).await;
     let TenantState::Up(rt) = find(state, name, Some(&r.instance))? else {
         return refuse(409, format!("tenant {name} is not running"));
     };
-    let now = rt.revision();
-    if r.if_revision != now {
+    if rt.token().as_deref() != Some(r.token.as_str()) {
         return refuse(
             409,
-            format!(
-                "tenant {name} has revision {now} in force, not {}; nothing applied",
-                r.if_revision
-            ),
+            format!("tenant {name}: the token is not its present one; nothing applied"),
         );
     }
+    let (keys, tenant) = (state.approval_keys(), rt.cfg.clone());
     let (r, read) = reading(&state.manage.reads, move || {
-        let read = read_rules(&r);
+        let read = read_rules(&keys, &tenant, &r);
         (r, read)
     })
     .await?;
-    let (set, own_section) = read?;
+    let Signed {
+        set,
+        own_section,
+        key,
+    } = read?;
     let applied = Applied {
         revision: state.manage.revision.fetch_add(1, Ordering::Relaxed) + 1,
         at_unix: now_unix(),
         trusted: r.trusted,
         project: r.project,
+        approval_id: r.approval_id,
+        key: key.to_string(),
+        token: random().or_else(|e| refuse(500, format!("no random numbers: {e}")))?,
     };
     let (names, tcp) = set.counts();
-    if !rt.set_rules(TenantRules {
+    let rules = TenantRules {
         set,
         applied: Some(applied.clone()),
-    }) {
-        return refuse(409, format!("tenant {name} is not running"));
+    };
+    // reading takes a while: the key can have been taken out of the file since
+    match state.while_listed(&key, || rt.set_rules(rules)) {
+        Some(true) => {}
+        Some(false) => return refuse(409, format!("tenant {name} is not running")),
+        None => {
+            return refuse(
+                403,
+                format!(
+                    "tenant {name}: the key that signed is no longer in approval.keys; nothing applied"
+                ),
+            );
+        }
     }
     info!(
-        "tenant {name} rules revision={} project={} trusted={} allow_domains={names} allow_tcp={tcp}",
-        applied.revision, applied.project, applied.trusted
+        "tenant {name} rules revision={} project={} trusted={} approval={} key={} allow_domains={names} allow_tcp={tcp}",
+        applied.revision, applied.project, applied.trusted, applied.approval_id, applied.key
     );
     Ok(Outcome {
         instance: r.instance,

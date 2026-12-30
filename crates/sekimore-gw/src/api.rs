@@ -14,6 +14,8 @@
 //! | `GET /v1/records` | the streams of records there are |
 //! | `GET /v1/records/{source}/{stream}?after=N&limit=N` | a page of one |
 //!
+//! Rules need the signature of an approval key as well (`sekimore_gw_approval`).
+//!
 //! The writes are for `mode: managed` only. A refusal is `{"error": "<one line>"}`.
 
 use std::os::unix::fs::PermissionsExt;
@@ -192,6 +194,9 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
                     "project": o.applied.project,
                     "trusted": o.applied.trusted,
                     "own_section": o.own_section,
+                    "approval_id": o.applied.approval_id,
+                    "key": o.applied.key,
+                    "token": &*o.applied.token,
                 }),
             ))
         }
@@ -215,12 +220,19 @@ fn version(state: &State) -> Value {
         "version": VERSION,
         "mode": state.mode.to_string(),
         "api": {"min": API_MIN, "max": API_MAX},
+        "approval_schema": {"min": sekimore_gw_approval::SCHEMA_MIN, "max": sekimore_gw_approval::SCHEMA_MAX},
         "rules_schema": {"min": SCHEMA_MIN, "max": SCHEMA_MAX},
     })
 }
 
 fn status(state: &State) -> Value {
     let records = record::status(&state.records, &state.records_config);
+    // null where rules do not come through the API
+    let keys = (state.mode == Mode::Managed).then(|| {
+        let keys = state.approval_keys();
+        keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()
+    });
+    let no_key = keys.as_ref().is_some_and(Vec::is_empty);
     let ts = state.lock_tenants();
     let count = |f: fn(&TenantState) -> bool| ts.values().filter(|t| f(t)).count();
     let up = count(|t| matches!(t, TenantState::Up(_)));
@@ -231,14 +243,17 @@ fn status(state: &State) -> Value {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    // what is in the file is not what is in force
+    let refused = reload.as_ref().is_some_and(|(_, r)| r.is_err());
     json!({
-        "state": if failed == 0 && records["error"].is_null() { "running" } else { "degraded" },
+        "state": if failed == 0 && records["error"].is_null() && !no_key && !refused { "running" } else { "degraded" },
         "version": VERSION,
         "mode": state.mode.to_string(),
         "config": state.config_path.display().to_string(),
         "started_unix": state.started_unix,
         "uptime_secs": state.started.elapsed().as_secs(),
         "tenants": {"total": ts.len(), "up": up, "stopped": stopped, "failed": failed},
+        "approval_keys": keys,
         "records": records,
         "last_reload": reload.map(|(at, r)| json!({"at_unix": at, "ok": r.is_ok(), "error": r.err()})),
     })
@@ -301,11 +316,17 @@ async fn row(t: &TenantState) -> Value {
                 .map(|(k, v)| (k, json!(v)))
                 .collect::<serde_json::Map<_, _>>()
         });
+    // null for a tenant of the file and one that is not running
+    let mut token = None;
     let in_force = match t {
-        TenantState::Up(rt) => match rt.in_force() {
-            InForce::Rules(r) => Some(r),
-            _ => None,
-        },
+        TenantState::Up(rt) => {
+            let now = rt.in_force();
+            token = rt.token_of(&now);
+            match now {
+                InForce::Rules(r) => Some(r),
+                _ => None,
+            }
+        }
         _ => None,
     };
     let (names, tcp) = match t {
@@ -319,12 +340,16 @@ async fn row(t: &TenantState) -> Value {
             "at_unix": a.at_unix,
             "project": a.project,
             "trusted": a.trusted,
+            "approval_id": a.approval_id,
+            "key": a.key,
         })
     });
     json!({
         "name": cfg.name,
         "label": cfg.label,
         "instance": t.instance().as_deref(),
+        // of the rules that are in this row
+        "token": token.as_deref(),
         "state": st,
         "detail": detail,
         "netns": cfg.netns(),

@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 sekimore-gw-core = { path = "crates/core" }
+sekimore-gw-approval = { path = "crates/approval" }
 sekimore-gw-config = { path = "crates/config" }
 sekimore-gw-net = { path = "crates/net" }
 sekimore-gw-dns = { path = "crates/dns" }

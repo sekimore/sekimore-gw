@@ -193,6 +193,7 @@ version = "0.5.0-dev"
 dependencies = [
  "base64",
  "libc",
+ "sekimore-gw-approval",
  "sekimore-gw-config",
  "sekimore-gw-core",
  "sekimore-gw-dns",
@@ -205,9 +206,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sekimore-gw-approval"
+version = "0.5.0-dev"
+dependencies = [
+ "base64",
+ "ring",
+ "serde_json",
+]
+
+[[package]]
 name = "sekimore-gw-config"
 version = "0.5.0-dev"
 dependencies = [
+ "sekimore-gw-approval",
  "sekimore-gw-core",
  "serde",
  "serde_yaml_ng",

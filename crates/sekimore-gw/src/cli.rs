@@ -5,6 +5,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use sekimore_gw_config::Mode;
+use sekimore_gw_config::yaml::one_line;
 use serde_json::Value;
 
 use crate::VERSION;
@@ -89,7 +91,11 @@ pub fn main(args: &[String]) -> i32 {
                 .unwrap_or_else(|| sekimore_gw_config::DEFAULT_PATH.into());
             return match sekimore_gw_config::load(&path) {
                 Ok(c) => {
-                    println!("ok tenants={}", c.tenants.len());
+                    match c.mode {
+                        Mode::Standalone => println!("ok tenants={}", c.tenants.len()),
+                        // with none it reads, but no rules will be applied
+                        Mode::Managed => println!("ok approval_keys={}", c.approval_keys.len()),
+                    }
                     0
                 }
                 Err(e) => {
@@ -140,6 +146,12 @@ fn status_line(v: &Value) -> String {
         s(&v["tenants"]["up"]),
         s(&v["tenants"]["total"])
     );
+    if v["approval_keys"].as_array().is_some_and(Vec::is_empty) {
+        l.push_str(", no approval key: rules are refused");
+    }
+    if let Some(e) = v["last_reload"]["error"].as_str() {
+        l.push_str(&format!(", last reload failed ({})", one_line(&e)));
+    }
     let r = &v["records"];
     if let Some(e) = r["error"].as_str() {
         l.push_str(&format!(", records failing ({e})"));
@@ -401,6 +413,22 @@ mod tests {
             json!({"state": "running", "version": "0.5.0-dev", "tenants": {"up": 2, "total": 2}});
         assert_eq!(status_line(&v), "running 0.5.0-dev tenants 2/2 up");
         let mut v = v;
+        v["approval_keys"] = json!(["ed25519:x"]);
+        assert_eq!(status_line(&v), "running 0.5.0-dev tenants 2/2 up");
+        v["approval_keys"] = json!([]);
+        assert_eq!(
+            status_line(&v),
+            "running 0.5.0-dev tenants 2/2 up, no approval key: rules are refused"
+        );
+        v["approval_keys"] = Value::Null;
+        v["last_reload"] = json!({"ok": true, "error": null});
+        assert_eq!(status_line(&v), "running 0.5.0-dev tenants 2/2 up");
+        v["last_reload"] = json!({"ok": false, "error": "gateway.yml: \u{1b}x"});
+        assert_eq!(
+            status_line(&v),
+            "running 0.5.0-dev tenants 2/2 up, last reload failed (gateway.yml: \\u{1b}x)"
+        );
+        v["last_reload"] = Value::Null;
         v["records"] = json!({"error": "disk full", "lost": 3});
         assert_eq!(
             status_line(&v),
