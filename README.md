@@ -373,6 +373,9 @@ POST /v1/requests:check
   settings for `project`: `opens`, `closes` or `none`. Removing a line can open (one of
   `trusted.remove`), and can do nothing (a wildcard covers it). `changes.opens` is whether
   anything at all would pass that is refused now, in either zone. `ok` does not say so.
+- For `forges` there are lines that no entry has: what reaches a host of the forge and is judged by nobody
+  (SSH at port 22, names below it by a wildcard), and a zone in which the forge is closed as a whole,
+  because one of its two hosts is not allowed there.
 - `over_ceiling` and `held_back` are about every entry of the document, changed or not. `whole`:
   nothing of the entry is left; otherwise a part of its wildcard is cut.
 - `held_back` are the entries that do nothing, or less than they say, because of the person's own
