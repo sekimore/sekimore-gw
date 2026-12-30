@@ -20,6 +20,7 @@ sekimore-gw-dns = { path = "crates/dns" }
 sekimore-gw-egress = { path = "crates/egress" }
 sekimore-gw-records = { path = "crates/records" }
 sekimore-gw-handler = { path = "crates/handler" }
+sekimore-gw-signing = { path = "crates/signing" }
 base64 = "0.22"
 bytes = "1"
 http = "1"

@@ -558,6 +558,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sekimore-gw-signing"
+version = "0.5.0-dev"
+dependencies = [
+ "base64",
+ "ring",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
