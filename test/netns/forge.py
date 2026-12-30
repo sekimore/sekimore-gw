@@ -64,6 +64,7 @@ for k in range(2, 8):
     new(k, "Issue %d" % k, labels=["bug"])
 board = [("PVTI_%d" % k, k) for k in range(2, 7)]
 archived = set()
+releases = []
 
 
 def pull(n):
@@ -207,6 +208,24 @@ def rest(method, path, q, b):
         return (200, "<html>") if path.endswith("666") else (403, {"message": "You have exceeded a secondary rate limit.", "retry": 61})
     if m := is_("GET", r"/issues/(\d+)/sub_issues"):
         return 200, []
+    if is_("GET", "/releases"):
+        return 200, releases[::-1]
+    if is_("POST", "/releases"):
+        r = {"id": 700 + len(releases), "tag_name": b["tag_name"], "name": b.get("name"), "body": b.get("body", "written by the forge"),
+             "draft": b.get("draft", False), "prerelease": b.get("prerelease", False), "html_url": URL + "releases/" + b["tag_name"]}
+        releases.append(r)
+        return 201, r
+    if m := is_("GET", r"/releases/tags/(.+)"):
+        r = [r for r in releases if r["tag_name"] == m[1] and not r["draft"]]
+        return (200, r[0]) if r else missing
+    if m := is_(method, r"/releases/(\d+)"):
+        r = [r for r in releases if r["id"] == int(m[1])]
+        if r and method == "PATCH":
+            r[0].update({k: v for k, v in b.items() if k in ("name", "body", "draft", "prerelease")})
+        return (200, r[0]) if r else missing
+    if m := is_("GET", r"/git/ref/tags/(.+)"):
+        sha = git("rev-parse", "--verify", "-q", "refs/tags/" + m[1])
+        return (200, {"ref": "refs/tags/" + m[1], "object": {"type": "commit", "sha": sha}}) if sha else missing
     if is_("GET", "/labels"):
         return 200, [{"name": "bug"}, {"name": "x"}]
     if is_("GET", "/assignees"):

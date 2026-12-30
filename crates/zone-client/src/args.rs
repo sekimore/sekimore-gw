@@ -89,12 +89,10 @@ impl Args {
         Ok(all.pop())
     }
 
-    /// `a, b`; `,` is two variables that were not set.
+    /// `a, b`.
     pub fn list(&mut self, name: &str) -> Result<Vec<String>, Fail> {
-        match self.text(name)?.map(|t| commas(&t)) {
-            Some(v) if v.is_empty() => fail(USAGE, format!("--{name} names nothing")),
-            v => Ok(v.unwrap_or_default()),
-        }
+        self.text(name)?
+            .map_or(Ok(Vec::new()), |t| commas(name, &t))
     }
 
     pub fn number(&mut self, name: &str) -> Result<Option<u64>, Fail> {
@@ -145,10 +143,13 @@ fn truth(name: &str, t: &str) -> Result<bool, Fail> {
     }
 }
 
-/// `a, b` as a list.
-pub fn commas(s: &str) -> Vec<String> {
-    let all = s.split(',').map(str::trim).filter(|p| !p.is_empty());
-    all.map(str::to_string).collect()
+/// `a, b` as a list. An empty part is a variable that was not set: the rest alone is not what was meant.
+pub fn commas(name: &str, s: &str) -> Result<Vec<String>, Fail> {
+    let all: Vec<String> = s.split(',').map(|p| p.trim().into()).collect();
+    if all.iter().any(String::is_empty) {
+        return fail(USAGE, format!("--{name} {s:?}: a part of it is empty"));
+    }
+    Ok(all)
 }
 
 /// `key=value`, as a pair.
