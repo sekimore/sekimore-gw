@@ -13,6 +13,7 @@
 //! trusted:                             # what differs for the trusted zone
 //!   add: ["*.cloud.example", "deploy.example:22"]
 //!   remove: [pypi.org]
+//! secrets: {}                          # see `secrets`
 //! git_signing: true                    # git in the sandbox can have its commits signed
 //! ```
 //!
@@ -37,6 +38,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
+use crate::secrets::{Binding, Secrets};
 use crate::yaml::{self, one_line, shown};
 use crate::{ConfigError, parse_tcp};
 
@@ -56,6 +58,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
     "allow_domains",
     "allow_tcp",
     "forges",
+    "secrets",
     "trusted",
     "git_signing",
 ];
@@ -67,7 +70,6 @@ pub(crate) const NOT_YET: &[&str] = &[
     "domain_handlers",
     "plugins",
     "profiles",
-    "secrets",
 ];
 
 /// The difference one side writes for the trusted zone. An entry is a domain as in
@@ -93,6 +95,8 @@ pub struct Project {
     pub allow_tcp: Vec<String>,
     #[serde(default)]
     pub forges: Vec<RelayDoc>,
+    #[serde(default)]
+    secrets: Secrets,
     #[serde(default)]
     pub trusted: Diff,
     #[serde(default)]
@@ -275,7 +279,21 @@ impl Project {
         p.base()?;
         p.trusted.layer("trusted")?;
         p.relays()?;
+        p.secrets.check()?;
+        for trusted in [false, true] {
+            p.secrets(trusted)?;
+        }
         Ok(p)
+    }
+
+    /// The secrets for one zone. That a host gets one does not open it: the rules do.
+    pub fn secrets(&self, trusted: bool) -> Result<Vec<Binding>, ConfigError> {
+        let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
+        let mut allows = vec![&base.add];
+        if trusted {
+            allows.push(&diff.add);
+        }
+        self.secrets.of_zone(trusted, &allows)
     }
 
     /// The forges, whichever zone they are for: `forges_of` has those of one.

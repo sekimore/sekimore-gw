@@ -43,6 +43,8 @@ ring = "0.17"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "zeroize"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# overwrites secrets when they are dropped; rcgen uses it as well
+zeroize = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

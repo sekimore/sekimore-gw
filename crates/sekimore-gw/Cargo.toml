@@ -33,6 +33,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 ring.workspace = true

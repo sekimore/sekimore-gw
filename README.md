@@ -204,6 +204,7 @@ approval key nobody can open anything for a tenant.
 | `POST /v1/requests:check` | what a requested `config.yml` would change (also with `mode: standalone`) |
 | `POST /v1/tenants/{name}/stop` | drop its rules, close its connections, take its interface down |
 | `DELETE /v1/tenants/{name}` | the same, and delete its namespace; the interface is parked |
+| `GET /v1/events`, `POST /v1/events/{id}/answer`, `POST /v1/secrets/{name}/forget` | [secrets](#secrets) |
 
 ```
 PUT /v1/tenants/sandbox
@@ -400,6 +401,77 @@ POST /v1/requests:check
   Everything else in the answer is plain ASCII and safe to show.
 - `approved_base64` is left out before the first approval. An approved copy that does not read
   any more is reported in `approved_error`, and every entry then counts as new.
+
+## Secrets
+
+With `mode: managed` the gateway can add a secret to the requests to a host, so that the zone does not
+have it. The project's `config.yml` names it and never has the value:
+
+```yaml
+allow_domains: [registry.npmjs.org]
+secrets:
+  npm_token:
+    to: [registry.npmjs.org]     # whole names in lower case, each allowed for that zone
+    as: bearer                   # or basic:USER, or header:NAME
+    zone: sandbox                # or trusted, or both
+```
+
+- **A host with a secret gets the handler `read-only`**: the zone can read everything there that the
+  secret can read, and send nothing but GET and HEAD. The line a person approves says so. The zone needs
+  the tenant's CA for it (see above). **This does not mean that it cannot get something to write with**: some
+  registries give a token for pushing in the answer to a GET (`/token?scope=…push`). Give it a secret that
+  can only read.
+- The hosts of GitHub are refused here: a token there reads every private repository of its owner, and
+  this version has no handler that judges the repository. A forge at a name of its own is not
+  recognized: do not put a token for one here.
+- What the zone sends as `Authorization`, or in the header the secret goes into, is dropped. So are `Range` and
+  `Accept-Encoding`.
+- **The response is searched for the value**, headers as well: as it is, in base64 and in hexadecimal, also
+  with escapes as in URLs, JSON and HTML (each up to twice), broken by line ends or blanks, in UTF-16, and
+  in capitals. A compressed response is refused with 502.
+- **A server that says it back in another form gives it to the zone**: reversed, in base32, encrypted, base64
+  of base64, or in parts with something else between them. That the host does not do so is part of the
+  approval.
+- **The last part of a response is late.** Until its end the gateway holds back 1 KiB (more for a secret of over
+  about 50 characters: up to 16 times its length), always the same amount, so that a zone cannot measure how much of a
+  guess is right. In a stream that stays open, such as server-sent events, an event arrives when that
+  much more has come. `Content-Length` and trailers are left out.
+
+The gateway cannot connect to the host. The host opens a stream and answers by the id:
+
+```
+GET /v1/events
+{"event":"listening"}
+{"event":"secret","id":"5f…","tenant":"sandbox","instance":"…","project":"shop","name":"npm_token","reason":"needed","answer_secs":20}
+{"event":"alive"}
+
+POST /v1/events/5f…/answer
+{"tenant": "sandbox", "name": "npm_token", "value_base64": "…"}      or "missing": true
+```
+
+- Skip events you do not know. `alive` comes every 15 seconds. The stream ends when another one is opened,
+  when the client closes its side, or when it does not read.
+- The gateway asks when a request needs the value and it has none, and only for names in the rules of that
+  tenant. Many requests at once ask once. `reason` is `rejected` after the server answered 401; that is
+  asked at most every 30 seconds.
+- **No value, no request**: when it is missing, nobody listens, or no good answer comes within 20 seconds,
+  nothing is sent and the zone gets 403 with the reason. The first answer closes a question, also a
+  wrong one; a late or second one gets 404.
+- `"hint": "…"` next to `"missing": true` is what the person can do (up to 200 printable ASCII characters).
+  The zone reads it with the 403.
+- After `"missing": true` the gateway says so for 30 seconds before it asks again, or until `forget`.
+- A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`. Better take one of 24 or
+  more: a zone that has a server repeat its guesses many times can measure when the last 8 characters
+  of a value with 12 to 16 are right.
+- `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again. An
+  answer to a question from before it is not used.
+- Values are in memory only, and dropped when other rules are applied and when the tenant stops. The
+  service writes no core dumps. If the machine has a swap device, it locks all of its memory before it
+  asks for the first secret, and then gives none back: up to 1.8 GiB were measured with very large rules.
+  **An image for the gateway must have no swap.** If memory cannot be locked, it asks for no secret, and
+  `sekimore-gw status` and `GET /v1/status` say so from the start. Memory is overwritten when it
+  is freed, that of the buffers of TLS and HTTP as well.
+- Logs and records have the name, never the value.
 
 ## Signed commits
 

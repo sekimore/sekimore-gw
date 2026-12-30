@@ -3,14 +3,21 @@
 mod api;
 mod bundle;
 mod cli;
+mod events;
 mod http;
 mod log;
 mod manage;
 mod record;
+mod scan;
+mod secrets;
 mod serve;
 mod signing;
 mod tenant;
 mod terminate;
+mod wipe;
+
+#[global_allocator]
+static MEMORY: wipe::Wiping = wipe::Wiping;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The range of API versions this build answers (`/v1/...`).

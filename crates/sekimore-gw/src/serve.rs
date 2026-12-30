@@ -139,6 +139,7 @@ pub fn run(config_path: PathBuf) -> i32 {
         );
         return 2;
     }
+    let memory = crate::secrets::Memory::new();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -172,6 +173,8 @@ pub fn run(config_path: PathBuf) -> i32 {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
                 filter: watch::Sender::new(Arc::new(address_filter(&config))),
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
+                events: Arc::default(),
+                memory,
                 signer: crate::signing::Signer::start(&config.api_socket),
             }),
             records,
@@ -410,6 +413,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                 rt.set_rules(TenantRules {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
+                    secrets: Default::default(),
                     git_signing: t.git_signing,
                     applied: None,
                 });
@@ -593,6 +597,7 @@ async fn reload(state: &Arc<State>) {
                     rt.set_rules(TenantRules {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
+                        secrets: Default::default(),
                         git_signing: t.git_signing,
                         applied: None,
                     });

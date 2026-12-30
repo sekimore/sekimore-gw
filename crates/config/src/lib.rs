@@ -35,6 +35,7 @@
 pub mod forges;
 pub mod request;
 pub mod rules;
+pub mod secrets;
 pub mod yaml;
 
 use std::collections::{BTreeMap, HashSet};
