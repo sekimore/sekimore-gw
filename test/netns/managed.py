@@ -341,6 +341,9 @@ c("unknown key", (r["ok"], r["errors"], r["others_keys"], r["changes"], r["over_
 r = check(PROJECT, "schema: 9\n", OWN, **own)[1]
 c("approved copy that does not read", (r["ok"], len(r["changes"]["added"]), bool(r["approved_error"])), (True, 5, True))
 c("requests", [check("{}", settings_base64=None)[0], api("POST", "/v1/requests:check", b"[")[0], api("GET", "/v1/requests:check")[0]], [400, 400, 405])
+full = "#" * (256 * 1024 - 4) + "\n{}\n"
+c("three documents at the limit", (len(full), check(full, full, full)[1].get("ok")), (256 * 1024, True))
+c("one byte more", check(full + "\n", full, full)[1].get("ok"), False)
 c("nothing changed", ({k: v["applied"] for k, v in tenants().items()}, dns("a", "denied.example")), (row0, NX))
 c.done("a first request: every entry new, .wild.example cut in part by y.wild.example; layout, case and the caller's own keys are no change; .wild.example replaced by denied.example: one removed, one added, wholly over the ceiling; an unknown key: not ok, no difference given; the rules in force stay")
 
@@ -423,7 +426,7 @@ bad = [
     ("no settings", rules(OPEN, settings_base64=None), 400), ("no trusted", rules(OPEN, trusted=None), 400), ("trusted as text", rules(OPEN, trusted="false"), 400),
     ("not base64", rules(OPEN, config_base64="%%"), 400), ("unknown field", rules(OPEN, force=True), 400), ("project", rules(OPEN, project="a/b"), 400),
     ("duplicate field", json.dumps(rules(OPEN)).replace("{", '{"trusted": true, ', 1).encode(), 400),
-    ("body too large", b"x" * (1024 * 1024 + 1), 413), ("not JSON", b"\x00", 400),
+    ("body too large", b"x" * (1536 * 1024 + 1), 413), ("not JSON", b"\x00", 400),
 ]
 got, reasons = [], []
 for what, body, want in bad:
