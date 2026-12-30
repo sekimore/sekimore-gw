@@ -158,8 +158,8 @@ the container: `sekimore github pr list`. It is **for the evaluation** and only 
 - The first word is a service of the gateway, from the bundle's `services.json`. The gateway describes
   a service's commands, so a new service needs no new client.
 - The commands of `github` have the names, options, output and exit codes of the 0.3 gateway's
-  `sgw-agent github …`. So far those that read pull requests, issues and CI; the others are made of the
-  description and print JSON.
+  `sgw-agent github …`: pull requests, issues, CI, milestones and boards. The others, such as releases,
+  are still made of the description and print JSON.
 - Text of others is shown without control characters and without those that hide or turn text.
 - Exit codes: 0 done, 1 refused or failed, 2 a mistake in the command line. A failed or pending check is
   in the output of `pr status`, not in its exit code.
