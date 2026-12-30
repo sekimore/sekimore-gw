@@ -6,6 +6,8 @@
 //! - [`rules::Forge`] holds the approved rules of one forge host. Only it makes an
 //!   [`rules::Authorized`] or a [`rules::GitAuthorized`], and everything that leads upstream
 //!   takes one of them, so a forgotten check does not compile.
+//! - [`api::Exchange`] takes a call of the forge's API through to its answer, whatever the forge has
+//!   to be asked on the way.
 //! - [`git_http::GitRequest`] recognises a request of git's smart HTTP protocol.
 //! - [`push::PushJudge`] takes the body of a push as it streams in and hands out the bytes that
 //!   may go on. The end of the pack stays back until the verdict, and git accepts no pack without
@@ -15,6 +17,7 @@
 //! wire a request came in on.
 
 pub mod advert;
+pub mod api;
 pub mod git_http;
 pub mod object;
 pub mod oid;
@@ -22,6 +25,7 @@ pub mod pack;
 pub mod permission;
 pub mod pktline;
 pub mod push;
+pub mod relay;
 pub mod rules;
 pub mod sshsig;
 

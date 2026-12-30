@@ -11,6 +11,7 @@
 //!     match judge.finish(&mut out)? {
 //!         Verdict::Allowed => break,     // send `out`, the last bytes, and end the request
 //!         Verdict::Ask(q) => judge.answer(q, ask the forge),
+//!         Verdict::AskKinds(names) => judge.answer_kinds(&names, ask the forge for each),
 //!     }
 //! }
 //! ```
@@ -31,7 +32,7 @@ use crate::advert::{Advertisement, passes};
 use crate::oid::Oid;
 use crate::pack::{Check, Contents, Kind, Limits, Object, PackReader, TRAILER};
 use crate::pktline::{self, FLUSH, Pkt};
-use crate::rules::{Denied, GitAuthorized, Repo, Service, Signing};
+use crate::rules::{Denied, GitAuthorized, Repo, Service, Signing, plain};
 use crate::sshsig::Fault;
 
 /// Longest ref name taken. Forges stop far earlier.
@@ -43,6 +44,9 @@ const MAX_COMMANDS: usize = 1 << 20;
 /// Questions to the forge for one push. An honest one asks about where its branch left the
 /// history the forge has; the bound is for a pack made to spend the person's API calls.
 const MAX_QUESTIONS: usize = 32;
+/// Objects outside the push whose kind is asked for, in all and in one question.
+const MAX_OUTSIDE: usize = 2000;
+const MAX_KINDS: usize = 100;
 /// Branches a commit is looked for under.
 const MAX_TIPS: usize = 8;
 
@@ -74,6 +78,40 @@ pub struct Question {
 pub enum Verdict {
     Allowed,
     Ask(Question),
+    /// What kind of object is each of these? The forge knows, also of one that no branch of this
+    /// repository reaches: a kind is a fact of the name. At most 100 in one question.
+    AskKinds(Vec<Oid>),
+}
+
+/// What the judging keeps between two questions, so that none of it is done twice.
+#[derive(Default)]
+struct Progress {
+    /// For the new tip of each moved branch, see [`Line`]
+    lines: HashMap<Oid, Line>,
+    signatures: Option<Signatures>,
+    /// How many of [`Contents::outside`] are known to be trees and blobs
+    plain: usize,
+}
+
+/// What the pack says of the history of one commit.
+#[derive(Default)]
+struct Line {
+    /// The present tips of branches that are in it
+    passed: HashSet<Oid>,
+    /// Where it leaves the pack
+    exits: Vec<Oid>,
+}
+
+/// How far the walk for unsigned commits is.
+struct Signatures {
+    /// Tips of the forge's branches and tags
+    tips: HashSet<Oid>,
+    /// In the forge's own history
+    theirs: HashSet<Oid>,
+    seen: HashSet<Oid>,
+    queue: VecDeque<Oid>,
+    /// The unsigned commits, for those that no ref of the push reaches
+    loose: Vec<Oid>,
 }
 
 enum State {
@@ -82,7 +120,7 @@ enum State {
     Pack(Box<PackReader>),
     /// The body has to end here
     End,
-    Judging(Box<Contents>),
+    Judging(Box<(Contents, Progress)>),
     Refused(Denied),
 }
 
@@ -103,6 +141,7 @@ pub struct PushJudge {
 /// Why the judging of a complete pack stopped short of a yes.
 enum Stop {
     Ask(Question),
+    AskKinds(Vec<Oid>),
     Denied(Denied),
 }
 
@@ -172,6 +211,56 @@ impl PushJudge {
                 self.state = State::Refused(d);
             }
         }
+    }
+
+    /// The forge's answer to [`Verdict::AskKinds`], one for each name in its order; `None` for an
+    /// object the forge does not have. An answer to anything but the present question is not
+    /// taken, and the question stands.
+    pub fn answer_kinds(&mut self, names: &[Oid], a: Result<Vec<Option<Kind>>, String>) {
+        let State::Judging(j) = &mut self.state else {
+            return;
+        };
+        let (pack, progress) = &mut **j;
+        let asked = kinds_question(pack, progress);
+        if asked != names || asked.is_empty() {
+            return;
+        }
+        let no = |kind, why: String| State::Refused(Denied::new(kind, why));
+        self.state = match a {
+            Err(e) => no(
+                "forge_silent",
+                format!(
+                    "the forge could not say what the objects are this push builds on: {}",
+                    plain(&e)
+                ),
+            ),
+            Ok(a) if a.len() != asked.len() => no(
+                "forge_silent",
+                "the forge did not say what all the objects are this push builds on".into(),
+            ),
+            Ok(a) => {
+                let other = asked
+                    .iter()
+                    .zip(&a)
+                    .find(|(_, k)| !matches!(k, Some(Kind::Tree | Kind::Blob)));
+                let Some((oid, k)) = other else {
+                    progress.plain += asked.len();
+                    return;
+                };
+                let what = match k {
+                    Some(k) => format!(
+                        "a {} came as a difference to {}, which the gateway does not have, so it cannot be read",
+                        k.as_str(),
+                        oid.short()
+                    ),
+                    None => format!(
+                        "an object came as a difference to {}, which the forge does not have and the gateway cannot find in the push",
+                        oid.short()
+                    ),
+                };
+                no("commit_unread", format!("{what}{RESEND}"))
+            }
+        };
     }
 
     fn keep_refusal<T>(&mut self, r: Result<T, Denied>) -> Result<T, Denied> {
@@ -248,10 +337,20 @@ impl PushJudge {
                 return Err(Denied::new("malformed", "the push ends early"));
             };
             let contents = p.finish().map_err(|e| Denied::new("pack", e.to_string()))?;
-            self.state = State::Judging(Box::new(contents));
+            let progress = Progress {
+                lines: self.lines(&contents)?,
+                ..Progress::default()
+            };
+            self.state = State::Judging(Box::new((contents, progress)));
         }
+        let mut state = std::mem::replace(&mut self.state, State::End);
+        let judged = match &mut state {
+            State::Judging(j) => Some(self.judge(&j.0, &mut j.1)),
+            _ => None,
+        };
+        self.state = state;
         match &self.state {
-            State::Judging(contents) => match self.judge(contents) {
+            State::Judging(_) => match judged.unwrap_or(Ok(())) {
                 Ok(()) => {
                     out.append(&mut self.held);
                     self.state = State::End;
@@ -263,6 +362,7 @@ impl PushJudge {
                     "the push touches the forge's history in more places than the gateway asks about; push fewer branches at once",
                 )),
                 Err(Stop::Ask(q)) => Ok(Verdict::Ask(q)),
+                Err(Stop::AskKinds(names)) => Ok(Verdict::AskKinds(names)),
             },
             State::End => {
                 out.append(&mut self.held);
@@ -422,7 +522,7 @@ impl PushJudge {
         out.extend_from_slice(FLUSH);
     }
 
-    fn judge(&self, pack: &Contents) -> Result<(), Stop> {
+    fn judge(&self, pack: &Contents, progress: &mut Progress) -> Result<(), Stop> {
         let updates = || self.commands.iter().filter(|c| !c.is_delete());
         for c in updates() {
             let kind = match pack.get(&c.new) {
@@ -444,12 +544,18 @@ impl PushJudge {
             }
         }
         if self.repo.signing == Signing::Required {
-            self.judge_signatures(pack)?;
+            let walk = progress
+                .signatures
+                .get_or_insert_with(|| self.signatures(pack));
+            self.judge_signatures(pack, walk)?;
         }
         if !self.repo.force_push {
             for c in updates().filter(|c| c.name.starts_with("refs/heads/") && !c.old.is_zero()) {
-                self.judge_fast_forward(pack, c)?;
+                self.judge_fast_forward(&progress.lines, c)?;
             }
+        }
+        if self.repo.signing == Signing::Required {
+            self.judge_outside(pack, progress)?;
         }
         Ok(())
     }
@@ -495,22 +601,22 @@ impl PushJudge {
     /// that is neither signed nor the forge's already refuses the push, and so does a name the
     /// pack does not explain: it may be a commit behind a delta nobody could read. That the forge
     /// *has* such an object would prove nothing, because it shares objects between forks.
-    fn judge_signatures(&self, pack: &Contents) -> Result<(), Stop> {
+    ///
+    /// Commits that no ref of the push reaches are judged too: the forge keeps them, and its API
+    /// takes them by name.
+    fn judge_signatures(&self, pack: &Contents, walk: &mut Signatures) -> Result<(), Stop> {
         if pack.unread_commits > 0 {
             return Err(Denied::new("commit_unread", format!("{} commits or tags of this push are too large, or too many, to be read{RESEND}", pack.unread_commits)).into());
         }
-        let tips: HashSet<Oid> = self.advert.refs().map(|r| r.1).collect();
-        let mut theirs: HashSet<Oid> = HashSet::new();
-        let mut seen: HashSet<Oid> = HashSet::new();
-        let mut queue: VecDeque<Oid> = self
-            .commands
-            .iter()
-            .filter(|c| !c.is_delete())
-            .map(|c| c.new)
-            .collect();
+        let Signatures {
+            tips,
+            theirs,
+            seen,
+            queue,
+            loose,
+        } = walk;
         // what no ref of the push reaches comes last: by then most of it is known to be theirs
-        let mut loose = pack.unsigned_commits();
-        while let Some(oid) = queue.pop_front().or_else(|| loose.next().copied()) {
+        while let Some(oid) = queue.pop_front().or_else(|| loose.pop()) {
             if theirs.contains(&oid) || !seen.insert(oid) {
                 continue;
             }
@@ -540,7 +646,12 @@ impl PushJudge {
                 }
             };
             if let Some(why) = why {
-                if !self.is_theirs(oid)? {
+                let is_theirs = self.is_theirs(oid).inspect_err(|_| {
+                    // goes on with this one when the answer is there
+                    seen.remove(&oid);
+                    queue.push_front(oid);
+                })?;
+                if !is_theirs {
                     let what = if pack.get(&oid).is_some() {
                         String::new()
                     } else {
@@ -564,6 +675,28 @@ impl PushJudge {
             }
         }
         Ok(())
+    }
+
+    fn signatures(&self, pack: &Contents) -> Signatures {
+        let pushed = self.commands.iter().filter(|c| !c.is_delete());
+        Signatures {
+            tips: self.advert.refs().map(|r| r.1).collect(),
+            theirs: HashSet::new(),
+            seen: HashSet::new(),
+            queue: pushed.map(|c| c.new).collect(),
+            loose: pack.unsigned_commits().copied().collect(),
+        }
+    }
+
+    /// No delta on an object outside the pack makes a commit, which nobody would have judged.
+    fn judge_outside(&self, pack: &Contents, progress: &Progress) -> Result<(), Stop> {
+        if pack.outside.len() > MAX_OUTSIDE {
+            return Err(Denied::new("commit_unread", format!("the push has differences to {} objects the gateway does not have, more than it asks the forge about{RESEND}", pack.outside.len())).into());
+        }
+        match kinds_question(pack, progress) {
+            [] => Ok(()),
+            names => Err(Stop::AskKinds(names.to_vec())),
+        }
     }
 
     /// Whether a commit is under one of the repository's branches.
@@ -604,28 +737,66 @@ impl PushJudge {
         tips
     }
 
+    /// Follows the parents of each moved branch's new tip through the pack, once for all
+    /// branches that move there.
+    fn lines(&self, pack: &Contents) -> Result<HashMap<Oid, Line>, Denied> {
+        let mut wanted: HashMap<Oid, HashSet<Oid>> = HashMap::new();
+        if !self.repo.force_push {
+            for c in self
+                .commands
+                .iter()
+                .filter(|c| c.name.starts_with("refs/heads/") && !c.is_delete() && !c.old.is_zero())
+            {
+                wanted.entry(c.new).or_default().insert(c.old);
+            }
+        }
+        let mut lines = HashMap::new();
+        let mut steps = 0;
+        for (new, mut olds) in wanted {
+            let mut line = Line::default();
+            let mut seen: HashSet<Oid> = HashSet::from([new]);
+            let mut queue: VecDeque<Oid> = VecDeque::from([new]);
+            while let Some(oid) = queue.pop_front() {
+                if olds.remove(&oid) {
+                    line.passed.insert(oid);
+                }
+                if olds.is_empty() {
+                    break;
+                }
+                match pack.get(&oid) {
+                    Some(Object::Commit { parents, .. }) => {
+                        steps += 1 + parents.len();
+                        queue.extend(parents.iter().filter(|p| seen.insert(**p)))
+                    }
+                    // more than can be asked about need no place: the push is refused before
+                    _ if line.exits.len() <= MAX_QUESTIONS => line.exits.push(oid),
+                    _ => {}
+                }
+                if steps > self.limits.steps {
+                    return Err(Denied::new(
+                        "too_much_history",
+                        "the push moves too many branches with too much new history to follow each; push fewer branches at once",
+                    ));
+                }
+            }
+            lines.insert(new, line);
+        }
+        Ok(lines)
+    }
+
     /// The branch's present tip is in the history of the new one.
     ///
     /// Inside the pack the parents say so. Where they leave it, the forge has the commit, and
     /// whether the present tip is under it is the forge's to say.
-    fn judge_fast_forward(&self, pack: &Contents, c: &Command) -> Result<(), Stop> {
-        let mut seen: HashSet<Oid> = HashSet::from([c.new]);
-        let mut queue: VecDeque<Oid> = VecDeque::from([c.new]);
-        let mut exits = Vec::new();
-        while let Some(oid) = queue.pop_front() {
-            if oid == c.old {
+    fn judge_fast_forward(&self, lines: &HashMap<Oid, Line>, c: &Command) -> Result<(), Stop> {
+        if let Some(line) = lines.get(&c.new) {
+            if line.passed.contains(&c.old) {
                 return Ok(());
             }
-            match pack.get(&oid) {
-                Some(Object::Commit { parents, .. }) => {
-                    queue.extend(parents.iter().filter(|p| seen.insert(**p)))
+            for e in &line.exits {
+                if self.ask(c.old, *e)? {
+                    return Ok(());
                 }
-                _ => exits.push(oid),
-            }
-        }
-        for e in exits {
-            if self.ask(c.old, e)? {
-                return Ok(());
             }
         }
         Err(Denied::new(
@@ -693,6 +864,12 @@ fn unread_hint(pack: &Contents) -> String {
     }
 }
 
+/// The next objects whose kind is to be asked for.
+fn kinds_question<'a>(pack: &'a Contents, progress: &Progress) -> &'a [Oid] {
+    let left = pack.outside.get(progress.plain..).unwrap_or_default();
+    &left[..left.len().min(MAX_KINDS)]
+}
+
 /// Where the first flush ends, if it is there. `at` remembers the lines already looked at: a
 /// sender that sends byte by byte must not have them all read again each time.
 fn section_end(buf: &[u8], at: &mut usize) -> Result<Option<usize>, pktline::PktError> {
@@ -706,7 +883,7 @@ fn section_end(buf: &[u8], at: &mut usize) -> Result<Option<usize>, pktline::Pkt
 }
 
 /// The rules of `git check-ref-format`, for a full name.
-fn check_ref(name: &str) -> Result<(), &'static str> {
+pub(crate) fn check_ref(name: &str) -> Result<(), &'static str> {
     const BAD: &str = "not a name git takes for a ref";
     let bytes_ok = name
         .bytes()
@@ -729,23 +906,4 @@ fn list(patterns: &[String]) -> String {
     } else {
         patterns.join(", ")
     }
-}
-
-/// Text from the zone or the forge for a message: no control character, no character that
-/// changes how the rest reads, and not much of it.
-fn plain(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if out.len() > 600 {
-            out.push('…');
-            break;
-        }
-        match c {
-            ' '..='~' => out.push(c),
-            c if c.is_alphanumeric() => out.push(c),
-            '…' => out.push(c),
-            c => out.extend(c.escape_unicode()),
-        }
-    }
-    out
 }

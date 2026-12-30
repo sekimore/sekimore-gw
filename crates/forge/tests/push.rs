@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use sekimore_gw_forge::Oid;
-use sekimore_gw_forge::pack::Limits;
+use sekimore_gw_forge::pack::{Kind, Limits};
 use sekimore_gw_forge::pktline;
 use sekimore_gw_forge::push::{PushJudge, Question, Verdict};
 use sekimore_gw_forge::rules::{Forge, Service};
@@ -13,12 +13,16 @@ use sekimore_gw_forge::rules::{Forge, Service};
 const STRICT: &str = "mode: read-write, push: ['feature/*'], tags: ['v*'], signing: required";
 
 fn judge(rules: &str, refs: &[(&str, Oid)]) -> PushJudge {
+    judge_with(rules, refs, Limits::default())
+}
+
+fn judge_with(rules: &str, refs: &[(&str, Oid)], limits: Limits) -> PushJudge {
     let doc = format!("repos: [{{name: org/app, {rules}}}]");
     let forge = Forge::new(&serde_yaml_ng::from_str(&doc).unwrap()).unwrap();
     let auth = forge
         .authorize_git("org/app", Service::ReceivePack)
         .unwrap();
-    PushJudge::new(&auth, advert(refs), Limits::default()).unwrap()
+    PushJudge::new(&auth, advert(refs), limits).unwrap()
 }
 
 type Outcome = Result<Vec<Question>, (&'static str, String)>;
@@ -26,6 +30,16 @@ type Outcome = Result<Vec<Question>, (&'static str, String)>;
 /// Runs a whole push. The answers are the pairs of (ancestor, descendant) that are true. Gives
 /// back what went upstream, and the questions or the kind of the refusal.
 fn run(j: &mut PushJudge, body: &[u8], step: usize, yes: &[(Oid, Oid)]) -> (Vec<u8>, Outcome) {
+    run_with_kinds(j, body, step, yes, |_| Some(Kind::Blob))
+}
+
+fn run_with_kinds(
+    j: &mut PushJudge,
+    body: &[u8],
+    step: usize,
+    yes: &[(Oid, Oid)],
+    mut kind_of: impl FnMut(Oid) -> Option<Kind>,
+) -> (Vec<u8>, Outcome) {
     let (mut out, mut asked) = (Vec::new(), Vec::new());
     for part in body.chunks(step) {
         if let Err(d) = j.feed(part, &mut out) {
@@ -38,6 +52,11 @@ fn run(j: &mut PushJudge, body: &[u8], step: usize, yes: &[(Oid, Oid)]) -> (Vec<
             Ok(Verdict::Ask(q)) => {
                 asked.push(q);
                 j.answer(q, Ok(yes.contains(&(q.ancestor, q.descendant))));
+            }
+            Ok(Verdict::AskKinds(names)) => {
+                assert!((1..=100).contains(&names.len()));
+                let kinds = names.iter().copied().map(&mut kind_of).collect();
+                j.answer_kinds(&names, Ok(kinds));
             }
             Err(d) => return (out, Err((d.kind, d.message))),
         }
@@ -524,4 +543,290 @@ fn commands_sent_byte_by_byte_are_read_once() {
     let (_, r) = run(&mut judge(STRICT, &[]), &body, 1, &[]);
     assert_eq!(r.unwrap_err().0, "malformed");
     assert!(started.elapsed().as_secs() < 10);
+}
+
+const REQUIRED: &str = "mode: read-write, push: ['feature/*'], signing: required";
+
+#[test]
+fn an_unsigned_commit_cannot_hide_behind_a_difference() {
+    let base = commit(&[], false, "main");
+    let main = commit_oid(&base);
+    let good = commit(&[main], true, "good");
+    let evil = commit(&[main], false, "unsigned, and no ref names it");
+    let push = |e: Vec<Entry>| {
+        let mut all = vec![Entry::Whole(COMMIT, good.clone())];
+        all.extend(e);
+        [
+            commands(&[(Oid::ZERO, commit_oid(&good), "refs/heads/feature/x")]),
+            pack(&all),
+        ]
+        .concat()
+    };
+    let judged = |rules: &str, body: &[u8], kind: Option<Kind>| {
+        let mut names = Vec::new();
+        let (out, r) = run_with_kinds(
+            &mut judge(rules, &[("refs/heads/main", main)]),
+            body,
+            1000,
+            &[],
+            |o| {
+                names.push(o);
+                kind
+            },
+        );
+        assert_eq!(complete(&out), r.is_ok());
+        (r.map_or_else(|e| e.0, |_| "ok"), names.len())
+    };
+    let whole = push(vec![Entry::Whole(COMMIT, evil.clone())]);
+    assert_eq!(judged(REQUIRED, &whole, None), ("commit_not_signed", 0));
+    let thin = push(vec![Entry::Ref(main, delta(&base, &evil))]);
+    for (kind, want) in [
+        (Some(Kind::Commit), "commit_unread"),
+        (Some(Kind::Tag), "commit_unread"),
+        (None, "commit_unread"),
+        (Some(Kind::Tree), "ok"),
+        (Some(Kind::Blob), "ok"),
+    ] {
+        assert_eq!(judged(REQUIRED, &thin, kind), (want, 1), "{kind:?}");
+    }
+    // a difference to the difference: the base outside is what counts, and it is one question
+    let chain = push(vec![
+        Entry::Ref(main, delta(&base, &good)),
+        Entry::Ofs(1, delta(&good, &evil)),
+    ]);
+    assert_eq!(
+        judged(REQUIRED, &chain, Some(Kind::Commit)),
+        ("commit_unread", 1)
+    );
+    // where no signature is asked for, neither is this
+    let optional = "mode: read-write, push: ['feature/*']";
+    assert_eq!(judged(optional, &thin, None), ("ok", 0));
+    // many bases: a hundred at a time, and an end to it
+    let many = |n: u32| {
+        push(
+            (0..n)
+                .map(|i| Entry::Ref(Oid::of("blob", &i.to_be_bytes()), delta(b"a", b"b")))
+                .collect(),
+        )
+    };
+    for (n, want) in [
+        (100, ("ok", 100)),
+        (101, ("ok", 101)),
+        (2000, ("ok", 2000)),
+        (2001, ("commit_unread", 0)),
+    ] {
+        assert_eq!(judged(REQUIRED, &many(n), Some(Kind::Tree)), want);
+    }
+    // no answer, or one for fewer, is a refusal
+    for a in [Err("timeout".to_string()), Ok(vec![])] {
+        let mut j = judge(REQUIRED, &[("refs/heads/main", main)]);
+        let mut out = Vec::new();
+        j.feed(&thin, &mut out).unwrap();
+        assert_eq!(j.finish(&mut out), Ok(Verdict::AskKinds(vec![main])));
+        j.answer_kinds(&[main], a);
+        assert_eq!(j.finish(&mut out).unwrap_err().kind, "forge_silent");
+        assert!(!complete(&out));
+    }
+}
+
+/// `n` commits in one line on `root`, and the last of them.
+fn line(root: Oid, n: usize) -> (Vec<Entry>, Vec<Oid>) {
+    let mut names = vec![root];
+    let entries = (0..n).map(|i| {
+        let c = commit(&names[names.len() - 1..], false, &i.to_string());
+        names.push(commit_oid(&c));
+        Entry::Whole(COMMIT, c)
+    });
+    let entries = entries.collect();
+    (entries, names)
+}
+
+#[test]
+fn history_is_walked_once_and_not_without_end() {
+    let root = Oid::of("commit", b"root");
+    let (entries, names) = line(root, 2000);
+    let p = pack(&entries);
+    let refs: Vec<String> = (0..500)
+        .map(|i| format!("refs/heads/feature/{i}"))
+        .collect();
+    let steps = |to: &dyn Fn(usize) -> Oid, limit: usize| {
+        let at: Vec<(&str, Oid)> = refs.iter().map(|r| (r.as_str(), root)).collect();
+        let cmds: Vec<(Oid, Oid, &str)> = refs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (root, to(i), r.as_str()))
+            .collect();
+        let limits = Limits {
+            steps: limit,
+            ..Limits::default()
+        };
+        let mut j = judge_with("mode: read-write, push: ['feature/*']", &at, limits);
+        kind(&mut j, &[commands(&cmds), p.clone()].concat(), &[])
+    };
+    // all to one commit: one walk of 2000 commits with a parent each, however many branches
+    let last = names[2000];
+    assert_eq!(steps(&|_| last, 4000), "ok");
+    assert_eq!(steps(&|_| last, 3999), "too_much_history");
+    // each to its own
+    let own = |i: usize| names[2000 - i];
+    assert_eq!(steps(&own, 100_000), "too_much_history");
+    assert_eq!(steps(&own, 2_000_000), "ok");
+}
+
+#[test]
+fn the_walk_for_signatures_goes_on_after_a_question() {
+    // twenty lines, each on a commit of its own that only the forge knows
+    let outs: Vec<Oid> = (0..20u8).map(|i| Oid::of("commit", &[i])).collect();
+    let mut entries = Vec::new();
+    let mut tips = Vec::new();
+    for o in &outs {
+        let c = commit(&[*o], true, "m");
+        tips.push(commit_oid(&c));
+        entries.push(Entry::Whole(COMMIT, c));
+    }
+    let top = commit(&tips, true, "all");
+    entries.push(Entry::Whole(COMMIT, top.clone()));
+    let main = Oid::of("commit", b"main");
+    let body = [
+        commands(&[(Oid::ZERO, commit_oid(&top), "refs/heads/feature/x")]),
+        pack(&entries),
+    ]
+    .concat();
+    let yes: Vec<(Oid, Oid)> = outs.iter().map(|o| (*o, main)).collect();
+    let refs = [("refs/heads/main", main)];
+    let (_, r) = run(&mut judge(REQUIRED, &refs), &body, 1000, &yes);
+    assert_eq!(r.unwrap().len(), 20);
+    assert_eq!(
+        kind(&mut judge(REQUIRED, &refs), &body, &yes[..19]),
+        "commit_not_signed"
+    );
+}
+
+#[test]
+fn a_message_changes_nothing_on_a_terminal() {
+    let blob = b"x".to_vec();
+    let name = "refs/heads/feature/\u{9b}2J\u{202e}x\u{200b}\u{85}";
+    let body = [
+        commands(&[(Oid::ZERO, Oid::of("blob", &blob), name)]),
+        pack(&[Entry::Whole(BLOB, blob)]),
+    ]
+    .concat();
+    let mut j = judge("mode: read-write, push: ['feature/*']", &[]);
+    let (kind, message) = run(&mut j, &body, 1000, &[]).1.unwrap_err();
+    assert_eq!(kind, "not_a_commit");
+    assert!(
+        message.contains(r"\u{9b}2J\u{202e}x\u{200b}\u{85}"),
+        "{message}"
+    );
+    assert!(message.chars().all(|c| matches!(c, ' '..='~')), "{message}");
+}
+
+/// libgit2 names the bases of its deltas, git too where it is not told of `ofs-delta`. A base may
+/// then be a delta of the same pack, whose name only applying it tells.
+#[test]
+fn deltas_that_name_deltas_of_the_same_pack() {
+    let dir = std::env::temp_dir().join(format!("sekimore-gw-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str], input: &str| {
+        use std::io::Write;
+        let mut p = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = p.wait_with_output().unwrap();
+        assert!(o.status.success());
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q", "."], "");
+    let mut names = String::new();
+    for i in 0..30 {
+        let text: String = (0..200)
+            .map(|k| format!("line {k} {}\n", if k < i * 3 { i } else { 0 }))
+            .collect();
+        names += &git(&["hash-object", "-w", "--stdin"], &text);
+        names += "\n";
+    }
+    let main = Oid::of("commit", b"main");
+    let commands = commands(&[(main, main, "refs/heads/feature/x")]);
+    let refs = [("refs/heads/main", main), ("refs/heads/feature/x", main)];
+    for by_place in [true, false] {
+        let mut args = vec!["pack-objects", "-q", "--window=50", "--depth=50", "p"];
+        if by_place {
+            args.push("--delta-base-offset");
+        }
+        let made = git(&args, &names);
+        let p = std::fs::read(dir.join(format!("p-{made}.pack"))).unwrap();
+        let depth = git(&["verify-pack", "-v", &format!("p-{made}.idx")], "");
+        assert!(depth.contains("chain length = 5"), "no chain to test with");
+        let body = [commands.clone(), p].concat();
+        let (_, r) = run_with_kinds(&mut judge(REQUIRED, &refs), &body, 1000, &[], |o| {
+            panic!("asked for {o}")
+        });
+        assert_eq!(r, Ok(vec![]), "by place: {by_place}");
+        // without room for it, what was not named is asked for, and nobody knows it
+        let limits = Limits {
+            plain: 0,
+            ..Limits::default()
+        };
+        let mut asked = 0;
+        let (_, r) = run_with_kinds(
+            &mut judge_with(REQUIRED, &refs, limits),
+            &body,
+            1000,
+            &[],
+            |_| {
+                asked += 1;
+                None
+            },
+        );
+        assert_eq!((asked == 0, r.is_ok()), (by_place, by_place));
+        if let Err((kind, why)) = r {
+            assert!(
+                kind == "commit_unread" && why.contains("push --no-thin"),
+                "{why}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_answer_to_another_question_is_not_taken() {
+    let main = Oid::of("commit", b"main");
+    let good = commit(&[main], true, "good");
+    let mut all = vec![Entry::Whole(COMMIT, good.clone())];
+    all.extend(
+        (0..150u32).map(|i| Entry::Ref(Oid::of("blob", &i.to_be_bytes()), delta(b"a", b"b"))),
+    );
+    let body = [
+        commands(&[(Oid::ZERO, commit_oid(&good), "refs/heads/feature/x")]),
+        pack(&all),
+    ]
+    .concat();
+    let mut j = judge(REQUIRED, &[("refs/heads/main", main)]);
+    let mut out = Vec::new();
+    j.feed(&body, &mut out).unwrap();
+    let mut ask = |j: &mut PushJudge| match j.finish(&mut out) {
+        Ok(Verdict::AskKinds(n)) => n,
+        other => panic!("{other:?}"),
+    };
+    let first = ask(&mut j);
+    let blobs = |n: usize| Ok(vec![Some(Kind::Blob); n]);
+    j.answer_kinds(&first, blobs(100));
+    // the first answer again, and a part of it as long as what is left
+    j.answer_kinds(&first, blobs(100));
+    j.answer_kinds(&first[..50], blobs(50));
+    let second = ask(&mut j);
+    assert_eq!(second.len(), 50);
+    assert!(second.iter().all(|o| !first.contains(o)));
+    j.answer_kinds(&second, blobs(50));
+    // and one that nobody asked for
+    j.answer_kinds(&[], Err("late".into()));
+    assert_eq!(j.finish(&mut out), Ok(Verdict::Allowed));
 }

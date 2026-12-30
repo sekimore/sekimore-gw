@@ -1,9 +1,11 @@
 //! The handlers that need nothing but the head of the request.
 
+use std::sync::Arc;
+
 use http::Method;
 use sekimore_gw_core::HandlerKind;
 
-use crate::{Body, Forward, Handler, Judging, Refusal, Request, Verdict};
+use crate::{Body, Forward, Handler, Judging, Refusal, Request, Upstream, Verdict};
 
 /// The handler for a kind.
 pub fn of(kind: HandlerKind) -> &'static dyn Handler {
@@ -16,7 +18,7 @@ pub fn of(kind: HandlerKind) -> &'static dyn Handler {
 struct ReadOnly;
 
 impl Handler for ReadOnly {
-    fn judge(&self, request: Request<Body>) -> Judging<'_> {
+    fn judge<'a>(&'a self, request: Request<Body>, _: Arc<dyn Upstream>) -> Judging<'a> {
         let v = match read_only(
             request.method(),
             request.uri().path(),
@@ -58,7 +60,7 @@ fn read_only(m: &Method, path: &str, query: Option<&str>) -> Result<&'static str
 struct All;
 
 impl Handler for All {
-    fn judge(&self, request: Request<Body>) -> Judging<'_> {
+    fn judge<'a>(&'a self, request: Request<Body>, _: Arc<dyn Upstream>) -> Judging<'a> {
         Box::pin(std::future::ready(Verdict::Forward(Forward {
             operation: "forward".into(),
             request,

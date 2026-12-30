@@ -14,8 +14,9 @@ fn bad(why: &str) -> Refusal {
     Refusal::new(StatusCode::BAD_REQUEST, why)
 }
 
-/// `name`: the server name of the TLS connection, normalized.
-pub fn check<B>(r: &Request<B>, name: &str) -> Result<(), Refusal> {
+/// `name`: the server name of the TLS connection, normalized. `escaped_slashes`: what
+/// `Handler::reads_escaped_slashes` says.
+pub fn check<B>(r: &Request<B>, name: &str, escaped_slashes: bool) -> Result<(), Refusal> {
     if [Method::CONNECT, Method::TRACE].contains(r.method()) {
         return Err(bad("this method is not supported"));
     }
@@ -43,13 +44,14 @@ pub fn check<B>(r: &Request<B>, name: &str) -> Result<(), Refusal> {
     {
         return Err(bad("a Transfer-Encoding other than chunked"));
     }
-    path(r.uri().path()).map_err(bad)
+    path(r.uri().path(), escaped_slashes).map_err(bad)
 }
 
 /// Refuses what one reader could take for another path than the next: `.` and `..`, empty
 /// segments, backslashes, and all of these, `/` and control bytes written with `%`. Some servers
-/// drop what follows a `;` in a segment, so what is before it counts as well.
-fn path(p: &str) -> Result<(), &'static str> {
+/// drop what follows a `;` in a segment, so what is before it counts as well. Where an encoded `/`
+/// may pass, the path is held to the rest also as if it were a plain one.
+fn path(p: &str, escaped_slashes: bool) -> Result<(), &'static str> {
     // `OPTIONS *`, which is about the server as a whole
     let Some(rest) = p.strip_prefix('/') else {
         return Err("the path does not begin with /");
@@ -63,6 +65,7 @@ fn path(p: &str) -> Result<(), &'static str> {
                 return Err("bad % in the path");
             };
             match (h * 16 + l) as u8 {
+                b'/' if escaped_slashes => b'/',
                 b'/' | b'\\' | b'%' => return Err("an encoded /, \\ or % in the path"),
                 c => c,
             }
@@ -101,7 +104,7 @@ mod tests {
             "/a%20b/%E3%81%82",
             "/a;v=1/b;..",
         ] {
-            assert_eq!(path(p), Ok(()), "{p}");
+            assert_eq!(path(p, false), Ok(()), "{p}");
         }
         for p in [
             "/a/..;/b",
@@ -132,7 +135,40 @@ mod tests {
             "/a%0d%0a",
             "/%7f",
         ] {
-            assert!(path(p).is_err(), "{p}");
+            assert!(path(p, false).is_err(), "{p}");
+        }
+        for p in ["/a%2Fb/c", "/a%2Fb;v=1/c", "/a;v=1%2Fb", "/a%2F.b;.."] {
+            assert_eq!(path(p, true), Ok(()), "{p}");
+            assert!(path(p, false).is_err(), "{p}");
+        }
+        for p in [
+            // what follows a `;` dropped, before or after an encoded `/` is one
+            "/a%2F..;%2Fb",
+            "/a%2F..;x/b",
+            "/a%2F%2e%2E%3B%2Fb",
+            "/a;x%2F..%2Fb",
+            "/a%2F.;",
+            "/a%2F;x%2Fb",
+            "/..;%2Fa",
+            "/a%2f..%2Fb",
+            "/a/%2e%2e%2fb",
+            "/a%2F/b",
+            "/%2Fa",
+            "/a%5cb",
+            "/a%252Fb",
+        ] {
+            assert!(path(p, true).is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn a_coded_body_is_refused_whatever_the_handler_reads() {
+        for (v, ok) in [("chunked", true), ("gzip, chunked", false)] {
+            for escaped_slashes in [false, true] {
+                let r = Request::post("/a").header(HOST, "api.example");
+                let r = r.header(TRANSFER_ENCODING, v).body(()).unwrap();
+                assert_eq!(check(&r, "api.example", escaped_slashes).is_ok(), ok, "{v}");
+            }
         }
     }
 
@@ -141,7 +177,7 @@ mod tests {
         for h in hosts {
             r = r.header(HOST, *h);
         }
-        check(&r.body(()).unwrap(), "api.example")
+        check(&r.body(()).unwrap(), "api.example", false)
             .map_or_else(|e| e.response.status().as_u16(), |()| 200)
     }
 
@@ -173,7 +209,7 @@ mod tests {
             for v in v {
                 r = r.header(TRANSFER_ENCODING, *v);
             }
-            check(&r.body(()).unwrap(), "api.example").is_ok()
+            check(&r.body(()).unwrap(), "api.example", false).is_ok()
         };
         assert!(coded(&[]) && coded(&["chunked"]) && coded(&["Chunked "]));
         for v in [
@@ -193,7 +229,7 @@ mod tests {
                 .method(m)
                 .uri("/")
                 .header(HOST, "api.example");
-            assert!(check(&r.body(()).unwrap(), "api.example").is_err());
+            assert!(check(&r.body(()).unwrap(), "api.example", false).is_err());
         }
     }
 }
