@@ -1,0 +1,755 @@
+//! What a requested `config.yml` would change, for a person who decides about it.
+
+use std::collections::{HashMap, HashSet};
+
+use sekimore_gw_core::{AllowList, Pattern, RuleSet};
+use serde::Serialize;
+use serde_yaml_ng::Value;
+
+use crate::ConfigError;
+use crate::rules::{NOT_YET, PROJECT_KEYS, Project, Settings, document, effective};
+use crate::yaml::shown;
+
+/// A top-level key that is not the gateway's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherKey {
+    /// As it is in the document, to compare with. Can hold anything: not to be shown
+    pub key: String,
+    /// The same, safe to show
+    pub shown: String,
+    /// Whether the caller named it as its own; if not, it is why the document is refused
+    pub callers: bool,
+}
+
+/// A document read once: the project's part, or why it is refused, and the keys of others,
+/// which are there also when it is refused (None if it does not even read as a mapping).
+pub struct Request {
+    pub project: Result<Project, ConfigError>,
+    pub others_keys: Option<Vec<OtherKey>>,
+}
+
+impl Request {
+    pub fn read(bytes: &[u8], callers_keys: &[String]) -> Request {
+        let m = match document(bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                return Request {
+                    project: Err(e),
+                    others_keys: None,
+                };
+            }
+        };
+        let others = m
+            .keys()
+            .filter_map(Value::as_str)
+            .filter(|k| !PROJECT_KEYS.contains(k) && !NOT_YET.contains(k))
+            .map(|k| OtherKey {
+                key: k.to_string(),
+                shown: shown(k),
+                callers: callers_keys.iter().any(|c| c == k),
+            })
+            .collect();
+        Request {
+            others_keys: Some(others),
+            project: Project::from_document(m, callers_keys),
+        }
+    }
+}
+
+/// One line of a `config.yml` as a person is shown it: a key and one entry, normalized.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct Line {
+    pub key: &'static str,
+    pub entry: String,
+}
+
+/// What a changed line does to what is enforced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    /// Something it covers is refused now and would pass
+    Opens,
+    /// Something it covers passes now and would be refused
+    Closes,
+    /// Neither: another entry, the ceiling or the person's own settings decide there
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Change {
+    #[serde(flatten)]
+    pub line: Line,
+    pub effect: Effect,
+}
+
+/// What a requested `config.yml` would change against the approved one.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Changes {
+    /// Whether anything at all, in either zone, would pass that is refused now
+    pub opens: bool,
+    pub removed: Vec<Change>,
+    pub added: Vec<Change>,
+}
+
+/// An entry the ceiling cuts.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Cut {
+    #[serde(flatten)]
+    pub line: Line,
+    /// Nothing of the entry is left; otherwise some names under its wildcard are cut
+    pub whole: bool,
+    /// Entries of the ceiling that do it: the first ones, up to `MAX_CUT_BY`
+    pub by: Vec<String>,
+    pub by_count: usize,
+}
+
+pub const MAX_CUT_BY: usize = 20;
+
+impl Project {
+    /// Every entry once, in the order of the file.
+    fn lines(&self) -> Result<Vec<(Line, Pattern)>, ConfigError> {
+        let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
+        let mut out: Vec<(Line, Pattern)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (key, names, tcp) in [
+            ("allow_domains", &base.add, &vec![]),
+            ("allow_tcp", &AllowList::default(), &base.add_tcp),
+            ("trusted.add", &diff.add, &diff.add_tcp),
+            ("trusted.remove", &diff.remove, &diff.remove_tcp),
+        ] {
+            let names = names.patterns().iter().map(|p| (p.to_string(), p.clone()));
+            let tcp = tcp
+                .iter()
+                .map(|(h, p)| (format!("{h}:{p}"), Pattern::Exact(h.clone())));
+            for (entry, pattern) in names.chain(tcp) {
+                let line = Line { key, entry };
+                if seen.insert(line.clone()) {
+                    out.push((line, pattern));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// What passes under one set of rules and not under another.
+#[derive(Default)]
+struct Differs {
+    names: Vec<String>,
+    tcp: Vec<(String, u16)>,
+}
+
+/// The changed lines, found by the name at the end of their entry.
+struct ByBase<'a>(HashMap<&'a str, Vec<usize>>);
+
+impl ByBase<'_> {
+    fn of(lines: &[(Line, Pattern)]) -> ByBase<'_> {
+        let mut m: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, (_, p)) in lines.iter().enumerate() {
+            m.entry(p.base()).or_default().push(i);
+        }
+        ByBase(m)
+    }
+
+    /// Those whose pattern can match `name`.
+    fn near<'b>(&'b self, name: &'b str) -> impl Iterator<Item = usize> + 'b {
+        parents(name)
+            .filter_map(|n| self.0.get(n))
+            .flatten()
+            .copied()
+    }
+}
+
+/// `name` and every name it is under.
+fn parents(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |n| n.split_once('.').map(|(_, up)| up))
+}
+
+/// `approved` is None before the first approval: nothing passes then. Both are taken as they
+/// would be enforced, with the ceiling and the person's difference for `project`.
+///
+/// Whether an entry opens or closes is not read off its key: dropping one from `trusted.remove`
+/// opens, and adding a name that a wildcard already covers does nothing. The rules before and
+/// after are asked about a set of names that stands for all: for each name in any entry, that
+/// name and one under it that no entry has. Any other name is judged like one of these.
+pub fn changes(
+    approved: Option<&Project>,
+    requested: &Project,
+    s: &Settings,
+    project: &str,
+) -> Result<Changes, ConfigError> {
+    let old = approved.map_or(Ok(Vec::new()), Project::lines)?;
+    let new = requested.lines()?;
+    let only = |a: &[(Line, Pattern)], b: &[(Line, Pattern)]| -> Vec<(Line, Pattern)> {
+        let b: HashSet<&Line> = b.iter().map(|(l, _)| l).collect();
+        a.iter().filter(|(l, _)| !b.contains(l)).cloned().collect()
+    };
+    let (removed, added) = (only(&old, &new), only(&new, &old));
+
+    let deny = s.deny()?;
+    let own = match s.projects.get(project) {
+        Some(o) => o.trusted.layer("trusted")?,
+        None => Default::default(),
+    };
+    let written = old.iter().chain(&new).map(|(_, p)| p);
+    let persons = [&deny, &own.add, &own.remove];
+    let bases: HashSet<&str> = written
+        .chain(persons.into_iter().flat_map(AllowList::patterns))
+        .map(Pattern::base)
+        .collect();
+    // no name in an entry has a `?`
+    let names: Vec<String> = bases
+        .iter()
+        .flat_map(|b| [b.to_string(), format!("?.{b}")])
+        .collect();
+
+    let mut of_removed = vec![Effect::None; removed.len()];
+    let mut of_added = vec![Effect::None; added.len()];
+    let mut any = false;
+    for trusted in [false, true] {
+        let before = match approved {
+            Some(p) => effective(p, s, project, trusted)?,
+            None => RuleSet::default(),
+        };
+        let after = effective(requested, s, project, trusted)?;
+        let gone = differs(&before, &after, &names);
+        let come = differs(&after, &before, &names);
+        any |= !come.names.is_empty() || !come.tcp.is_empty();
+        for (lines, effects, is_added) in [
+            (&removed, &mut of_removed, false),
+            (&added, &mut of_added, true),
+        ] {
+            let near = ByBase::of(lines);
+            for (what, effect) in [(&gone, Effect::Closes), (&come, Effect::Opens)] {
+                // the direction a line can work in: more allowed or less removed opens
+                let works = |l: &Line| {
+                    let allows = l.key != "trusted.remove";
+                    (allows == is_added) == (effect == Effect::Opens)
+                        && (trusted || !l.key.starts_with("trusted."))
+                };
+                let mut mark = |name: &str, port: Option<u16>| {
+                    for i in near.near(name) {
+                        let Some((l, p)) = lines.get(i) else { continue };
+                        let covers = match (l.port(), port) {
+                            (Some(a), Some(b)) => a == b,
+                            (Some(_), None) => false,
+                            // a name removed is removed for every port; one added is not
+                            // added for any
+                            (None, Some(_)) => l.key == "trusted.remove",
+                            (None, None) => true,
+                        };
+                        if covers && works(l) && p.matches(name) {
+                            effects[i] = effect;
+                        }
+                    }
+                };
+                what.names.iter().for_each(|n| mark(n, None));
+                what.tcp.iter().for_each(|(n, p)| mark(n, Some(*p)));
+            }
+        }
+    }
+    let with = |lines: Vec<(Line, Pattern)>, effects: Vec<Effect>| {
+        lines
+            .into_iter()
+            .zip(effects)
+            .map(|((line, _), effect)| Change { line, effect })
+            .collect()
+    };
+    Ok(Changes {
+        opens: any,
+        removed: with(removed, of_removed),
+        added: with(added, of_added),
+    })
+}
+
+/// What passes in `a` and not in `b`.
+fn differs(a: &RuleSet, b: &RuleSet, names: &[String]) -> Differs {
+    let b_tcp: HashSet<_> = b.tcp().iter().collect();
+    Differs {
+        names: names
+            .iter()
+            .filter(|n| a.allows_name(n) && !b.allows_name(n))
+            .cloned()
+            .collect(),
+        tcp: a
+            .tcp()
+            .iter()
+            .filter(|e| !b_tcp.contains(e))
+            .cloned()
+            .collect(),
+    }
+}
+
+impl Line {
+    /// Of a `host:port` entry.
+    fn port(&self) -> Option<u16> {
+        self.entry.split_once(':').and_then(|(_, p)| p.parse().ok())
+    }
+}
+
+/// The entries of `p` that open something the ceiling denies.
+pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> {
+    let deny = s.deny()?;
+    let mut out = Vec::new();
+    for (line, pattern) in p.lines()? {
+        if line.key == "trusted.remove" {
+            continue;
+        }
+        let whole = deny.patterns().iter().find(|d| d.covers(&pattern));
+        let by: Vec<&Pattern> = match whole {
+            Some(d) => vec![d],
+            None => deny
+                .patterns()
+                .iter()
+                .filter(|d| d.meets(&pattern))
+                .collect(),
+        };
+        if !by.is_empty() {
+            out.push(Cut {
+                line,
+                whole: whole.is_some(),
+                by: by.iter().take(MAX_CUT_BY).map(|d| d.to_string()).collect(),
+                by_count: by.len(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn p(text: &str) -> Project {
+        Project::read(text.as_bytes(), &[]).unwrap()
+    }
+
+    fn s(text: &str) -> Settings {
+        Settings::read(text.as_bytes()).unwrap()
+    }
+
+    fn diff_with(old: &str, new: &str, settings: &str) -> (bool, Vec<String>) {
+        let c = changes(Some(&p(old)), &p(new), &s(settings), "shop").unwrap();
+        let line = |sign: &str, c: &Change| {
+            format!("{sign}{} {} {:?}", c.line.key, c.line.entry, c.effect).to_lowercase()
+        };
+        let removed = c.removed.iter().map(|c| line("-", c));
+        (
+            c.opens,
+            removed
+                .chain(c.added.iter().map(|c| line("+", c)))
+                .collect(),
+        )
+    }
+
+    fn diff(old: &str, new: &str) -> (bool, Vec<String>) {
+        diff_with(old, new, "{}")
+    }
+
+    fn is(got: (bool, Vec<String>), opens: bool, lines: &[&str]) {
+        assert_eq!(got, (opens, lines.iter().map(|l| l.to_string()).collect()));
+    }
+
+    #[test]
+    fn layout_order_case_and_repeats_are_no_change() {
+        let a = "allow_domains: [pypi.org, .example.com]\nallow_tcp: ['git.example:22']\n\
+                 trusted: {add: ['*.cloud.example', 'deploy.example:22'], remove: [pypi.org]}\n";
+        let b = "# moved\nallow_tcp:\n- git.example:22\ntrusted: {remove: [PyPI.org.], \
+                 add: ['deploy.example:22', '*.cloud.example']}\n\
+                 allow_domains: [.example.com, pypi.org, pypi.org]\n";
+        is(diff(a, b), false, &[]);
+    }
+
+    /// Each kind of entry, added and removed, in each section, where it changes something.
+    #[test]
+    fn every_kind_of_entry_opens_or_closes() {
+        let base = "allow_domains: [.corp.example]\nallow_tcp: ['git.corp.example:22']\n";
+        for (with, line, opens) in [
+            (
+                "allow_domains: [.corp.example, a.example]\nallow_tcp: ['git.corp.example:22']\n",
+                "allow_domains a.example",
+                true,
+            ),
+            (
+                "allow_domains: [.corp.example, '*.b.example']\nallow_tcp: ['git.corp.example:22']\n",
+                "allow_domains *.b.example",
+                true,
+            ),
+            (
+                "allow_domains: [.corp.example]\nallow_tcp: ['git.corp.example:22', 'h.example:22']\n",
+                "allow_tcp h.example:22",
+                true,
+            ),
+            // the name passes already, TCP to it does not
+            (
+                "allow_domains: [.corp.example]\nallow_tcp: ['git.corp.example:22', 'a.corp.example:22']\n",
+                "allow_tcp a.corp.example:22",
+                true,
+            ),
+            (
+                &format!("{base}trusted: {{add: [a.example]}}"),
+                "trusted.add a.example",
+                true,
+            ),
+            (
+                &format!("{base}trusted: {{add: [.b.example]}}"),
+                "trusted.add .b.example",
+                true,
+            ),
+            (
+                &format!("{base}trusted: {{add: ['h.example:22']}}"),
+                "trusted.add h.example:22",
+                true,
+            ),
+            (
+                &format!("{base}trusted: {{remove: [secret.corp.example]}}"),
+                "trusted.remove secret.corp.example",
+                false,
+            ),
+            (
+                &format!("{base}trusted: {{remove: ['*.corp.example']}}"),
+                "trusted.remove *.corp.example",
+                false,
+            ),
+            (
+                &format!("{base}trusted: {{remove: ['git.corp.example:22']}}"),
+                "trusted.remove git.corp.example:22",
+                false,
+            ),
+        ] {
+            let word = |o: bool| if o { "opens" } else { "closes" };
+            is(
+                diff(base, with),
+                opens,
+                &[&format!("+{line} {}", word(opens))],
+            );
+            is(
+                diff(with, base),
+                !opens,
+                &[&format!("-{line} {}", word(!opens))],
+            );
+        }
+        // a bare name taken away for the trusted zone also takes TCP to it
+        let tcp = "allow_tcp: ['git.example:22']\n";
+        let less =
+            "allow_tcp: ['git.example:22']\ntrusted: {remove: [.example.org, git.example]}\n";
+        is(
+            diff(tcp, less),
+            false,
+            &[
+                "+trusted.remove .example.org none",
+                "+trusted.remove git.example closes",
+            ],
+        );
+        is(
+            diff(less, tcp),
+            true,
+            &[
+                "-trusted.remove .example.org none",
+                "-trusted.remove git.example opens",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_entry_that_another_one_covers_does_nothing() {
+        let wide = "allow_domains: [.corp.example]";
+        let both = "allow_domains: [.corp.example, a.corp.example, '*.corp.example']";
+        is(
+            diff(wide, both),
+            false,
+            &[
+                "+allow_domains a.corp.example none",
+                "+allow_domains *.corp.example none",
+            ],
+        );
+        // taking the narrow one away looks like less, and is not
+        is(
+            diff(both, wide),
+            false,
+            &[
+                "-allow_domains a.corp.example none",
+                "-allow_domains *.corp.example none",
+            ],
+        );
+        // the wildcard goes, one name under it stays
+        is(
+            diff(
+                "allow_domains: [.corp.example, a.corp.example]",
+                "allow_domains: [a.corp.example]",
+            ),
+            false,
+            &["-allow_domains .corp.example closes"],
+        );
+        // `.x` and `*.x` differ in x alone
+        is(
+            diff("allow_domains: ['*.corp.example']", wide),
+            true,
+            &[
+                "-allow_domains *.corp.example none",
+                "+allow_domains .corp.example opens",
+            ],
+        );
+        is(
+            diff(wide, "allow_domains: ['*.corp.example']"),
+            false,
+            &[
+                "-allow_domains .corp.example closes",
+                "+allow_domains *.corp.example none",
+            ],
+        );
+        // nothing below allows it, so removing it is idle; so is allowing it for the trusted
+        // zone when both have it
+        is(
+            diff(
+                wide,
+                &format!("{wide}\ntrusted: {{add: [x.corp.example], remove: [other.example]}}"),
+            ),
+            false,
+            &[
+                "+trusted.add x.corp.example none",
+                "+trusted.remove other.example none",
+            ],
+        );
+        // moved from both zones to one
+        is(
+            diff("allow_domains: [a.example]", "trusted: {add: [a.example]}"),
+            false,
+            &[
+                "-allow_domains a.example closes",
+                "+trusted.add a.example none",
+            ],
+        );
+        // a removal swapped for a narrower one
+        is(
+            diff(
+                &format!("{wide}\ntrusted: {{remove: ['*.corp.example']}}"),
+                &format!("{wide}\ntrusted: {{remove: [a.corp.example]}}"),
+            ),
+            true,
+            &[
+                "-trusted.remove *.corp.example opens",
+                "+trusted.remove a.corp.example none",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_ceiling_and_the_persons_settings_count() {
+        let own = "ceiling: {deny_domains: [.bad.example]}\n\
+                   projects: {shop: {trusted: {add: [a.example], remove: [b.example]}}}";
+        let new = "allow_domains: [x.bad.example, .example]".replace(".example]", "c.example]");
+        is(
+            diff_with("{}", &new, own),
+            true,
+            &[
+                "+allow_domains x.bad.example none",
+                "+allow_domains c.example opens",
+            ],
+        );
+        // cut in part
+        is(
+            diff_with(
+                "{}",
+                "allow_domains: ['*.top.example']",
+                "ceiling: {deny_domains: [a.top.example]}",
+            ),
+            true,
+            &["+allow_domains *.top.example opens"],
+        );
+        is(
+            diff_with("{}", "trusted: {add: [a.example, b.example]}", own),
+            false,
+            &["+trusted.add a.example none", "+trusted.add b.example none"],
+        );
+        // in the other zone it still counts
+        is(
+            diff_with("{}", "allow_domains: [b.example]", own),
+            true,
+            &["+allow_domains b.example opens"],
+        );
+    }
+
+    #[test]
+    fn before_the_first_approval_all_that_passes_is_opened() {
+        let c = changes(None, &p("allow_domains: [a.example]"), &s("{}"), "shop").unwrap();
+        assert!(c.opens && c.removed.is_empty() && c.added[0].effect == Effect::Opens);
+        let c = changes(None, &p("{}"), &s("{}"), "shop").unwrap();
+        assert_eq!(c, Changes::default());
+    }
+
+    /// Against plain asking, over many pairs of small documents: `opens` is right, and what is
+    /// opened is always under a line that says so.
+    #[test]
+    fn effects_agree_with_asking_about_every_name() {
+        let entries = [
+            "a.example.org",
+            "b.a.example.org",
+            ".example.org",
+            "*.example.org",
+            "*.a.example.org",
+            ".a.example.org",
+            "other.org",
+        ];
+        let tcp = ["a.example.org:22", "other.org:22"];
+        let mut asked: Vec<String> = Vec::new();
+        for e in entries {
+            let b = e.trim_start_matches("*.").trim_start_matches('.');
+            asked.extend([b.to_string(), format!("zz.{b}"), format!("y.zz.{b}")]);
+        }
+        let mut seed = 7u64;
+        let mut coin = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n == 0
+        };
+        let mut doc = |with_schema: bool| {
+            let mut pick = |from: &[&str], n: u64| -> Vec<String> {
+                from.iter()
+                    .filter(|_| coin(n))
+                    .map(|e| format!("'{e}'"))
+                    .collect()
+            };
+            let (d, t) = (pick(&entries, 3), pick(&tcp, 3));
+            let mut add = pick(&entries, 5);
+            add.extend(pick(&tcp, 4));
+            let mut remove = pick(&entries, 4);
+            remove.extend(pick(&tcp, 4));
+            remove.retain(|e| !add.contains(e));
+            let diff = format!(
+                "trusted: {{add: [{}], remove: [{}]}}",
+                add.join(","),
+                remove.join(",")
+            );
+            if with_schema {
+                format!(
+                    "allow_domains: [{}]\nallow_tcp: [{}]\n{diff}\n",
+                    d.join(","),
+                    t.join(",")
+                )
+            } else {
+                format!(
+                    "ceiling: {{deny_domains: [{}]}}\nprojects: {{shop: {{{diff}}}}}\n",
+                    d.first().cloned().unwrap_or_default()
+                )
+            }
+        };
+        let (mut n_open, mut n_not) = (0, 0);
+        for i in 0..3000 {
+            let (old, new) = (p(&doc(true)), p(&doc(true)));
+            let own = if i % 2 == 0 { s("{}") } else { s(&doc(false)) };
+            let c = changes(Some(&old), &new, &own, "shop").unwrap();
+            let mut opened = Vec::new();
+            for z in [false, true] {
+                let (b, a) = (
+                    effective(&old, &own, "shop", z).unwrap(),
+                    effective(&new, &own, "shop", z).unwrap(),
+                );
+                for n in &asked {
+                    if a.allows_name(n) && !b.allows_name(n) {
+                        opened.push((n.clone(), false));
+                    }
+                    if a.allows_tcp(n, 22) && !b.allows_tcp(n, 22) {
+                        opened.push((n.clone(), true));
+                    }
+                }
+            }
+            assert_eq!(c.opens, !opened.is_empty(), "{old:?}\n{new:?}\n{own:?}");
+            for (n, is_tcp) in &opened {
+                let told = c.removed.iter().chain(&c.added).any(|c| {
+                    let host = c.line.entry.strip_suffix(":22");
+                    c.effect == Effect::Opens
+                        && match host {
+                            Some(h) => *is_tcp && h == n,
+                            None => {
+                                (!is_tcp || c.line.key == "trusted.remove")
+                                    && Pattern::parse(&c.line.entry).unwrap().matches(n)
+                            }
+                        }
+                });
+                assert!(told, "{n} {is_tcp}: {c:?}");
+            }
+            if opened.is_empty() {
+                n_not += 1
+            } else {
+                n_open += 1
+            }
+        }
+        assert!(n_open > 100 && n_not > 100, "{n_open} {n_not}");
+    }
+
+    #[test]
+    fn the_largest_documents_are_compared_quickly() {
+        let doc = |k: usize| {
+            let l: Vec<String> = (0..2000).map(|i| format!(".h{i}.n{k}.example")).collect();
+            format!("allow_domains: [{}]", l.join(","))
+        };
+        let deny = doc(0).replace("allow_domains: ", "ceiling: {deny_domains: ") + "}";
+        let t0 = std::time::Instant::now();
+        let c = changes(Some(&p(&doc(1))), &p(&doc(2)), &s(&deny), "shop").unwrap();
+        over_ceiling(&p(&doc(2)), &s(&deny)).unwrap();
+        assert!(c.opens && c.added.iter().all(|c| c.effect == Effect::Opens));
+        assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn the_ceiling_cuts_whole_entries_and_parts_of_wildcards() {
+        let s =
+            Settings::read(b"ceiling: {deny_domains: [gist.example.com, .bad.example]}").unwrap();
+        let r = p(
+            "allow_domains: [.example.com, gist.example.com, x.bad.example, ok.example]\n\
+                   allow_tcp: ['gist.example.com:22']\n\
+                   trusted: {add: ['*.bad.example'], remove: [y.bad.example]}",
+        );
+        let got: Vec<_> = over_ceiling(&r, &s)
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                (
+                    format!("{} {}", c.line.key, c.line.entry),
+                    c.whole,
+                    c.by.join(","),
+                )
+            })
+            .collect();
+        let want = [
+            ("allow_domains .example.com", false, "gist.example.com"),
+            ("allow_domains gist.example.com", true, "gist.example.com"),
+            ("allow_domains x.bad.example", true, ".bad.example"),
+            ("allow_tcp gist.example.com:22", true, "gist.example.com"),
+            ("trusted.add *.bad.example", true, ".bad.example"),
+        ];
+        assert_eq!(got, want.map(|(a, b, c)| (a.to_string(), b, c.to_string())));
+        let deny: Vec<String> = (0..100).map(|i| format!("h{i}.example.com")).collect();
+        let s = format!("ceiling: {{deny_domains: [{}]}}", deny.join(", "));
+        let c = over_ceiling(
+            &p("allow_domains: [.example.com]"),
+            &Settings::read(s.as_bytes()).unwrap(),
+        );
+        let c = c.unwrap().remove(0);
+        assert_eq!((c.by.len(), c.by_count, c.whole), (MAX_CUT_BY, 100, false));
+    }
+
+    #[test]
+    fn others_keys_come_with_a_form_to_show_also_when_the_document_is_refused() {
+        let t = "ports: {a: 1}\nallow_domains: 7\n\"\\u202Enope\": 1\nsecrets: {}\n";
+        let r = Request::read(t.as_bytes(), &["ports".into()]);
+        assert!(r.project.is_err());
+        let k = |key: &str, shown: &str, callers| OtherKey {
+            key: key.into(),
+            shown: shown.into(),
+            callers,
+        };
+        assert_eq!(
+            r.others_keys.unwrap(),
+            [
+                k("ports", "ports", true),
+                k("\u{202e}nope", "\\u{202e}nope", false)
+            ]
+        );
+        assert_eq!(Request::read(b"{}", &[]).others_keys, Some(vec![]));
+        assert_eq!(Request::read(b"a: [", &[]).others_keys, None);
+    }
+}

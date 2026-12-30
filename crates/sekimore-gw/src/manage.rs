@@ -5,26 +5,38 @@
 //! each other. Each runs to its end whether or not the caller is still there.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use sekimore_gw_config::request::{self, Request};
 use sekimore_gw_config::rules::{self, Project, Settings};
+use sekimore_gw_config::yaml::one_line;
 use sekimore_gw_config::{
     ConfigError, MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
 };
+use sekimore_gw_core::RuleSet;
 use sekimore_gw_net::netns;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::log::{info, warning};
-use crate::serve::{self, State, TenantState, now_unix};
+use crate::serve::{self, Instance, State, TenantState, now_unix};
 use crate::tenant::{Applied, TenantRules};
 
-#[derive(Default)]
+/// Documents of different tenants that are read at once. A tenant has at most one being read
+/// (its turn), so one that is given costly documents all the time does not hold up the others.
+const READS: usize = 4;
+/// Checks at once. Apart from the applies, which do not wait for them.
+const CHECKS: usize = 2;
+
 pub struct Manage {
     revision: AtomicU64,
+    reads: Semaphore,
+    checks: Semaphore,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -53,6 +65,17 @@ impl Drop for Turn<'_> {
     }
 }
 
+impl Default for Manage {
+    fn default() -> Self {
+        Manage {
+            revision: AtomicU64::new(0),
+            reads: Semaphore::new(READS),
+            checks: Semaphore::new(CHECKS),
+            locks: Mutex::default(),
+        }
+    }
+}
+
 impl Manage {
     async fn turn(&self, name: &str) -> Turn<'_> {
         let m = self
@@ -77,6 +100,10 @@ impl Manage {
 pub struct RulesRequest {
     /// The approved copy of the project's `config.yml`
     config_base64: String,
+    /// The making of the tenant these are for, as `create` returned it
+    instance: String,
+    /// The revision the caller knows to be in force; 0 if none was applied yet
+    if_revision: u64,
     /// The person's gateway settings. Required, so that a ceiling is never left out by mistake:
     /// "no settings" is written as an empty document, `{}`.
     settings_base64: String,
@@ -88,6 +115,36 @@ pub struct RulesRequest {
     /// Top-level keys of `config.yml` the caller reads itself
     #[serde(default)]
     caller_keys: Vec<String>,
+}
+
+/// The body of a stop and of a delete.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    /// Has to be there; null only for a namespace an earlier run of the service left
+    #[serde(deserialize_with = "Option::deserialize")]
+    instance: Option<String>,
+}
+
+fn new_instance() -> std::io::Result<Instance> {
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Some(hex.into()))
+}
+
+/// To be called in the tenant's turn: what it finds stays so until the turn ends.
+fn find(state: &State, name: &str, instance: Option<&str>) -> Result<TenantState, Refused> {
+    let Some(st) = state.lock_tenants().get(name).cloned() else {
+        return refuse(404, format!("no tenant {name}"));
+    };
+    if st.instance().as_deref() != instance {
+        return refuse(
+            409,
+            format!("tenant {name} is another instance than the one named; nothing changed"),
+        );
+    }
+    Ok(st)
 }
 
 fn decode(what: &str, b64: &str) -> Result<Vec<u8>, Refused> {
@@ -125,6 +182,7 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
     let t = body::<NewTenant>(req)?
         .check(name)
         .or_else(|e| refuse(400, e.0))?;
+    let instance = new_instance().or_else(|e| refuse(500, format!("no random numbers: {e}")))?;
     let _turn = state.manage.turn(name).await;
     let before = {
         let mut ts = state.lock_tenants();
@@ -150,7 +208,10 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
                 .collect();
             check_unique(&all).or_else(|e| refuse(409, e.0))?;
         }
-        ts.insert(name.to_string(), TenantState::Starting(t.clone()));
+        ts.insert(
+            name.to_string(),
+            TenantState::Starting(t.clone(), instance.clone()),
+        );
         before
     };
     let restore = || {
@@ -171,7 +232,7 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
         warning!("tenant {name} not created: {e}");
         return refuse(500, format!("tenant {name}: {e}"));
     }
-    match serve::bring_up(state, &t).await {
+    match serve::bring_up(state, &t, instance).await {
         Ok(rt) => {
             state
                 .lock_tenants()
@@ -193,22 +254,23 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
 
 /// Closes the tenant: its rules are dropped, its connections and listeners closed, its
 /// interface taken down. `create` starts it again, closed.
-pub async fn stop(state: &Arc<State>, name: &str) -> Result<(), Refused> {
+pub async fn stop(state: &Arc<State>, name: &str, req: &[u8]) -> Result<(), Refused> {
     may_write(state, name)?;
+    let target: Target = body(req)?;
     let _turn = state.manage.turn(name).await;
-    let st = state.lock_tenants().get(name).cloned();
-    let t = match st {
-        None => return refuse(404, format!("no tenant {name}")),
-        Some(TenantState::Stopped(_)) => return Ok(()),
-        Some(TenantState::Up(rt)) => rt.cfg.clone(),
-        Some(TenantState::Starting(_) | TenantState::Failed(..)) => {
+    let st = find(state, name, target.instance.as_deref())?;
+    let t = match &st {
+        TenantState::Stopped(..) => return Ok(()),
+        TenantState::Up(rt) => rt.cfg.clone(),
+        TenantState::Starting(..) | TenantState::Failed(..) => {
             return refuse(409, format!("tenant {name} is not running; delete it"));
         }
     };
     serve::halt(state, name).await;
-    state
-        .lock_tenants()
-        .insert(name.to_string(), TenantState::Stopped(t.clone()));
+    state.lock_tenants().insert(
+        name.to_string(),
+        TenantState::Stopped(t.clone(), st.instance().clone()),
+    );
     let down = tokio::task::spawn_blocking(move || netns::set_down(&t)).await;
     if let Ok(Err(e)) = down {
         // nothing listens and nothing is forwarded, up or down
@@ -220,15 +282,13 @@ pub async fn stop(state: &Arc<State>, name: &str) -> Result<(), Refused> {
 
 /// Closes the tenant and deletes its namespace; the interface is parked. Also deletes a
 /// namespace a previous run of the service left behind.
-pub async fn delete(state: &Arc<State>, name: &str) -> Result<(), Refused> {
+pub async fn delete(state: &Arc<State>, name: &str, req: &[u8]) -> Result<(), Refused> {
     may_write(state, name)?;
+    let target: Target = body(req)?;
     let _turn = state.manage.turn(name).await;
-    let st = state.lock_tenants().get(name).cloned();
-    let Some(st) = st else {
-        let ns = netns_name(name);
-        if !netns::netns_exists(&ns) {
-            return refuse(404, format!("no tenant {name}"));
-        }
+    let ns = netns_name(name);
+    let left = !state.lock_tenants().contains_key(name) && netns::netns_exists(&ns);
+    if left && target.instance.is_none() {
         return match tokio::task::spawn_blocking(move || netns::tear_down_ns(&ns)).await {
             Ok(Ok(())) => {
                 info!("tenant {name}: what a previous run left is removed");
@@ -237,7 +297,8 @@ pub async fn delete(state: &Arc<State>, name: &str) -> Result<(), Refused> {
             Ok(Err(e)) => refuse(500, format!("tenant {name}: {e}")),
             Err(e) => refuse(500, format!("tenant {name}: {e}")),
         };
-    };
+    }
+    let st = find(state, name, target.instance.as_deref())?;
     let t = st.cfg().clone();
     serve::halt(state, name).await;
     // its MACs and addresses stay taken until the interface is parked
@@ -249,9 +310,10 @@ pub async fn delete(state: &Arc<State>, name: &str) -> Result<(), Refused> {
         }
         Err(e) => {
             warning!("tenant {name} not deleted: {e}");
-            state
-                .lock_tenants()
-                .insert(name.to_string(), TenantState::Failed(t, e.to_string()));
+            state.lock_tenants().insert(
+                name.to_string(),
+                TenantState::Failed(t, st.instance().clone(), e.to_string()),
+            );
             refuse(500, format!("tenant {name} is closed but not deleted: {e}"))
         }
     }
@@ -267,90 +329,140 @@ pub struct CheckRequest {
     #[serde(default)]
     approved_base64: Option<String>,
     settings_base64: String,
+    /// Whose section of the settings applies
+    project: String,
     #[serde(default)]
     caller_keys: Vec<String>,
 }
 
 /// Reads a request the way `apply` would, and says what it would change. Changes nothing.
-pub fn check(req: &[u8]) -> Result<Value, Refused> {
+pub async fn check(state: &State, req: &[u8]) -> Result<Value, Refused> {
     let r: CheckRequest = body(req)?;
+    rules::check_project_name(&r.project).or_else(|e| refuse(400, e.0))?;
+    reading(&state.manage.checks, move || check_documents(&r)).await?
+}
+
+fn check_documents(r: &CheckRequest) -> Result<Value, Refused> {
     let config = decode("config_base64", &r.config_base64)?;
     let settings = decode("settings_base64", &r.settings_base64)?;
     let approved = match &r.approved_base64 {
         Some(a) => Some(decode("approved_base64", a)?),
         None => None,
     };
-    let p = Project::read(&config, &r.caller_keys);
+    let Request {
+        project: p,
+        others_keys,
+    } = Request::read(&config, &r.caller_keys);
     let s = Settings::read(&settings);
     // if the approved copy does not read (it was approved for another version, say), every line
     // counts as new: the person sees all of it
     let old = approved.map(|a| Project::read(&a, &r.caller_keys));
     let internal = |e: ConfigError| Refused(500, e.0);
-    let changes = match (&p, &old) {
-        (Ok(p), old) => {
+    let (changes, cut) = match (&p, &s) {
+        (Ok(p), Ok(s)) => {
             let old = old.as_ref().and_then(|o| o.as_ref().ok());
-            Some(rules::changes(old, p).map_err(internal)?)
+            (
+                Some(request::changes(old, p, s, &r.project).map_err(internal)?),
+                Some(request::over_ceiling(p, s).map_err(internal)?),
+            )
         }
-        _ => None,
-    };
-    let cut = match (&p, &s) {
-        (Ok(p), Ok(s)) => Some(rules::over_ceiling(p, s).map_err(internal)?),
-        _ => None,
+        _ => (None, None),
     };
     let mut errors = Vec::new();
     if let Err(e) = &p {
-        errors.push(format!("config: {e}"));
+        errors.push(one_line(&format!("config: {e}")));
     }
     if let Err(e) = &s {
-        errors.push(format!("settings: {e}"));
+        errors.push(one_line(&format!("settings: {e}")));
     }
     Ok(json!({
         "ok": errors.is_empty(),
         "errors": errors,
-        "others_keys": Project::others_keys(&config),
+        "others_keys": others_keys,
         "changes": changes,
         "over_ceiling": cut,
-        "approved_error": old.and_then(Result::err).map(|e| e.0),
+        "approved_error": old.and_then(Result::err).map(|e| one_line(&e)),
     }))
 }
 
 /// What applying rules did.
 #[derive(Debug)]
 pub struct Outcome {
+    pub instance: String,
     pub applied: Applied,
     /// Whether the settings have a section for that project
     pub own_section: bool,
 }
 
-/// Puts rules in force, all at once. Both documents are read before anything changes, so a
-/// refusal leaves the rules there were. Only for a tenant that is running: one stopped or
-/// deleted meanwhile stays closed.
-pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome, Refused> {
-    may_write(state, name)?;
-    let r: RulesRequest = body(req)?;
+/// Runs `work`, which reads documents, off the async workers once one of `slots` is free.
+async fn reading<T: Send + 'static>(
+    slots: &Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Refused> {
+    let _slot = slots.acquire().await;
+    tokio::task::spawn_blocking(move || {
+        let done = work();
+        // a costly document takes 60 MB for a moment, which the allocator would keep for each
+        // thread that ever read one
+        #[cfg(target_env = "gnu")]
+        // SAFETY: gives free memory back; may be called at any time from any thread.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        done
+    })
+    .await
+    .or_else(|e| refuse(500, format!("reading the documents: {e}")))
+}
+
+/// The rules in effect, and whether the settings have a section for that project. Takes a
+/// while for a large document: not for the async workers.
+fn read_rules(r: &RulesRequest) -> Result<(RuleSet, bool), Refused> {
     let config = decode("config_base64", &r.config_base64)?;
     let settings = decode("settings_base64", &r.settings_base64)?;
-    rules::check_project_name(&r.project).or_else(|e| refuse(400, e.0))?;
     let p = Project::read(&config, &r.caller_keys)
         .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     let s = Settings::read(&settings)
         .or_else(|e| refuse(422, format!("settings: {e}; nothing applied")))?;
     let set = rules::effective(&p, &s, &r.project, r.trusted)
         .or_else(|e| refuse(422, format!("{e}; nothing applied")))?;
+    Ok((set, s.projects.contains_key(&r.project)))
+}
+
+/// Puts rules in force, all at once. Both documents are read before anything changes, so a
+/// refusal leaves the rules there were. Only on what the caller decided about: the tenant
+/// running as that instance, with that revision in force. Compared and changed in one turn, so
+/// of several decisions made on the same revision one is carried out.
+pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome, Refused> {
+    may_write(state, name)?;
+    let r: RulesRequest = body(req)?;
+    rules::check_project_name(&r.project).or_else(|e| refuse(400, e.0))?;
     let _turn = state.manage.turn(name).await;
-    let st = state.lock_tenants().get(name).cloned();
-    let rt = match st {
-        None => return refuse(404, format!("no tenant {name}")),
-        Some(TenantState::Up(rt)) => rt,
-        Some(_) => return refuse(409, format!("tenant {name} is not running")),
+    let TenantState::Up(rt) = find(state, name, Some(&r.instance))? else {
+        return refuse(409, format!("tenant {name} is not running"));
     };
+    let now = rt.revision();
+    if r.if_revision != now {
+        return refuse(
+            409,
+            format!(
+                "tenant {name} has revision {now} in force, not {}; nothing applied",
+                r.if_revision
+            ),
+        );
+    }
+    let (r, read) = reading(&state.manage.reads, move || {
+        let read = read_rules(&r);
+        (r, read)
+    })
+    .await?;
+    let (set, own_section) = read?;
     let applied = Applied {
         revision: state.manage.revision.fetch_add(1, Ordering::Relaxed) + 1,
         at_unix: now_unix(),
         trusted: r.trusted,
         project: r.project,
     };
-    let own_section = s.projects.contains_key(&applied.project);
     let (names, tcp) = set.counts();
     if !rt.set_rules(TenantRules {
         set,
@@ -363,6 +475,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
         applied.revision, applied.project, applied.trusted
     );
     Ok(Outcome {
+        instance: r.instance,
         applied,
         own_section,
     })

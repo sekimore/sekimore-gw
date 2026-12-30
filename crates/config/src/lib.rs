@@ -23,7 +23,9 @@
 //!                                  # gave for them; only port 22 in this version
 //! ```
 
+pub mod request;
 pub mod rules;
+pub mod yaml;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -37,6 +39,8 @@ pub const DEFAULT_PATH: &str = "/etc/sekimore-gw/gateway.yml";
 pub const DEFAULT_API_SOCKET: &str = "/run/sekimore-gw/api.sock";
 /// Larger than any sensible file; a bigger one is refused before it is parsed.
 pub const MAX_BYTES: usize = 1 << 20;
+/// `[` and `{` in it (see `yaml`): room for every tenant written with a few of them.
+const MAX_BRACKETS: usize = 1000;
 /// With the `gwt-` prefix, a namespace name still fits the 15 bytes of an interface name, which
 /// tools that name things after the namespace rely on.
 pub const MAX_TENANT_NAME: usize = 11;
@@ -268,7 +272,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Config, ConfigError> {
 }
 
 pub fn parse(text: &str) -> Result<Config, ConfigError> {
-    let raw: RawConfig = serde_yaml_ng::from_str(text).map_err(|e| ConfigError(one_line(&e)))?;
+    let raw: RawConfig = yaml::read(text, MAX_BRACKETS)?;
     let mode = match raw.mode.as_str() {
         "standalone" => Mode::Standalone,
         "managed" => Mode::Managed,
@@ -335,24 +339,6 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         deny,
         tenants,
     })
-}
-
-/// serde_yaml's message, on one line (it can span lines when it quotes the input). It quotes
-/// keys as they are, and people read this: anything but plain ASCII is shown escaped.
-fn one_line(e: &serde_yaml_ng::Error) -> String {
-    let words: Vec<String> = e
-        .to_string()
-        .split_whitespace()
-        .map(|w| {
-            w.chars()
-                .map(|c| match c {
-                    '!'..='~' => c.to_string(),
-                    _ => c.escape_unicode().to_string(),
-                })
-                .collect()
-        })
-        .collect();
-    words.join(" ")
 }
 
 fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {

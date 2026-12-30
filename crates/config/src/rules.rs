@@ -22,14 +22,15 @@
 //!     trusted: { add: [status.example], remove: [] }
 //! ```
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
-use sekimore_gw_core::{AllowList, Layer, Pattern, RuleSet};
+use sekimore_gw_core::{AllowList, Layer, RuleSet};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
-use crate::{ConfigError, one_line, parse_tcp};
+use crate::yaml::{self, one_line, shown};
+use crate::{ConfigError, parse_tcp};
 
 /// The schemas of both documents this version reads.
 pub const SCHEMA_MIN: u64 = 1;
@@ -38,12 +39,14 @@ pub const SCHEMA_MAX: u64 = 1;
 pub const MAX_RULES_BYTES: usize = 256 * 1024;
 /// Entries of all lists of one document: every DNS question is held against them.
 pub const MAX_ENTRIES: usize = 2000;
+/// `[` and `{` in one document (see `yaml`). Lists can also be written with `- `.
+pub const MAX_BRACKETS: usize = 250;
 pub const MAX_PROJECT_NAME: usize = 64;
 
-const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp", "trusted"];
+pub(crate) const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp", "trusted"];
 /// Keys of the format this version cannot enforce. Skipping one could open more than was meant
 /// (or promise what does not happen), so a document with one is refused.
-const NOT_YET: &[&str] = &[
+pub(crate) const NOT_YET: &[&str] = &[
     "allow_urls",
     "base_images",
     "plugins",
@@ -106,16 +109,16 @@ fn err<T>(m: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError(m.into()))
 }
 
-/// The document as plain data. Duplicate keys, more than one document, alias bombs and depth
-/// are refused by the YAML reader.
-fn document(bytes: &[u8]) -> Result<serde_yaml_ng::Mapping, ConfigError> {
+/// The document as plain data. Duplicate keys and more than one document are refused by the
+/// YAML reader; what would cost it more than the size of the document, before it (`yaml`).
+pub(crate) fn document(bytes: &[u8]) -> Result<serde_yaml_ng::Mapping, ConfigError> {
     if bytes.len() > MAX_RULES_BYTES {
         return err(format!("larger than {MAX_RULES_BYTES} bytes"));
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return err("not UTF-8");
     };
-    let v: Value = serde_yaml_ng::from_str(text).map_err(|e| ConfigError(one_line(&e)))?;
+    let v: Value = yaml::read(text, MAX_BRACKETS)?;
     let Value::Mapping(m) = v else {
         return err("not a mapping of keys");
     };
@@ -151,10 +154,10 @@ fn plain(v: &Value, at: &str) -> Result<(), ConfigError> {
 fn typed<T: DeserializeOwned>(m: serde_yaml_ng::Mapping) -> Result<T, ConfigError> {
     for (k, v) in &m {
         let at = key(k)?;
-        plain(v, at)?;
+        plain(v, &shown(at))?;
         let one = serde_yaml_ng::Mapping::from_iter([(k.clone(), v.clone())]);
         if let Err(e) = serde_yaml_ng::from_value::<T>(Value::Mapping(one)) {
-            return err(format!("{at}: {}", one_line(&e)));
+            return err(format!("{}: {}", shown(at), one_line(&e)));
         }
     }
     serde_yaml_ng::from_value(Value::Mapping(m)).map_err(|e| ConfigError(one_line(&e)))
@@ -181,7 +184,7 @@ impl Diff {
         self.add.len() + self.remove.len()
     }
 
-    fn layer(&self, at: &str) -> Result<Layer, ConfigError> {
+    pub(crate) fn layer(&self, at: &str) -> Result<Layer, ConfigError> {
         let (add, add_tcp) = split(&self.add, &format!("{at}.add"))?;
         let (remove, remove_tcp) = split(&self.remove, &format!("{at}.remove"))?;
         if add.overlaps(&remove) || add_tcp.iter().any(|e| remove_tcp.contains(e)) {
@@ -211,13 +214,19 @@ impl Project {
     /// (the gateway does not read those); any other key the gateway does not know refuses the
     /// document. A key of the gateway's own format cannot be given away like that.
     pub fn read(bytes: &[u8], callers_keys: &[String]) -> Result<Project, ConfigError> {
+        Project::from_document(document(bytes)?, callers_keys)
+    }
+
+    pub(crate) fn from_document(
+        mut m: serde_yaml_ng::Mapping,
+        callers_keys: &[String],
+    ) -> Result<Project, ConfigError> {
         if let Some(k) = callers_keys
             .iter()
             .find(|k| PROJECT_KEYS.contains(&k.as_str()) || NOT_YET.contains(&k.as_str()))
         {
             return err(format!("{k}: is a key of the gateway, not the caller's"));
         }
-        let mut m = document(bytes)?;
         m.retain(|k, _| {
             !k.as_str()
                 .is_some_and(|k| callers_keys.iter().any(|c| c == k))
@@ -227,7 +236,7 @@ impl Project {
                 return err(format!("{k}: not supported by this version"));
             }
             if !PROJECT_KEYS.contains(&k) {
-                return err(format!("{k:?}: unknown key"));
+                return err(format!("\"{}\": unknown key", shown(k)));
             }
         }
         let p: Project = typed(m)?;
@@ -239,7 +248,7 @@ impl Project {
         Ok(p)
     }
 
-    fn base(&self) -> Result<Layer, ConfigError> {
+    pub(crate) fn base(&self) -> Result<Layer, ConfigError> {
         Ok(Layer {
             add: list(&self.allow_domains, "allow_domains")?,
             add_tcp: parse_tcp(&self.allow_tcp, "allow_tcp")?,
@@ -262,7 +271,7 @@ impl Settings {
         Ok(s)
     }
 
-    fn deny(&self) -> Result<AllowList, ConfigError> {
+    pub(crate) fn deny(&self) -> Result<AllowList, ConfigError> {
         list(&self.ceiling.deny_domains, "ceiling.deny_domains")
     }
 }
@@ -278,123 +287,6 @@ pub fn check_project_name(n: &str) -> Result<(), ConfigError> {
         ));
     }
     Ok(())
-}
-
-/// One line of a `config.yml` as a person is shown it: a key and one entry, normalized.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-pub struct Line {
-    pub key: &'static str,
-    pub entry: String,
-}
-
-/// What a requested `config.yml` would change against the approved one.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
-pub struct Changes {
-    pub removed: Vec<Line>,
-    pub added: Vec<Line>,
-}
-
-/// An entry the ceiling cuts.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct Cut {
-    #[serde(flatten)]
-    pub line: Line,
-    /// Nothing of the entry is left; otherwise some names under its wildcard are cut
-    pub whole: bool,
-    /// Entries of the ceiling that do it: the first ones, up to `MAX_CUT_BY`
-    pub by: Vec<String>,
-    pub by_count: usize,
-}
-
-pub const MAX_CUT_BY: usize = 20;
-
-impl Project {
-    /// Every entry once, in the order of the file.
-    fn lines(&self) -> Result<Vec<(Line, Pattern)>, ConfigError> {
-        let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
-        let mut out: Vec<(Line, Pattern)> = Vec::new();
-        let mut seen = HashSet::new();
-        for (key, names, tcp) in [
-            ("allow_domains", &base.add, &vec![]),
-            ("allow_tcp", &AllowList::default(), &base.add_tcp),
-            ("trusted.add", &diff.add, &diff.add_tcp),
-            ("trusted.remove", &diff.remove, &diff.remove_tcp),
-        ] {
-            let names = names.patterns().iter().map(|p| (p.to_string(), p.clone()));
-            let tcp = tcp
-                .iter()
-                .map(|(h, p)| (format!("{h}:{p}"), Pattern::Exact(h.clone())));
-            for (entry, pattern) in names.chain(tcp) {
-                let line = Line { key, entry };
-                if seen.insert(line.clone()) {
-                    out.push((line, pattern));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// The top-level keys of a document that are not the gateway's, as they are written. None
-    /// if it does not even read as a mapping.
-    pub fn others_keys(bytes: &[u8]) -> Option<Vec<String>> {
-        let m = document(bytes).ok()?;
-        let own = |k: &&str| !PROJECT_KEYS.contains(k) && !NOT_YET.contains(k);
-        Some(
-            m.keys()
-                .filter_map(Value::as_str)
-                .filter(own)
-                .map(str::to_string)
-                .collect(),
-        )
-    }
-}
-
-/// `approved` is None before the first approval: every line is new then.
-pub fn changes(approved: Option<&Project>, requested: &Project) -> Result<Changes, ConfigError> {
-    let only = |a: &Project, b: Option<&Project>| -> Result<Vec<Line>, ConfigError> {
-        let b: HashSet<Line> = match b {
-            Some(b) => b.lines()?.into_iter().map(|(l, _)| l).collect(),
-            None => HashSet::new(),
-        };
-        let a = a.lines()?.into_iter().map(|(l, _)| l);
-        Ok(a.filter(|l| !b.contains(l)).collect())
-    };
-    Ok(Changes {
-        removed: match approved {
-            Some(a) => only(a, Some(requested))?,
-            None => Vec::new(),
-        },
-        added: only(requested, approved)?,
-    })
-}
-
-/// The entries of `p` that open something the ceiling denies.
-pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> {
-    let deny = s.deny()?;
-    let mut out = Vec::new();
-    for (line, pattern) in p.lines()? {
-        if line.key == "trusted.remove" {
-            continue;
-        }
-        let whole = deny.patterns().iter().find(|d| d.covers(&pattern));
-        let by: Vec<&Pattern> = match whole {
-            Some(d) => vec![d],
-            None => deny
-                .patterns()
-                .iter()
-                .filter(|d| d.meets(&pattern))
-                .collect(),
-        };
-        if !by.is_empty() {
-            out.push(Cut {
-                line,
-                whole: whole.is_some(),
-                by: by.iter().take(MAX_CUT_BY).map(|d| d.to_string()).collect(),
-                by_count: by.len(),
-            });
-        }
-    }
-    Ok(out)
 }
 
 /// The rules in effect for one tenant of `project`: the project's base; for the trusted zone
@@ -577,24 +469,11 @@ projects:
         let read = |b: &[u8]| Project::read(b, &own).unwrap_err().0;
         assert_eq!(read(b"allow_domains: [\xff]\n"), "not UTF-8");
         assert!(!read(b"allow_domains: [\"a\x00b\"]\n").is_empty());
-        let deep = format!("ports: {}{}", "[".repeat(5000), "]".repeat(5000));
-        assert!(
-            read(deep.as_bytes()).contains("recursion"),
-            "{}",
-            read(deep.as_bytes())
-        );
-        let mut bomb = String::from("ports:\n  - &a0 [x, x, x, x, x, x, x, x, x, x]\n");
-        for i in 1..12 {
-            let refs = vec![format!("*a{}", i - 1); 10].join(", ");
-            bomb.push_str(&format!("  - &a{i} [{refs}]\n"));
-        }
-        let t0 = std::time::Instant::now();
-        assert!(
-            read(bomb.as_bytes()).contains("repetition"),
-            "{}",
-            read(bomb.as_bytes())
-        );
-        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        let deep = "- ".repeat(MAX_RULES_BYTES / 2 - 10);
+        assert!(read(format!("ports:\n {deep}").as_bytes()).contains("recursion"));
+        assert!(read(format!("ports: {}", "[".repeat(251)).as_bytes()).contains("250"));
+        assert!(read(b"ports: [&a [x], *a]").contains("anchors"));
+        assert!(se("ceiling: &a {}").contains("anchors") && se(&"[".repeat(251)).contains("250"));
         let entries = |n: usize| {
             let l: Vec<String> = (0..n).map(|i| format!("h{i}.example")).collect();
             format!("allow_domains: [{}]\n", l.join(", "))
@@ -603,114 +482,56 @@ projects:
         assert!(e(&entries(MAX_ENTRIES + 1)).contains("entries"));
     }
 
-    fn p(text: &str) -> Project {
-        Project::read(text.as_bytes(), &[]).unwrap()
-    }
-
-    fn shown(l: &[Line]) -> Vec<String> {
-        l.iter().map(|l| format!("{} {}", l.key, l.entry)).collect()
-    }
-
+    /// The documents that cost the reader most for their size, among those that pass `yaml`.
+    /// Bounds are loose: they tell linear from not, also in a debug build on a slow machine.
     #[test]
-    fn changes_are_entries_not_layout() {
-        let all = changes(None, &p(GOOD)).unwrap();
-        assert!(all.removed.is_empty());
-        assert_eq!(
-            shown(&all.added),
-            [
-                "allow_domains pypi.org",
-                "allow_domains .example.com",
-                "allow_tcp git.example:22",
-                "trusted.add *.cloud.example",
-                "trusted.add deploy.example:22",
-                "trusted.remove pypi.org"
-            ]
-        );
-        let same = "# moved\nallow_tcp:\n- git.example:22\ntrusted: {remove: [PyPI.org.], \
-                    add: ['deploy.example:22', '*.cloud.example']}\n\
-                    allow_domains: [.example.com, pypi.org, pypi.org]\n";
-        assert_eq!(
-            changes(Some(&p(GOOD)), &p(same)).unwrap(),
-            Changes::default()
-        );
-        // the same entry moved to another list, and a wildcard that became a name
-        let c = changes(
-            Some(&p("allow_domains: [a.example, .b.example]")),
-            &p("allow_domains: [b.example]\ntrusted: {add: [a.example]}"),
-        )
-        .unwrap();
-        assert_eq!(
-            shown(&c.removed),
-            ["allow_domains a.example", "allow_domains .b.example"]
-        );
-        assert_eq!(
-            shown(&c.added),
-            ["allow_domains b.example", "trusted.add a.example"]
-        );
-    }
-
-    #[test]
-    fn the_ceiling_cuts_whole_entries_and_parts_of_wildcards() {
-        let s =
-            Settings::read(b"ceiling: {deny_domains: [gist.example.com, .bad.example]}").unwrap();
-        let r = p(
-            "allow_domains: [.example.com, gist.example.com, x.bad.example, ok.example]\n\
-                   allow_tcp: ['gist.example.com:22']\n\
-                   trusted: {add: ['*.bad.example'], remove: [y.bad.example]}",
-        );
-        let got: Vec<_> = over_ceiling(&r, &s)
-            .unwrap()
-            .into_iter()
-            .map(|c| {
-                (
-                    format!("{} {}", c.line.key, c.line.entry),
-                    c.whole,
-                    c.by.join(","),
-                )
-            })
-            .collect();
-        let want = [
-            ("allow_domains .example.com", false, "gist.example.com"),
-            ("allow_domains gist.example.com", true, "gist.example.com"),
-            ("allow_domains x.bad.example", true, ".bad.example"),
-            ("allow_tcp gist.example.com:22", true, "gist.example.com"),
-            ("trusted.add *.bad.example", true, ".bad.example"),
-        ];
-        assert_eq!(got, want.map(|(a, b, c)| (a.to_string(), b, c.to_string())));
-        let deny: Vec<String> = (0..100).map(|i| format!("h{i}.example.com")).collect();
-        let s = format!("ceiling: {{deny_domains: [{}]}}", deny.join(", "));
-        let c = over_ceiling(
-            &p("allow_domains: [.example.com]"),
-            &Settings::read(s.as_bytes()).unwrap(),
-        );
-        let c = c.unwrap().remove(0);
-        assert_eq!((c.by.len(), c.by_count, c.whole), (MAX_CUT_BY, 100, false));
-    }
-
-    #[test]
-    fn others_keys_are_listed_also_when_the_document_is_refused() {
-        let t = "ports: {a: 1}\nallow_domains: 7\nnope: 1\nsecrets: {}\n";
-        assert_eq!(
-            Project::others_keys(t.as_bytes()).unwrap(),
-            ["ports", "nope"]
-        );
-        assert_eq!(Project::others_keys(b"{}").unwrap(), [""; 0]);
-        assert!(Project::others_keys(b"a: [").is_none());
-    }
-
-    #[test]
-    fn messages_do_not_carry_what_a_terminal_acts_on() {
-        for t in [
-            "trusted: {\"\\e[2Jx\": []}\n",
-            "\"\\e[2Jx\": []\n",
-            "trusted: {\"\\u202Ex\": []}\n",
-            "allow_domains: [\"\\e[2J.example\"]\n",
-            "\"\\u202Ex\\u200B\": []\n",
-            "trusted: {add: [\"\\u2066x\"]}\n",
-        ] {
-            let m = e(t);
-            assert!(m.bytes().all(|b| (b' '..=b'~').contains(&b)), "{m:?}");
+    fn the_costliest_documents_are_cheap() {
+        for d in costly() {
+            let t0 = std::time::Instant::now();
+            let _ = Project::read(d.as_bytes(), &["p".into()]);
+            let t = t0.elapsed();
+            assert!(t.as_secs() < 5, "{:?}...: {t:?}", d.get(..40));
         }
+    }
+
+    fn costly() -> Vec<String> {
+        let fill = |head: String, unit: &str| {
+            let n = (MAX_RULES_BYTES - head.len()) / unit.len();
+            head + &unit.repeat(n)
+        };
+        vec![
+            fill(format!("p: {}", "[".repeat(MAX_BRACKETS)), "a,"),
+            fill(format!("p: {}", "[".repeat(100)), "a,"),
+            fill("p: [".into(), "a,"),
+            fill("p: [".into(), "a: b,"),
+            fill("p:\n".into(), "- - a\n"),
+            fill("p:\n".into(), "- !t a\n"),
+            fill("p:\n ".into(), "- "),
+            fill("p:\n ".into(), "? "),
+            fill("p: \"".into(), "\\n"),
+            fill("p: a".into(), "\n\n b"),
+            (0..20_000).map(|i| format!("k{i}: 1\n")).collect(),
+        ]
+    }
+
+    #[test]
+    fn messages_do_not_carry_what_acts_on_a_terminal_or_on_the_text_around() {
+        for t in [
+            "\"\\u202Ex\": []",
+            "\"\\e[2Jx\": []",
+            "trusted: {\"\\u202Ex\": []}",
+            "ceiling: {\"\\u202Ex\": []}",
+            "allow_domains: [\"\\u2066x\"]",
+            "projects: {\"\\u202Ex\": {}}",
+            "\"\\u202Ex\": ~",
+            "\u{202e}: [",
+        ] {
+            for m in [e(t), se(t)] {
+                assert!(m.bytes().all(|b| (b' '..=b'~').contains(&b)), "{t}: {m:?}");
+            }
+        }
+        assert!(e(&format!("{}: 1", "k".repeat(5000))).len() < 300);
+        assert!(e(&format!("trusted: {{{}: 1}}", "k".repeat(5000))).len() < 1100);
     }
 
     #[test]

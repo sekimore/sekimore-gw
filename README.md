@@ -42,6 +42,9 @@ A program on the host owns the tenants and the approved rules and gives them to 
 are in memory only: after a restart there are no tenants and nothing passes until they are given
 again.
 
+Access to the API's socket (its owner and the group `sekimore-gw-admin`) is the only
+authentication for now: whoever can write to it decides what the tenants may reach.
+
 | Request | |
 |---|---|
 | `GET /v1/version`, `/v1/status`, `/v1/tenants` | also with `mode: standalone` |
@@ -56,10 +59,35 @@ PUT /v1/tenants/sandbox
 {"mac": "02:00:5e:10:01:01", "address": "10.100.1.1/24",
  "peer": {"mac": "02:00:5e:10:01:02", "address": "10.100.1.2"}, "label": "shop.sandbox"}
 
+201 (200 if it was there already)
+{"name": "sandbox", "instance": "5f0c...", "state": "up", "rules": false, "applied": null, ...}
+
 PUT /v1/tenants/sandbox/rules
-{"config_base64": "...", "settings_base64": "...", "project": "shop", "trusted": false,
+{"instance": "5f0c...", "if_revision": 0,
+ "config_base64": "...", "settings_base64": "...", "project": "shop", "trusted": false,
  "caller_keys": ["ports"]}
+
+200
+{"name": "sandbox", "instance": "5f0c...", "revision": 1, "project": "shop", "trusted": false,
+ "own_section": true}
+
+POST /v1/tenants/sandbox/stop      {"instance": "5f0c..."}     200, the tenant's row
+DELETE /v1/tenants/sandbox         {"instance": "5f0c..."}     200, {"name": "sandbox", "deleted": true}
+
+GET /v1/tenants
+{"tenants": [{"name": "sandbox", "instance": "5f0c...", "state": "up", "rules": true,
+              "applied": {"revision": 1, "at_unix": 1700000000, "project": "shop", "trusted": false}, ...}],
+ "leftovers": [{"name": "old", "netns": "gwt-old"}]}
 ```
+
+- `instance` is a new value each time a tenant is created or started again, also after a restart
+  of the gateway. `if_revision` is the `revision` the caller knows to be in force, 0 if none was
+  applied yet. If either is not what is there, the answer is 409 and nothing changes: a request
+  that arrives late does not undo a newer one. Read the tenant again and decide again.
+- `leftovers` are namespaces an earlier run left. Create the tenant again, or delete it with
+  `{"instance": null}`.
+- A refusal is `{"error": "<one line, plain ASCII>"}`: 400 for a request that is not well
+  formed, 404 for no such tenant, 409 as above, 422 for a document that is refused.
 
 `config_base64` is the approved copy of the project's `config.yml`:
 
@@ -87,6 +115,10 @@ projects:
   Each first removes, then adds. The ceiling is judged last.
 - A document that does not read, or has a key the gateway cannot enforce, changes nothing.
   `caller_keys` names the top-level keys the caller reads itself.
+- A document has at most 256 KiB, 2000 entries and 250 of `[` and `{`, also counted in comments
+  and quotes; YAML anchors, aliases and directives are refused. The costliest document within
+  that takes about 0.1 s and 60 MB to read. `gateway.yml` has the same limits, with 1 MiB and
+  1000 brackets.
 - Rules replace the ones before them at once. Open connections the new rules still allow stay;
   the others are closed.
 - A stopped tenant takes no rules until it is created again. A tenant whose interface was
@@ -96,10 +128,14 @@ Before a person approves a changed `config.yml`:
 
 ```
 POST /v1/requests:check
-{"config_base64": "...", "approved_base64": "...", "settings_base64": "...", "caller_keys": ["ports"]}
+{"config_base64": "...", "approved_base64": "...", "settings_base64": "...",
+ "project": "shop", "caller_keys": ["ports"]}
 
-{"ok": true, "errors": [], "others_keys": ["ports"],
- "changes": {"added": [{"key": "allow_domains", "entry": ".example.com"}], "removed": []},
+{"ok": true, "errors": [],
+ "others_keys": [{"key": "ports", "shown": "ports", "callers": true}],
+ "changes": {"opens": true,
+             "added": [{"key": "allow_domains", "entry": ".example.com", "effect": "opens"}],
+             "removed": []},
  "over_ceiling": [{"key": "allow_domains", "entry": ".example.com", "whole": false,
                    "by": ["gist.example.com"], "by_count": 1}],
  "approved_error": null}
@@ -107,8 +143,13 @@ POST /v1/requests:check
 
 - It reads with the reader that applies: `ok` is whether the document would be applied, `errors`
   why not. `changes` and `over_ceiling` are `null` when there is nothing to compare.
-- `others_keys` are the top-level keys that are not the gateway's, as written. Neutralize them
-  before showing them; in `errors` control and invisible characters are already escaped.
+- `effect` is what a changed line does to what is enforced, with the ceiling and the person's
+  settings for `project`: `opens`, `closes` or `none`. Removing a line can open (one of
+  `trusted.remove`), and can do nothing (a wildcard covers it). `changes.opens` is whether
+  anything at all would pass that is refused now, in either zone. `ok` does not say so.
+- `others_keys` are the top-level keys that are not the gateway's. Show `shown`, compare `key`:
+  that one is as written and can hold anything. `callers` is whether `caller_keys` has it.
+  Everything else in the answer is plain ASCII and safe to show.
 - `approved_base64` is left out before the first approval. An approved copy that does not read
   any more is reported in `approved_error`, and every entry then counts as new.
 

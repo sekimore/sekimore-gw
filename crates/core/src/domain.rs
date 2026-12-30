@@ -7,6 +7,7 @@
 //!
 //! Matching is on label boundaries: `.example.com` does not match `badexample.com`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -124,7 +125,8 @@ impl Pattern {
         }
     }
 
-    fn base(&self) -> &str {
+    /// The name an entry ends in.
+    pub fn base(&self) -> &str {
         match self {
             Pattern::Exact(b) | Pattern::Under(b) | Pattern::BaseAndUnder(b) => b,
         }
@@ -160,6 +162,9 @@ impl fmt::Display for Pattern {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowList {
     patterns: Vec<Pattern>,
+    /// By base: whether the base itself is matched, and whether names under it are. Every DNS
+    /// question asks, also with thousands of entries.
+    by_base: HashMap<String, (bool, bool)>,
 }
 
 impl AllowList {
@@ -167,8 +172,14 @@ impl AllowList {
         let patterns = entries
             .iter()
             .map(|e| Pattern::parse(e.as_ref()))
-            .collect::<Result<_, _>>()?;
-        Ok(AllowList { patterns })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut by_base: HashMap<String, (bool, bool)> = HashMap::new();
+        for p in &patterns {
+            let (base, under) = by_base.entry(p.base().to_string()).or_default();
+            *base |= !matches!(p, Pattern::Under(_));
+            *under |= !matches!(p, Pattern::Exact(_));
+        }
+        Ok(AllowList { patterns, by_base })
     }
 
     /// Whether the raw host (from a DNS question, an SNI or a Host header) is allowed. A name
@@ -178,7 +189,9 @@ impl AllowList {
     }
 
     pub fn allows_normalized(&self, name: &str) -> bool {
-        self.patterns.iter().any(|p| p.matches(name))
+        self.by_base.get(name).is_some_and(|(base, _)| *base)
+            || std::iter::successors(name.split_once('.'), |(_, up)| up.split_once('.'))
+                .any(|(_, up)| self.by_base.get(up).is_some_and(|(_, under)| *under))
     }
 
     pub fn patterns(&self) -> &[Pattern] {
@@ -254,6 +267,10 @@ mod tests {
                 assert_eq!(p.covers(&q), all, "{x} covers {y}");
             }
             assert_eq!(Pattern::parse(x).unwrap().to_string(), x);
+            let (one, l) = (Pattern::parse(x).unwrap(), list(&[x]));
+            for n in &names {
+                assert_eq!(l.allows_normalized(n), one.matches(n), "{x} {n}");
+            }
         }
     }
 

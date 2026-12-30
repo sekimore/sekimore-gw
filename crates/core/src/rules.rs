@@ -61,6 +61,11 @@ impl RuleSet {
             })
     }
 
+    /// The `(name, port)` pairs in effect.
+    pub fn tcp(&self) -> &[(String, u16)] {
+        &self.tcp
+    }
+
     pub fn allows_tcp(&self, name: &str, port: u16) -> bool {
         self.tcp.iter().any(|(h, p)| h == name && *p == port)
     }

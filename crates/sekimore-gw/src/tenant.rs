@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout};
 
 use crate::log::{info, warning};
+use crate::serve::Instance;
 
 /// Per tenant, so one tenant's flood does not hold up another's.
 pub const MAX_DNS_INFLIGHT: usize = 128;
@@ -83,11 +84,26 @@ impl InForce {
 /// What every tenant shares: the upstream resolvers and the address filter.
 pub struct Shared {
     pub resolver: RwLock<Arc<Resolver>>,
-    pub filter: RwLock<Arc<AddressFilter>>,
+    /// Open connections watch it.
+    pub filter: watch::Sender<Arc<AddressFilter>>,
+}
+
+impl Shared {
+    pub fn set_filter(&self, new: AddressFilter) {
+        self.filter.send_if_modified(|now| {
+            let other = **now != new;
+            if other {
+                *now = Arc::new(new);
+            }
+            other
+        });
+    }
 }
 
 pub struct Runtime {
     pub cfg: Tenant,
+    /// See `serve::Instance`
+    pub instance: Instance,
     /// Open connections watch it.
     rules: watch::Sender<InForce>,
     cache: Mutex<Cache>,
@@ -127,11 +143,12 @@ impl LogBudget {
 
 impl Runtime {
     /// Closed until `set_rules`.
-    pub fn new(cfg: Tenant, shared: Arc<Shared>) -> Arc<Runtime> {
+    pub fn new(cfg: Tenant, instance: Instance, shared: Arc<Shared>) -> Arc<Runtime> {
         let (rules, _) = watch::channel(InForce::Closed);
         Arc::new(Runtime {
             rules,
             cfg,
+            instance,
             cache: Mutex::new(Cache::default()),
             shared,
             dns_slots: Arc::new(Semaphore::new(MAX_DNS_INFLIGHT)),
@@ -154,6 +171,11 @@ impl Runtime {
             InForce::Rules(r) => r,
             InForce::Closed | InForce::Stopped => Arc::default(),
         }
+    }
+
+    /// The revision applied last; 0 if none was.
+    pub fn revision(&self) -> u64 {
+        self.rules().applied.as_ref().map_or(0, |a| a.revision)
     }
 
     /// New rules; open connections they no longer allow are closed. False once stopped.
@@ -201,7 +223,7 @@ impl Runtime {
     }
 
     fn filter(&self) -> Arc<AddressFilter> {
-        read(&self.shared.filter)
+        self.shared.filter.borrow().clone()
     }
 
     /// Opens the listeners in the namespace and starts serving them.
@@ -409,6 +431,7 @@ impl Runtime {
             return;
         };
         let mut rules_rx = self.rules.subscribe();
+        let mut filter_rx = self.shared.filter.subscribe();
         let rules = self.rules();
         let filter = self.filter();
         let r = Rules {
@@ -465,15 +488,18 @@ impl Runtime {
             Some(Upstream::Addresses(a)) => a.into_iter().map(|(ip, _)| ip).collect::<Vec<_>>(),
             _ => vec![],
         };
-        let Some(ip) = judge::pick(&addrs, prefer, &filter) else {
+        let Some(ip) = judge::pick(&addrs, prefer, &self.filter()) else {
             return deny(&format!(
                 "{name} does not resolve to an address that may be reached"
             ));
         };
         let to = SocketAddrV4::new(ip, port);
-        let still = |r: &InForce| r.still_allows(kind, &name, port);
-        // the rules may have changed while the name was read and resolved, or while connecting
-        let no_longer = || !still(&self.rules.borrow());
+        // rules and refused addresses may have changed while the name was read and resolved, or
+        // while connecting; `pump` asks again at each change
+        let no_longer = || {
+            !self.rules.borrow().still_allows(kind, &name, port)
+                || self.shared.filter.borrow().is_denied(ip)
+        };
         if no_longer() {
             return deny(&format!("{name} is no longer allowed"));
         }
@@ -492,15 +518,19 @@ impl Runtime {
             "conn tenant={} orig={} allow name={} to={}",
             self.cfg.name, orig, name, to
         );
-        let (a, b, end) = pump(
-            &mut s,
-            &mut up,
-            client_limit,
-            IDLE_TIMEOUT,
-            &mut rules_rx,
-            still,
-        )
-        .await;
+        // looks before it waits, so a change since the last look is not missed
+        let closed = async {
+            while !no_longer() {
+                let more = tokio::select! {
+                    r = rules_rx.changed() => r,
+                    r = filter_rx.changed() => r,
+                };
+                if more.is_err() {
+                    break;
+                }
+            }
+        };
+        let (a, b, end) = pump(&mut s, &mut up, client_limit, IDLE_TIMEOUT, closed).await;
         info!(
             "conn tenant={} orig={} done name={} to={} up={} down={} secs={:.1} end={}",
             self.cfg.name,
@@ -515,8 +545,8 @@ impl Runtime {
     }
 }
 
-/// Copies both ways until both sides are done, no byte moved for `idle`, or the rules no
-/// longer allow the connection, which ends it at once, also in the middle of a write the other
+/// Copies both ways until both sides are done, no byte moved for `idle`, or `closed` is done (it
+/// is no longer allowed), which ends it at once, also in the middle of a write the other
 /// side does not take. `client_limit` (plain HTTP): forward at most this many more client bytes;
 /// what the client sends after that is read and dropped, and once the response is complete the
 /// connection ends. Returns the bytes up, down and why it ended.
@@ -525,17 +555,12 @@ async fn pump(
     upstream: &mut TcpStream,
     client_limit: Option<u64>,
     idle: Duration,
-    rules: &mut watch::Receiver<InForce>,
-    still: impl Fn(&InForce) -> bool,
+    closed: impl Future<Output = ()>,
 ) -> (u64, u64, &'static str) {
     let (up, down) = (AtomicU64::new(0), AtomicU64::new(0));
-    let not_allowed = async {
-        while rules.changed().await.is_ok() && still(&rules.borrow_and_update()) {}
-        "no longer allowed"
-    };
     let end = tokio::select! {
         biased;
-        end = not_allowed => end,
+        _ = closed => "no longer allowed",
         end = copy(client, upstream, client_limit, idle, &up, &down) => end,
     };
     (up.into_inner(), down.into_inner(), end)
@@ -716,6 +741,11 @@ mod tests {
         watch::channel(in_force(&["pypi.org"], &[])).0
     }
 
+    /// Done when the rules no longer allow it, as in `egress`.
+    async fn until(rx: &mut watch::Receiver<InForce>, still: impl Fn(&InForce) -> bool) {
+        let _ = rx.wait_for(|r| !still(r)).await;
+    }
+
     fn allows_pypi(r: &InForce) -> bool {
         r.still_allows(Kind::Tls, "pypi.org", 443)
     }
@@ -742,8 +772,7 @@ mod tests {
             &mut gw_u,
             Some(3),
             Duration::from_secs(5),
-            &mut rx,
-            allows_pypi,
+            until(&mut rx, allows_pypi),
         )
         .await;
         assert_eq!(&srv.await.unwrap(), b"abc");
@@ -781,8 +810,7 @@ mod tests {
             &mut gw_u,
             Some(0),
             Duration::from_secs(5),
-            &mut rx,
-            allows_pypi,
+            until(&mut rx, allows_pypi),
         )
         .await;
         srv.await.unwrap();
@@ -808,8 +836,7 @@ mod tests {
             &mut gw_u,
             None,
             Duration::from_millis(200),
-            &mut rx,
-            allows_pypi,
+            until(&mut rx, allows_pypi),
         )
         .await;
         assert_eq!(r.2, "idle");
@@ -830,8 +857,7 @@ mod tests {
             &mut gw_u,
             None,
             Duration::from_secs(5),
-            &mut rx,
-            allows_pypi,
+            until(&mut rx, allows_pypi),
         )
         .await;
         assert_eq!(r.2, "no longer allowed");
@@ -844,8 +870,7 @@ mod tests {
             &mut gw_u,
             None,
             Duration::from_secs(5),
-            &mut rx,
-            allows_pypi,
+            until(&mut rx, allows_pypi),
         )
         .await;
         assert_eq!(r.2, "no longer allowed");
@@ -884,8 +909,7 @@ mod tests {
             &mut gw_u,
             None,
             Duration::from_secs(20),
-            &mut rx,
-            allows_pypi,
+            until(&mut rx, allows_pypi),
         )
         .await;
         assert_eq!(r.2, "no longer allowed");
@@ -899,9 +923,10 @@ mod tests {
         let t = sekimore_gw_config::parse(c).unwrap().tenants.remove(0);
         Runtime::new(
             t,
+            None,
             Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
-                filter: RwLock::new(Arc::default()),
+                filter: watch::Sender::new(Arc::default()),
             }),
         )
     }
