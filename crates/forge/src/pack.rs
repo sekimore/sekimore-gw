@@ -9,7 +9,8 @@
 //!
 //! What cannot be read is never guessed. A delta on an object outside the pack (a thin pack) has
 //! no name here, so a ref or a parent line that names it finds nothing, and the judge refuses
-//! what it cannot find. git makes such deltas for trees and blobs only.
+//! what it cannot find. git makes such deltas for trees and blobs only, but a sender may make one
+//! for a commit: [`Contents::outside`] has the bases, whose kind is the kind of what they make.
 //!
 //! Everything a sender chooses is bounded: see [`Limits`].
 
@@ -37,15 +38,23 @@ pub struct Limits {
     /// Bytes of one commit or tag that is read whole. A larger commit is read for its parents
     /// and its signature does not count; a larger tag is unread
     pub object: usize,
-    /// Bytes of commits and tags kept as possible bases. Past it a delta on one that was not
-    /// kept is unread
+    /// Bytes of commits and tags kept as possible bases, with what keeping each costs. Past it a
+    /// delta on one that was not kept is unread
     pub kept: usize,
-    /// Bytes of deltas waiting for a base. Past it a delta is unread
+    /// Bytes of deltas waiting for a base, with what keeping each costs. Past it only the delta's
+    /// place is kept: what it makes is known by its kind, and unread
     pub waiting: usize,
     /// Bytes that applying deltas may write: a delta of a few bytes can ask for a megabyte
     pub delta_output: u64,
     /// Parents of all commits together
     pub parents: usize,
+    /// Bytes of all that is remembered of the pack, `kept` and `waiting` among them. A table that
+    /// grows needs up to half as much again for a moment
+    pub memory: usize,
+    /// Commits and parents looked at to see whether branches were rewritten, over all branches
+    /// of one push: with the default about a second's work. An honest push of many branches brings
+    /// little that is new with each
+    pub steps: usize,
 }
 
 impl Default for Limits {
@@ -55,10 +64,12 @@ impl Default for Limits {
             inflated: 16 << 30,
             objects: 1_000_000,
             object: 1 << 20,
-            kept: 64 << 20,
+            kept: 96 << 20,
             waiting: 64 << 20,
             delta_output: 512 << 20,
             parents: 4_000_000,
+            memory: 384 << 20,
+            steps: 10_000_000,
         }
     }
 }
@@ -70,6 +81,10 @@ pub struct Check {
     pub tags: bool,
     pub signers: Signers,
 }
+
+/// What a body or a delta costs besides its bytes: its entry in a table with room to spare, and
+/// the allocator's share.
+const EACH: usize = 128;
 
 /// How much of a commit too large to keep is read for its parents.
 const HEAD: usize = 64 * 1024;
@@ -137,14 +152,15 @@ pub enum Object<'a> {
 struct Commit {
     signature: Result<(), Fault>,
     /// Where its parents are in `Contents::parents`
-    parents: (usize, usize),
+    parents: (u32, u32),
 }
 
 #[derive(Debug)]
 struct Tag {
     signature: Result<(), Fault>,
     target: Oid,
-    name: Vec<u8>,
+    /// Where its name is in `Contents::tag_names`
+    name: (usize, usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -161,11 +177,15 @@ pub struct Contents {
     commits: Vec<Commit>,
     tags: Vec<Tag>,
     parents: Vec<Oid>,
+    tag_names: Vec<u8>,
     /// Deltas whose result is a commit or a tag for certain, and unread
     pub unread_commits: usize,
-    /// Deltas whose result is unknown: on a base outside the pack, on a tree or blob that is
-    /// itself a delta (those are not named here), or dropped for room
+    /// Deltas whose result is unknown: on a base outside the pack, or on a tree or blob that is
+    /// itself a delta (those are not named here)
     pub unknown: usize,
+    /// The bases all of `unknown` stand on in the end, in order. A delta makes what its base is,
+    /// so they are trees and blobs exactly if these are
+    pub outside: Vec<Oid>,
 }
 
 impl Contents {
@@ -175,7 +195,7 @@ impl Contents {
                 let c = &self.commits[i as usize];
                 Object::Commit {
                     signature: c.signature,
-                    parents: &self.parents[c.parents.0..c.parents.1],
+                    parents: &self.parents[c.parents.0 as usize..c.parents.1 as usize],
                 }
             }
             Found::Tag(i) => {
@@ -183,7 +203,7 @@ impl Contents {
                 Object::Tag {
                     signature: t.signature,
                     target: t.target,
-                    name: &t.name,
+                    name: &self.tag_names[t.name.0..t.name.1],
                 }
             }
             Found::Other(k) => Object::Other(k),
@@ -230,13 +250,19 @@ enum Slot {
     Unread,
     /// A delta whose base is not known yet
     Waiting,
-    /// A delta that was dropped, or stands on one that was
-    Unknown,
 }
 
-struct Waiting {
-    slot: usize,
-    delta: Vec<u8>,
+/// No slot.
+const END: u32 = u32::MAX;
+
+struct Entry {
+    /// Where the object starts
+    at: u64,
+    slot: Slot,
+    /// The deltas that wait for this one are a list: its first, and the next one of the list this
+    /// is in itself
+    first: u32,
+    next: u32,
 }
 
 /// The object being inflated.
@@ -276,12 +302,14 @@ pub struct PackReader {
     z: Decompress,
     scratch: Box<[u8]>,
     /// By offset, in the order of the pack
-    slots: Vec<(u64, Slot)>,
+    slots: Vec<Entry>,
     bodies: HashMap<Oid, Vec<u8>>,
     kept: usize,
     waiting: usize,
-    wait_name: HashMap<Oid, Vec<Waiting>>,
-    wait_slot: HashMap<usize, Vec<Waiting>>,
+    /// The first of the deltas that wait for a name
+    wait_name: HashMap<Oid, u32>,
+    /// By slot; a waiting delta that is not here was dropped for room
+    deltas: HashMap<u32, Vec<u8>>,
     out: Contents,
 }
 
@@ -304,7 +332,7 @@ impl PackReader {
             kept: 0,
             waiting: 0,
             wait_name: HashMap::new(),
-            wait_slot: HashMap::new(),
+            deltas: HashMap::new(),
             out: Contents::default(),
         }
     }
@@ -381,8 +409,10 @@ impl PackReader {
         self.out.unknown = self
             .slots
             .iter()
-            .filter(|(_, s)| matches!(s, Slot::Waiting | Slot::Unknown))
+            .filter(|e| matches!(e.slot, Slot::Waiting))
             .count();
+        self.out.outside = self.wait_name.into_keys().collect();
+        self.out.outside.sort_unstable();
         Ok(self.out)
     }
 
@@ -423,7 +453,7 @@ impl PackReader {
     }
 
     fn slot_at(&self, offset: u64) -> Option<usize> {
-        self.slots.binary_search_by_key(&offset, |s| s.0).ok()
+        self.slots.binary_search_by_key(&offset, |s| s.at).ok()
     }
 
     /// The slot kind of a delta's base, `None` when it is a name the pack has not brought.
@@ -433,7 +463,7 @@ impl PackReader {
                 let i = self.slot_at(offset).ok_or(PackError::Malformed(
                     "a delta on something that is no object",
                 ))?;
-                Ok(Some((self.slots[i].1, Some(i))))
+                Ok(Some((self.slots[i].slot, Some(i))))
             }
             Base::Named(oid) => Ok(self.out.names.get(&oid).map(|f| {
                 (
@@ -458,7 +488,7 @@ impl PackReader {
             Header::Whole(_) => 0,
             // a delta on a tree or a blob makes another one, whatever it says
             Header::Delta(base) => match self.base_slot(base)? {
-                Some((Slot::Plain | Slot::Unknown | Slot::Unread, _)) => 0,
+                Some((Slot::Plain | Slot::Unread, _)) => 0,
                 _ => whole.unwrap_or(0),
             },
         };
@@ -466,7 +496,12 @@ impl PackReader {
             Header::Whole(k) => Some(Hasher::object(k.as_str(), size)),
             Header::Delta(_) => None,
         };
-        self.slots.push((start, Slot::Unknown));
+        self.slots.push(Entry {
+            at: start,
+            slot: Slot::Waiting,
+            first: END,
+            next: END,
+        });
         self.z.reset(true);
         self.state = State::Inflating(Current {
             header,
@@ -534,7 +569,30 @@ impl PackReader {
         self.left -= 1;
         self.next_object();
         self.end(cur)?;
+        if self.memory() > self.limits.memory {
+            return Err(PackError::TooMuch("commits, tags and other objects"));
+        }
         Ok(true)
+    }
+
+    /// Bytes of everything that is kept until the pack is complete, or that grows with it.
+    fn memory(&self) -> usize {
+        fn list<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        // a table is at most seven eighths full, and has a byte more for each place
+        fn table<K, V>(m: &HashMap<K, V>) -> usize {
+            m.capacity() / 7 * 8 * (size_of::<(K, V)>() + 1)
+        }
+        list(&self.slots)
+            + table(&self.wait_name)
+            + table(&self.out.names)
+            + list(&self.out.commits)
+            + list(&self.out.tags)
+            + list(&self.out.parents)
+            + list(&self.out.tag_names)
+            + self.kept
+            + self.waiting
     }
 
     fn end(&mut self, cur: Current) -> Result<(), PackError> {
@@ -547,70 +605,82 @@ impl PackReader {
                 self.settle(slot, state, Some(oid))
             }
             (Header::Delta(base), _) => {
-                let state = match self.base_slot(base)? {
-                    Some((Slot::Named(b), _)) => {
-                        let (state, oid) = self.apply(b, whole.then_some(&cur.body))?;
-                        return self.settle(slot, state, oid);
-                    }
-                    Some((Slot::Unread, _)) => {
-                        self.out.unread_commits += 1;
-                        Slot::Unread
-                    }
-                    Some((s @ (Slot::Plain | Slot::Unknown), _)) => s,
-                    waits => {
-                        if !whole || self.waiting + cur.body.len() > self.limits.waiting {
-                            Slot::Unknown
-                        } else {
-                            self.waiting += cur.body.len();
-                            let w = Waiting {
-                                slot,
-                                delta: cur.body,
-                            };
-                            match (base, waits) {
-                                (_, Some((_, Some(i)))) => {
-                                    self.wait_slot.entry(i).or_default().push(w)
-                                }
-                                (Base::Named(oid), _) => {
-                                    self.wait_name.entry(oid).or_default().push(w)
-                                }
-                                (Base::At(_), _) => {
-                                    return Err(PackError::Malformed("a delta without a base"));
-                                }
-                            }
-                            Slot::Waiting
-                        }
-                    }
+                let (state, oid) = match self.base_slot(base)? {
+                    Some((Slot::Waiting, i)) => return self.wait(slot, base, i, cur.body, whole),
+                    None => return self.wait(slot, base, None, cur.body, whole),
+                    Some((known, _)) => self.made(known, whole.then_some(&cur.body))?,
                 };
-                self.slots[slot].1 = state;
-                Ok(())
+                self.settle(slot, state, oid)
             }
             (Header::Whole(_), None) => Ok(()),
         }
     }
 
-    /// Notes what the object in `slot` is, and does the same for every delta that waited for it.
-    fn settle(&mut self, slot: usize, state: Slot, oid: Option<Oid>) -> Result<(), PackError> {
-        let mut todo = vec![(slot, state, oid)];
-        while let Some((slot, state, oid)) = todo.pop() {
-            self.slots[slot].1 = state;
-            let mut woken = self.wait_slot.remove(&slot).unwrap_or_default();
-            if let Some(oid) = oid {
-                woken.extend(self.wait_name.remove(&oid).unwrap_or_default());
-            }
-            for w in woken {
-                self.waiting -= w.delta.len();
-                let (state, oid) = match state {
-                    Slot::Named(b) => self.apply(b, Some(&w.delta))?,
-                    Slot::Unread => {
-                        self.out.unread_commits += 1;
-                        (Slot::Unread, None)
-                    }
-                    s => (s, None),
-                };
-                todo.push((w.slot, state, oid));
-            }
+    /// Puts a delta on the list of its base: the slot `on`, or a name nothing had so far.
+    fn wait(
+        &mut self,
+        slot: usize,
+        base: Base,
+        on: Option<usize>,
+        mut delta: Vec<u8>,
+        whole: bool,
+    ) -> Result<(), PackError> {
+        let this = slot as u32;
+        self.slots[slot].next = match (on, base) {
+            (Some(i), _) => std::mem::replace(&mut self.slots[i].first, this),
+            (None, Base::Named(oid)) => self.wait_name.insert(oid, this).unwrap_or(END),
+            (None, Base::At(_)) => return Err(PackError::Malformed("a delta without a base")),
+        };
+        let cost = delta.len() + EACH;
+        if whole && self.waiting + cost <= self.limits.waiting {
+            self.waiting += cost;
+            delta.shrink_to_fit();
+            self.deltas.insert(this, delta);
         }
         Ok(())
+    }
+
+    /// What a delta on something known makes, and its name if it has one here.
+    fn made(
+        &mut self,
+        base: Slot,
+        delta: Option<&Vec<u8>>,
+    ) -> Result<(Slot, Option<Oid>), PackError> {
+        match base {
+            Slot::Named(b) => self.apply(b, delta),
+            Slot::Unread => {
+                self.out.unread_commits += 1;
+                Ok((Slot::Unread, None))
+            }
+            s => Ok((s, None)),
+        }
+    }
+
+    /// Notes what the object in `slot` is, and does the same for every delta that waited for it.
+    fn settle(&mut self, slot: usize, state: Slot, oid: Option<Oid>) -> Result<(), PackError> {
+        let mut todo = Vec::new();
+        self.known(slot, state, oid, &mut todo);
+        while let Some((i, base)) = todo.pop() {
+            let delta = self.deltas.remove(&i);
+            if let Some(d) = &delta {
+                self.waiting -= d.len() + EACH;
+            }
+            let (state, oid) = self.made(base, delta.as_ref())?;
+            self.known(i as usize, state, oid, &mut todo);
+        }
+        Ok(())
+    }
+
+    fn known(&mut self, slot: usize, state: Slot, oid: Option<Oid>, todo: &mut Vec<(u32, Slot)>) {
+        self.slots[slot].slot = state;
+        let by_place = std::mem::replace(&mut self.slots[slot].first, END);
+        let by_name = oid.and_then(|o| self.wait_name.remove(&o)).unwrap_or(END);
+        for mut i in [by_place, by_name] {
+            while i != END {
+                todo.push((i, state));
+                i = std::mem::replace(&mut self.slots[i as usize].next, END);
+            }
+        }
     }
 
     /// Applies a delta to the commit or tag named `base`.
@@ -644,7 +714,7 @@ impl PackReader {
         &mut self,
         oid: Oid,
         kind: Kind,
-        body: Vec<u8>,
+        mut body: Vec<u8>,
         whole: bool,
     ) -> Result<Slot, PackError> {
         if let Some(f) = self.out.names.get(&oid) {
@@ -675,7 +745,7 @@ impl PackReader {
                 }
                 let c = Commit {
                     signature: check(object::commit_signature),
-                    parents: (from, self.out.parents.len()),
+                    parents: (from as u32, self.out.parents.len() as u32),
                 };
                 self.out.commits.push(c);
                 Found::Commit(self.out.commits.len() as u32 - 1)
@@ -683,10 +753,12 @@ impl PackReader {
             Kind::Tag if whole => {
                 let head =
                     object::tag_head(&body).ok_or(PackError::Malformed("a tag that is not one"))?;
+                let from = self.out.tag_names.len();
+                self.out.tag_names.extend_from_slice(&head.name);
                 let t = Tag {
                     signature: check(object::tag_signature),
                     target: head.target,
-                    name: head.name,
+                    name: (from, self.out.tag_names.len()),
                 };
                 self.out.tags.push(t);
                 Found::Tag(self.out.tags.len() as u32 - 1)
@@ -698,8 +770,10 @@ impl PackReader {
             Found::Other(k) if k.is_read() => Slot::Unread,
             Found::Other(_) => Slot::Plain,
             _ => {
-                if whole && self.kept + body.len() <= self.limits.kept {
-                    self.kept += body.len();
+                let cost = body.len() + EACH;
+                if whole && self.kept + cost <= self.limits.kept {
+                    self.kept += cost;
+                    body.shrink_to_fit();
                     self.bodies.insert(oid, body);
                 }
                 Slot::Named(oid)

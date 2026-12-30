@@ -15,15 +15,15 @@ use crate::sshsig::Signers;
 pub struct Denied {
     /// A short fixed word for the records
     pub kind: &'static str,
+    /// Without control characters and those that change how the rest reads, whoever wrote them
     pub message: String,
 }
 
 impl Denied {
     pub(crate) fn new(kind: &'static str, message: impl Into<String>) -> Self {
-        Denied {
-            kind,
-            message: message.into(),
-        }
+        let mut out = String::new();
+        message.into().chars().for_each(|c| visible(c, &mut out));
+        Denied { kind, message: out }
     }
 }
 
@@ -78,7 +78,11 @@ pub enum Mode {
 pub enum Signing {
     #[default]
     Optional,
-    /// Every commit a push brings carries a signature that holds
+    /// Every commit a push brings, reached by one of its refs or not, carries a signature that
+    /// counts. An SSH signature counts when it verifies over the commit, and by one of `signers`
+    /// if there are any. An OpenPGP or X.509 signature is not read at all: without `signers` its
+    /// presence is enough, also of one that is nonsense; with `signers` it never counts. So only
+    /// with `signers` does this say who signed
     Required,
 }
 
@@ -310,6 +314,29 @@ impl Forge {
             permission,
         })
     }
+}
+
+/// A character as it may stand in a message.
+fn visible(c: char, out: &mut String) {
+    match c {
+        ' '..='~' | '…' => out.push(c),
+        c if c.is_alphanumeric() => out.push(c),
+        c => out.extend(c.escape_unicode()),
+    }
+}
+
+/// Text from the zone or the forge for a message: no control character, no character that
+/// changes how the rest reads, and not much of it.
+pub(crate) fn plain(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if out.len() > 600 {
+            out.push('…');
+            break;
+        }
+        visible(c, &mut out);
+    }
+    out
 }
 
 /// `org/repo` in the characters forges allow. Neither part can be a path step (`.`, `..`), and
