@@ -76,7 +76,7 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 403 | `no_operation` | No such operation |
 | 403 | `not_permitted`, `repo_not_in_rules`, `repo_read_only`, `board_not_in_rules` | The approved rules do not permit it |
 | 403 | `base_not_allowed`, `head_not_allowed`, `not_own_comment`, `not_on_board`, `no_tag`, `head_moved` | Permitted in general, but not for this branch, comment, item or tag, or no longer |
-| 403 | `forge_sign_in`, `no_credential` | The person has to sign in |
+| 403 | `forge_sign_in`, `no_credential` | The person has to sign in. Sending it again does not help until then: ask them |
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
 | 403 | `host_not_allowed` | The log is at a host that is not in `log_hosts` |
 | 405, 415 | `bad_request` | Not a POST; an encoded body |

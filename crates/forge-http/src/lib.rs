@@ -169,6 +169,16 @@ fn status(d: &Denied) -> StatusCode {
     }
 }
 
+/// Nothing was sent, because the credential is missing. What the gateway knows of the reason is
+/// for the record; in the zone it always comes to the same.
+fn sign_in(relay: &Relay) -> String {
+    format!(
+        "the person has to sign in to {} first. {}",
+        relay.host,
+        sekimore_gw_forge::api::ASK
+    )
+}
+
 fn status_of(e: &SendError) -> StatusCode {
     match e {
         SendError::NoCredential(_) => StatusCode::FORBIDDEN,
