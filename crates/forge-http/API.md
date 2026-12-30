@@ -94,6 +94,7 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 403 | `forge_sign_in`, `no_credential` | The person has to sign in. Sending it again does not help until then: ask them |
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
 | 403 | `host_not_allowed` | The log is at a host that is not in `log_hosts` |
+| 503 | `busy` | The gateway has too much to do for all zones together. Nothing was sent: try again later |
 | 405, 415 | `bad_request` | Not a POST; an encoded body |
 | 502, 504 | `forge_reply`, `redirect`, `failed` | The forge, or the way to it, failed. After 120 seconds the gateway gives up |
 | 502, 504 | `maybe_done` | A change went out and its answer was lost. It may have been carried out: look before sending it again |
@@ -105,8 +106,10 @@ Where the forge is known not to give something to a fine-grained token (`ci.chec
 person, a change that two owners have to permit), its refusal ends with a hint that says so. For
 `ci.checks`, `ci.runs` with `head_sha` and `ci.jobs` show what GitHub Actions did.
 
-A request larger than 1 MiB or an answer larger than 64 MiB is refused. Eight calls of a zone run
-at once and two of its pushes; the others wait.
+A request larger than 1 MiB is refused, and so is an answer of the forge larger than 8 MiB (ask for
+less with `per_page` or `first`) or a log larger than 16 MiB. Eight calls of a zone run at once and
+two of its pushes; the others wait. What all zones together may hold in memory has a limit too, of
+which one zone gets no more than half: a call waits 30 seconds for room, then it is `busy`.
 
 ## Operations
 

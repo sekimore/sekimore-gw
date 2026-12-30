@@ -14,12 +14,21 @@ use sekimore_gw_forge::rules::{Mode, Signing};
 use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
 use serde_json::{Map, Value, json};
 
+use crate::stream::timed;
 use crate::{Ask, collect, request, response, sign_in, status, status_of};
 
 /// What the zone sends in one call.
 const MAX_BODY: usize = 1 << 20;
-/// A reply of the forge or a log. It is searched for credentials as a whole.
-const MAX_REPLY: usize = 64 << 20;
+/// A reply of the forge, as in the 0.3 gateway.
+const MAX_REPLY: usize = 8 << 20;
+/// A log. It is searched for credentials as a whole.
+const MAX_LOG: usize = 16 << 20;
+/// Times its length: a tree of JSON in memory, at worst (a list of short things).
+const TREE: usize = 20;
+/// Times its length: a log and what is made of it while it is searched.
+const COPIES: usize = 4;
+/// A request over this takes more room than each call has.
+const SMALL_BODY: usize = 64 << 10;
 /// For all steps of one call.
 const MAX_TIME: Duration = Duration::from_secs(120);
 const OWN: &str = "/sekimore/v1/operations";
@@ -83,10 +92,19 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
             &format!("the body: {why}"),
         )
     };
+    let room = &ask.turns.room;
+    let base = MAX_BODY + MAX_LOG;
+    let mut held = room.take(base).await.map_err(denied)?;
     let body = collect(body, MAX_BODY).await.map_err(bad)?;
+    if body.len() > SMALL_BODY {
+        // the call keeps what it reads of the request to its end
+        let more = base + TREE * body.len();
+        room.grow(&mut held, more).map_err(denied)?;
+    }
     let (method, path) = (head.method.as_str(), head.uri.path());
     let rules = &ask.relay.forge;
     let started = if path == OWN && head.method == Method::GET {
+        // the same for everybody, and small
         let all: Vec<Value> = forge::operations().iter().map(describe).collect();
         let body = json!({"operations": all, "rules": rules_of(&ask.relay)}).to_string();
         return Ok(answer("operations", StatusCode::OK, JSON, body.into()));
@@ -98,22 +116,29 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                 "an operation is a POST",
             ));
         }
-        let fields: Map<String, Value> =
-            serde_json::from_slice(&body).map_err(|_| bad("it is not a JSON object".into()))?;
-        Exchange::named(rules, name, &fields)
+        let (rules, name) = (rules.clone(), name.to_string());
+        let read = move || {
+            let fields: Map<String, Value> = serde_json::from_slice(&body).ok()?;
+            Some(Exchange::named(&rules, &name, &fields))
+        };
+        let read = room.work(0, read).await.map_err(denied)?;
+        read.ok_or_else(|| bad("it is not a JSON object".into()))?
     } else {
         let target = head.uri.path_and_query().map_or("/", |p| p.as_str());
-        Exchange::http(rules, method, target, &body)
+        let (rules, method, target) = (rules.clone(), method.to_string(), target.to_string());
+        room.work(0, move || Exchange::http(&rules, &method, &target, &body))
+            .await
+            .map_err(denied)?
     };
     let (mut exchange, mut step) = started.map_err(denied)?;
     let operation = exchange.operation();
-    // the credential itself is masked by `send`
-    let redactor = Redactor::default();
+    let subject = exchange.subject().to_string();
     loop {
+        let (mut most, mut times) = (MAX_REPLY, TREE);
         let reply = match step {
             Step::Send(q) => {
                 writing.store(exchange.is_writing(), Ordering::Relaxed);
-                send(ask, operation, q).await
+                send(ask, operation, &subject, q).await
             }
             Step::Fetch(f) => {
                 if !ask.relay.log_hosts.allows_normalized(&f.host) {
@@ -129,11 +154,19 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                     &[(ACCEPT, "*/*")],
                     full(Bytes::new()),
                 )?;
-                ask.send(operation, &f.host, Auth::None, q).await
+                (most, times) = (MAX_LOG, COPIES);
+                ask.send(operation, &f.host, Auth::None, (&subject, None), q)
+                    .await
             }
-            Step::Answer(a) => {
+            Step::Answer(mut a) => {
                 let status = StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_GATEWAY);
-                let mut v = answer(operation, status, a.content_type, a.body.into());
+                a.body.shrink_to_fit();
+                held.shrink(a.body.len());
+                let body = timed(full(a.body.into()), Some(held));
+                let mut v = Verdict::Answer(Answer {
+                    operation: operation.into(),
+                    response: response(status, a.content_type, body),
+                });
                 if let (Verdict::Answer(v), Some(next)) = (&mut v, a.next) {
                     let link = format!("<https://{}{next}>; rel=\"next\"", ask.relay.api);
                     let link = HeaderValue::from_str(&link).map_err(|_| {
@@ -154,18 +187,29 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                 e => lost(writing, failed(ask, &e)),
             })?
             .into_parts();
-        let body = collect(body, MAX_REPLY).await.map_err(|why| {
-            let why = format!("the forge's reply cannot be read: {why}");
+        let body = collect(body, most).await.map_err(|why| {
+            let why = format!(
+                "the forge's reply cannot be read: {why}. A list can be had in parts (per_page, first)"
+            );
             lost(writing, no(StatusCode::BAD_GATEWAY, "forge_reply", &why))
         })?;
-        let text = |h: HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok());
-        let reply = Reply {
-            status: head.status.as_u16(),
-            link: text(LINK),
-            location: text(LOCATION),
-            body: &body,
+        let len = body.len();
+        let read = move || {
+            let text = |h: HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok());
+            let reply = Reply {
+                status: head.status.as_u16(),
+                link: text(LINK),
+                location: text(LOCATION),
+                body: &body,
+            };
+            // the credential itself is masked by `send`
+            let step = exchange.reply(reply, &Redactor::default());
+            (exchange, step)
         };
-        step = exchange.reply(reply, &redactor).map_err(denied)?;
+        let next = room.work(times * len, read).await;
+        let (back, next) = next.map_err(|d| lost(writing, denied(d)))?;
+        exchange = back;
+        step = next.map_err(denied)?;
     }
 }
 
@@ -221,6 +265,7 @@ fn answer(operation: &'static str, status: StatusCode, kind: &str, body: Bytes) 
 pub async fn send(
     ask: &Ask,
     operation: &'static str,
+    subject: &str,
     q: forge::Request,
 ) -> Result<Response<Body>, SendError> {
     let version = HeaderName::from_static("x-github-api-version");
@@ -238,5 +283,6 @@ pub async fn send(
         .map_err(|_| bad("the request cannot be sent on".into()))?;
     let secret = ask.relay.secret.clone();
     let auth = Auth::Bearer { secret };
-    ask.send(operation, &ask.relay.api, auth, r).await
+    let about = (subject, Some(q.owner.as_str()));
+    ask.send(operation, &ask.relay.api, auth, about, r).await
 }

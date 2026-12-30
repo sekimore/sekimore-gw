@@ -2,9 +2,10 @@
 //! canned API replies. The replies are written from memory of GitHub's API, not recorded.
 #![allow(clippy::unwrap_used)]
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -12,12 +13,12 @@ use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
-use sekimore_gw_forge_http::ForgeHandler;
+use sekimore_gw_forge_http::{ForgeHandler, Room};
 use sekimore_gw_handler::{
     Auth, Body, Handler, Outgoing, SendError, Sending, Upstream, Verdict, full,
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const RULES: &str = "
 host: git.example
@@ -43,6 +44,10 @@ struct Forge {
     log: Mutex<Vec<String>>,
     /// Status of the git host for everything, if not what git says
     git_status: AtomicU32,
+    /// The answers to the gateway's questions have the status 500
+    fails: AtomicBool,
+    /// Pushes go there instead
+    wire: Mutex<Option<SocketAddr>>,
 }
 
 impl Forge {
@@ -58,6 +63,17 @@ impl Forge {
         if s != 0 {
             let r = Response::builder().status(s as u16);
             return Ok(r.body(full(Bytes::from("no"))).unwrap());
+        }
+        let wire = *self.wire.lock().unwrap();
+        if let (Some(at), "POST") = (wire, r.method().as_str()) {
+            let failed = |e: hyper::Error| SendError::Failed(e.to_string());
+            let s = tokio::net::TcpStream::connect(at).await.unwrap();
+            let (mut to, conn) = hyper::client::conn::http1::handshake(TokioIo::new(s))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let r = to.send_request(r).await.map_err(failed)?;
+            return Ok(r.map(|b| b.map_err(Into::into).boxed_unsync()));
         }
         let (head, mut body) = r.into_parts();
         let target = head.uri.path_and_query().unwrap().as_str().to_string();
@@ -164,7 +180,11 @@ impl Upstream for Up {
             let body = r.request.into_body().collect().await.unwrap().to_bytes();
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
             if let Some(v) = self.0.known(&target, &body) {
-                return Ok(Response::new(full(v.to_string().into())));
+                let mut r = Response::new(full(v.to_string().into()));
+                if self.0.fails.load(Ordering::Relaxed) {
+                    *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                return Ok(r);
             }
             let (status, headers, text) = (self.0.api)(&target, &body);
             if text == "NO SECRET" {
@@ -209,11 +229,20 @@ struct World {
     dir: PathBuf,
     forge: Arc<Forge>,
     handler: Arc<ForgeHandler>,
+    /// Of other zones
+    others: [Arc<ForgeHandler>; 2],
     url: String,
 }
 
 impl World {
     async fn new(
+        api: impl Fn(&str, &Value) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
+    ) -> World {
+        World::with(1 << 30, api).await
+    }
+
+    async fn with(
+        room: usize,
         api: impl Fn(&str, &Value) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync + 'static,
     ) -> World {
         static N: AtomicU32 = AtomicU32::new(0);
@@ -226,10 +255,15 @@ impl World {
             api: Box::new(api),
             log: Mutex::default(),
             git_status: AtomicU32::new(0),
+            fails: AtomicBool::new(false),
+            wire: Mutex::default(),
         });
         let doc: RelayDoc = serde_yaml_ng::from_str(RULES).unwrap();
-        let handler = Arc::new(ForgeHandler::new(Arc::new(Relay::new(&doc).unwrap())));
-        // the gateway's part: here without TLS, and with the host as git was given it
+        let relay = Arc::new(Relay::new(&doc).unwrap());
+        let room = Room::new(room);
+        let handler = Arc::new(ForgeHandler::new(relay.clone(), room.clone()));
+        let others = [0; 2].map(|_| Arc::new(ForgeHandler::new(relay.clone(), room.clone())));
+        // the gateway's part: here without TLS, so git knows the host by another name
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let (h, f) = (handler.clone(), forge.clone());
@@ -241,7 +275,9 @@ impl World {
                     let answer = |r: Request<hyper::body::Incoming>| {
                         let (h, f) = (h.clone(), f.clone());
                         async move {
-                            let r = r.map(|b| b.map_err(Into::into).boxed_unsync());
+                            let mut r = r.map(|b| b.map_err(Into::into).boxed_unsync());
+                            let host = "git.example".parse().unwrap();
+                            r.headers_mut().insert("host", host);
                             Ok::<_, std::convert::Infallible>(
                                 done(h.judge(r, Arc::new(Up(f))).await).0,
                             )
@@ -257,6 +293,7 @@ impl World {
             dir,
             forge,
             handler,
+            others,
             url,
         };
         ok(git(&w.forge.root)
@@ -304,6 +341,17 @@ impl World {
         let text = std::fs::read_to_string(&f).unwrap() + "more\n";
         std::fs::write(&f, text).unwrap();
         self.run("work", &["commit", sign, "-qam", "change"]).await;
+    }
+
+    /// A commit whose pack has so many bytes
+    async fn commit_noise(&self, sign: &str, bytes: u32) {
+        let noise: Vec<u8> = (0..bytes)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        std::fs::write(self.dir.join("work/noise"), noise).unwrap();
+        self.run("work", &["add", "noise"]).await;
+        self.run("work", &["commit", "-q", sign, "-m", "noise"])
+            .await;
     }
 
     async fn call(
@@ -369,12 +417,7 @@ async fn clone_push_and_fetch() {
     assert_eq!(log.len(), 4, "{log:?}");
     assert!(log.contains(&"git-push api.example bearer:forge POST /graphql".to_string()));
     // more than git sends in one piece (http.postBuffer), so it asks first and then streams
-    let noise: Vec<u8> = (0..3_000_000u32)
-        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
-        .collect();
-    std::fs::write(w.dir.join("work/noise"), noise).unwrap();
-    w.run("work", &["add", "noise"]).await;
-    w.run("work", &["commit", "-q", "-S", "-m", "noise"]).await;
+    w.commit_noise("-S", 3_000_000).await;
     w.run("work", &["push", "-q", "origin", "me/x"]).await;
     w.run("work", &["fetch", "-q", "--all"]).await;
     let there = w.run("up/org/app.git", &["rev-parse", "me/x"]).await;
@@ -421,6 +464,127 @@ async fn a_refused_push_says_why_and_changes_nothing() {
         let err = String::from_utf8_lossy(&o.stderr).to_string();
         assert!(!o.status.success() && err.contains("sekimore-gw"), "{err}");
     }
+}
+
+/// git shows the answer only when all it sends was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_push_that_is_refused_early_hears_why() {
+    let w = World::new(nothing).await;
+    w.clone().await;
+    w.commit_noise("--no-gpg-sign", 40_000_000).await;
+    for i in 0..4 {
+        let o = w.git("work", &["push", "origin", "HEAD:main"]).await;
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(
+            !o.status.success() && err.contains("approved rules") && err.contains("rejected"),
+            "{i}: {err}"
+        );
+    }
+}
+
+/// What the forge has of a push over a real connection. It answers before the end if `early`.
+async fn on_the_wire(w: &World, early: bool, args: &[&str]) -> (Vec<u8>, String) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *w.forge.wire.lock().unwrap() = Some(l.local_addr().unwrap());
+    let forge = tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let (mut all, mut answered) = (Vec::new(), false);
+        let mut part = vec![0; 65536];
+        loop {
+            let ended = all.ends_with(b"\r\n0\r\n\r\n");
+            if !answered && (ended || early && all.len() > 1000) {
+                answered = true;
+                let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n0000";
+                s.write_all(ok).await.unwrap();
+            }
+            match s.read(&mut part).await {
+                Ok(0) | Err(_) => return all,
+                Ok(n) => all.extend_from_slice(&part[..n]),
+            }
+            if ended {
+                return all;
+            }
+        }
+    });
+    let o = w.git("work", args).await;
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    let end = tokio::time::timeout(std::time::Duration::from_secs(20), forge);
+    (end.await.unwrap().unwrap(), err)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_push_never_ends_at_the_forge_and_its_answer_does_not_count() {
+    let w = World::new(nothing).await;
+    w.clone().await;
+    // the first is signed and large, so that much is on its way before the unsigned one is judged
+    w.commit("--no-gpg-sign").await;
+    w.commit_noise("-S", 3_000_000).await;
+    for early in [false, true] {
+        let (sent, err) = on_the_wire(&w, early, &["push", "origin", "HEAD:me/y"]).await;
+        let head = String::from_utf8_lossy(&sent[..200]).to_lowercase();
+        assert!(
+            head.starts_with("post /org/app.git/git-receive-pack") && head.contains("chunked"),
+            "{head}"
+        );
+        assert!(sent.len() > 1000, "{}", sent.len());
+        assert!(!sent.ends_with(b"\r\n0\r\n\r\n"), "early {early}");
+        assert!(err.contains("carries no signature"), "early {early}: {err}");
+    }
+    // and one that is allowed does end
+    w.run("work", &["reset", "-q", "--hard", "origin/main"])
+        .await;
+    w.commit_noise("-S", 3_000_000).await;
+    let (sent, _) = on_the_wire(&w, false, &["push", "origin", "HEAD:me/z"]).await;
+    assert!(sent.ends_with(b"\r\n0\r\n\r\n"));
+}
+
+/// What is kept of a pack is counted as it comes, with what all other zones hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_for_which_there_is_no_room_is_told_to_come_again() {
+    let long = format!("[\"{}\"]", "x".repeat(7 << 20));
+    let w = World::with(0, move |_, _| (200, vec![], long.clone())).await;
+    w.clone().await;
+    for i in 0..12 {
+        let text: Vec<u8> = (0..900_000u32)
+            .map(|b| ((b + i).wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        std::fs::write(w.dir.join(format!("work/f{i}")), text).unwrap();
+    }
+    w.run("work", &["add", "."]).await;
+    w.run("work", &["commit", "-q", "-S", "-m", "many"]).await;
+    // 192 MiB for all: a push begins with 68, and these leave 80
+    let mut kept = Vec::new();
+    for i in 0..16 {
+        let r = Request::get("/repos/org/app/pulls").header("host", "api.example");
+        let r = r.body(full(Bytes::new())).unwrap();
+        let up = Arc::new(Up(w.forge.clone()));
+        let (r, why) = done(w.others[i % 2].judge(r, up).await);
+        assert_eq!(why, None);
+        kept.push(r);
+    }
+    let o = w.git("work", &["push", "origin", "HEAD:me/x"]).await;
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        !o.status.success() && err.contains("Try it again later"),
+        "{err}"
+    );
+    drop(kept);
+    w.run("work", &["push", "-q", "origin", "HEAD:me/x"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_fails_refuses_the_push() {
+    let w = World::new(nothing).await;
+    w.clone().await;
+    w.commit("-S").await;
+    w.forge.fails.store(true, Ordering::Relaxed);
+    let o = w.git("work", &["push", "origin", "HEAD:me/x"]).await;
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!o.status.success() && err.contains("500"), "{err}");
+    let there = w.run("up/org/app.git", &["for-each-ref"]).await;
+    assert!(!there.contains("me/x"), "{there}");
+    w.forge.fails.store(false, Ordering::Relaxed);
+    w.run("work", &["push", "-q", "origin", "HEAD:me/x"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

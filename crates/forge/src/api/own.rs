@@ -189,6 +189,10 @@ impl Own {
         Ok((own, first))
     }
 
+    pub fn repo(&self) -> &Repo {
+        &self.repo
+    }
+
     /// Whether the change needs what two owners permit.
     pub fn is_of_two_owners(&self) -> bool {
         match &self.work {
