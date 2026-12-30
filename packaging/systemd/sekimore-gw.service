@@ -17,7 +17,7 @@ StateDirectory=sekimore-gw
 StateDirectoryMode=0700
 # 64 tenants x (512 connections x 2 sockets + 128 DNS queries + listeners), with room to spare
 LimitNOFILE=131072
-# secrets are in memory only: all of it stays out of swap and core dumps
+# secrets are in memory only, which stays out of core dumps and, where there is swap, is locked
 LimitMEMLOCK=infinity
 LimitCORE=0
 

@@ -32,7 +32,7 @@ use tokio_rustls::rustls::ClientConfig;
 use crate::events::{Events, Question as Ask};
 use crate::log::{info, warning};
 use crate::record::{self, Conn, Question};
-use crate::secrets::{Known, Secrets};
+use crate::secrets::{Known, Memory, Secrets};
 use crate::serve::Instance;
 use crate::terminate::To;
 
@@ -132,8 +132,7 @@ pub struct Shared {
     pub upstream_tls: RwLock<Arc<UpstreamTls>>,
     /// Where the host is asked for secrets
     pub events: Arc<Events>,
-    /// Why no secret may be in memory, if so
-    pub protected: Result<(), String>,
+    pub memory: Memory,
 }
 
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
@@ -264,9 +263,8 @@ impl Runtime {
         rules: &Arc<TenantRules>,
         name: &str,
     ) -> Result<Arc<Known>, String> {
-        if let Err(e) = &self.shared.protected {
-            return Err(format!("this gateway cannot keep secrets: {e}"));
-        }
+        let memory = self.shared.memory.ready();
+        memory.map_err(|e| format!("this gateway cannot keep secrets: {e}"))?;
         let ask = Ask {
             tenant: self.cfg.name.clone(),
             instance: self.instance.clone(),
@@ -1224,7 +1222,7 @@ mod tests {
                 filter: watch::Sender::new(Arc::default()),
                 upstream_tls: RwLock::new(Arc::new(Err("none".into()))),
                 events: Arc::default(),
-                protected: Ok(()),
+                memory: Memory::new(),
             }),
             record::test_streams(),
         )

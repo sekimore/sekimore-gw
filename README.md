@@ -354,8 +354,9 @@ POST /v1/events/5f…/answer
 - A value is 8 to 8192 visible ASCII characters without `%`, `\` and `"`.
 - `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again.
 - Values are in memory only, and dropped when other rules are applied and when the tenant stops. The
-  service locks all of its memory (no swap) and writes no core dumps; if it cannot, it asks for no
-  secret and `GET /v1/status` says why under `secrets`. Memory is overwritten when it
+  service writes no core dumps. If the machine has a swap device, it locks all of its memory before it
+  asks for the first secret, and then gives none back; better give it no swap. If it can do neither, it
+  asks for no secret and `GET /v1/status` says why under `secrets`. Memory is overwritten when it
   is freed, that of the buffers of TLS and HTTP as well.
 - Logs and records have the name, never the value.
 

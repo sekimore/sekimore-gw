@@ -295,7 +295,7 @@ fn status(state: &State) -> Value {
         "records": records,
         "secrets": {
             "listener": state.shared.events.has_listener(),
-            "error": state.shared.protected.as_ref().err(),
+            "error": state.shared.memory.error(),
         },
         "last_reload": reload.map(|(at, r)| json!({"at_unix": at, "ok": r.is_ok(), "error": r.err()})),
     })

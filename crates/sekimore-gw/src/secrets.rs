@@ -4,8 +4,8 @@
 //! The values belong to the rules they were asked for under. When other rules replace those, or
 //! the tenant stops, they go with them and are overwritten.
 //!
-//! The memory of the whole process is locked (`protect`), so no copy gets to a swap device, and
-//! overwritten when it is freed (`wipe`), so none stays in the buffers of TLS and HTTP.
+//! No copy gets to a swap device or into a core dump (`Memory`), and memory is overwritten when it
+//! is freed (`wipe`), so none stays in the buffers of TLS and HTTP.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -386,27 +386,70 @@ impl Secrets {
     }
 }
 
-/// Keeps the memory of this process out of swap and core dumps, that of later threads and buffers
-/// as well. Without that no secret is asked for.
-pub fn protect() -> Result<(), String> {
-    let failed = |what: &str| Err(format!("{what}: {}", std::io::Error::last_os_error()));
-    let none = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: a valid struct for the time of the call.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
-        return failed("core dumps cannot be switched off");
+/// Whether values can be in the memory of this process: it must not get into a core dump or a swap
+/// device.
+pub struct Memory {
+    core: Result<(), String>,
+    locked: Mutex<Result<bool, String>>,
+}
+
+impl Memory {
+    /// Switches core dumps off. To be called before there are values.
+    pub fn new() -> Memory {
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a valid struct for the time of the call; the other one takes no pointers.
+        let off = unsafe {
+            libc::setrlimit(libc::RLIMIT_CORE, &none) == 0
+                && libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+        };
+        Memory {
+            core: match off {
+                true => Ok(()),
+                false => Err(failed("core dumps cannot be switched off")),
+            },
+            locked: Mutex::new(Ok(false)),
+        }
     }
-    // SAFETY: takes no pointers.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        return failed("core dumps cannot be switched off");
+
+    /// To be asked before each use of a value. If there is a swap device by now, all memory is
+    /// locked from here on. Not before: the kernel takes no pages back from locked memory, so the
+    /// service then keeps what it once needed.
+    pub fn ready(&self) -> Result<(), String> {
+        self.core.clone()?;
+        let mut locked = self.locked.lock().unwrap_or_else(|p| p.into_inner());
+        if *locked == Ok(true) {
+            return Ok(());
+        }
+        // what cannot be read counts as swap
+        let swap = std::fs::read_to_string("/proc/swaps");
+        *locked = match swap.is_ok_and(|s| s.lines().count() == 1) {
+            true => Ok(false),
+            false => lock_all().map(|()| true),
+        };
+        locked.clone().map(|_| ())
     }
+
+    /// Why there can be none, as far as it is known.
+    pub fn error(&self) -> Option<String> {
+        let locked = self.locked.lock().unwrap_or_else(|p| p.into_inner());
+        self.core.clone().err().or(locked.clone().err())
+    }
+}
+
+fn failed(what: &str) -> String {
+    format!("{what}: {}", std::io::Error::last_os_error())
+}
+
+/// Also what is allocated later.
+fn lock_all() -> Result<(), String> {
     let all = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
         rlim_max: libc::RLIM_INFINITY,
     };
-    let mut now = none;
+    let mut now = all;
     // with a limit, locking all of it would later make memory run out
     // SAFETY: valid structs for the time of the calls.
     let unlimited = unsafe {
@@ -415,13 +458,17 @@ pub fn protect() -> Result<(), String> {
                 || libc::setrlimit(libc::RLIMIT_MEMLOCK, &all) == 0)
     };
     if !unlimited {
-        return failed("the limit for locked memory (LimitMEMLOCK) is not infinity");
+        return Err(failed(
+            "there is a swap device, and the limit for locked memory (LimitMEMLOCK) is not infinity",
+        ));
     }
     // ONFAULT: only pages that are used count, not all that is mapped
     let how = libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT;
     // SAFETY: takes no pointers.
     if unsafe { libc::mlockall(how) } != 0 {
-        return failed("memory cannot be locked");
+        return Err(failed(
+            "there is a swap device, and memory cannot be locked",
+        ));
     }
     Ok(())
 }

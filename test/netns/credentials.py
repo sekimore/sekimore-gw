@@ -361,7 +361,8 @@ c.done("two tenants with a secret of one name: each is asked for and gets its ow
 c = Checks("secrets.memory")
 status = dict(l.split(":", 1) for l in open("/proc/%d/status" % gw.pid))
 lim = open("/proc/%d/limits" % gw.pid).read()
-c("locked", int(status["VmLck"].split()[0]), lambda n: n > 1000)
+swap = len(open("/proc/swaps").readlines()) > 1
+c("locked where there is swap", int(status["VmLck"].split()[0]) > 1000, swap)
 c("no core", [l.split()[4:6] for l in lim.splitlines() if l.startswith("Max core")], [["0", "0"]])
 c("resident (MiB)", int(status["VmRSS"].split()[0]) >> 10, lambda n: n < 60)
 held = V
@@ -396,6 +397,6 @@ with open(LOG) as f:
     log = f.read()
 c("in the log", [v for v in values if v in log], [])
 c("the log names it", "secret tenant=a name=npm: answered" in log, True)
-c.done("all memory is locked and there is no core dump; no value in the records or the log; once both tenants are gone no copy is left in the memory of the process")
+c.done(("all memory is locked" if swap else "no swap here, so nothing is locked") + " and there is no core dump; no value in the records or the log; once both tenants are gone no copy is left in the memory of the process")
 web.kill()
 done()
