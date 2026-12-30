@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""A small fake forge for the netns test: git over HTTP on one name, the API on another, over TLS
+with the certificate of the folder. It remembers what is made. Standard library only.
+
+  forge.py DIR GIT_HOST [ADDRESS:PORT]
+
+DIR has server.pem, server.key, bad.pem, bad.key and repos/org/app.git; every other Host than
+GIT_HOST is the API's. Each request is a line of DIR/forge.log:
+  {"host", "method", "path", "auth": whether Authorization was there}
+A request of the API without it is answered with 401. A path that is not known: 404, and "unknown": true
+in the log. The replies are written from memory of GitHub's API, not recorded.
+
+To start with there are pull request 1 (from the branch "topic"), the issues 2 to 7, a board
+orgs/org/projects/3 with 5 items. A comment with the text "break" is made and answered with half a
+reply.
+"""
+
+import json
+import re
+import subprocess
+import sys
+import threading
+import urllib.parse
+
+from web import SERVER, Web, serve
+
+DIR, GIT_HOST = sys.argv[1], sys.argv[2]
+REPO, URL = "org/app", "https://forge.example/"
+WHEN = "2026-12-30T00:00:00Z"
+ME = {"login": "me", "type": "User"}
+lock = threading.RLock()
+
+
+def git(*a):
+    p = subprocess.run(["git", "-C", "%s/repos/%s.git" % (DIR, REPO), *a], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def tip(branch):
+    return git("rev-parse", "--verify", "-q", "refs/heads/" + branch)
+
+
+def new(n, title, head=None, base="main", body="", labels=(), draft=False):
+    kind = "pull" if head else "issues"
+    i = {"number": n, "id": 1000 + n, "node_id": "I_%d" % n, "title": title, "body": body, "state": "open", "user": ME,
+         "labels": [{"name": x} for x in labels], "assignees": [], "milestone": None, "comments": 0,
+         "created_at": WHEN, "updated_at": WHEN, "html_url": "%s%s/%s/%d" % (URL, REPO, kind, n)}
+    if head:
+        i["pull_request"] = {"url": "x"}
+        pulls[n] = {"head": head, "base": base, "draft": draft, "merged": False}
+    issues[n] = i
+    return i
+
+
+issues, pulls, comments = {}, {}, {}
+new(1, "The first change", head="topic")
+for k in range(2, 8):
+    new(k, "Issue %d" % k, labels=["bug"])
+board = [("PVTI_%d" % k, k) for k in range(2, 7)]
+
+
+def pull(n):
+    p, i = pulls[n], issues[n]
+    side = {k: {"ref": p[k], "sha": p.get("sha") if k == "head" and p["merged"] else tip(p[k]), "repo": {"full_name": REPO, "id": 1}} for k in ("head", "base")}
+    return {**{k: v for k, v in i.items() if k != "pull_request"}, **side, "draft": p["draft"], "merged": p["merged"], "mergeable": True,
+            "mergeable_state": "clean", "requested_reviewers": [], "requested_teams": [], "commits": 1, "additions": 1,
+            "deletions": 0, "changed_files": 1, "node_id": "PR_%d" % n, "id": 2000 + n}
+
+
+def merge(n, b):
+    p = pulls[n]
+    if p["merged"] or issues[n]["state"] != "open":
+        return 405, {"message": "Pull Request is not mergeable"}
+    sha = tip(p["head"])
+    if b.get("sha") not in (None, sha):
+        return 409, {"message": "Head branch was modified. Review and try the merge again."}
+    git("update-ref", "refs/heads/" + p["base"], sha)  # the test's branches are ahead of their base
+    p.update(merged=True, sha=sha)
+    issues[n]["state"] = "closed"
+    return 200, {"sha": sha, "merged": True, "message": "Pull Request successfully merged"}
+
+
+def item(i, n):
+    x = issues[n]
+    state = {"prState" if n in pulls else "issueState": x["state"].upper()}
+    return {"id": i, "type": "PULL_REQUEST" if n in pulls else "ISSUE", "isArchived": False, "updatedAt": WHEN,
+            "content": {"number": n, "title": x["title"], "repository": {"nameWithOwner": REPO}, **state, "updatedAt": WHEN,
+                        "assignees": {"nodes": []}, "labels": {"nodes": x["labels"]}, "milestone": None},
+            "fieldValues": {"nodes": [{"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": "Todo", "field": {"name": "Status"}}]}}
+
+
+def graphql(b):
+    q, v = b["query"], b.get("variables") or {}
+    if "object(oid:" in q:
+        kinds = [git("cat-file", "-t", o) for o in re.findall(r'oid:\s*"([0-9a-f]{40})"', q)]
+        return {"repository": {"o%d" % k: {"__typename": t.capitalize()} if t else None for k, t in enumerate(kinds)}}
+    if "projectV2(number" in q:
+        ours = v["login"] == "org" and v["number"] == 3 and "organization(" in q
+        return {"owner": {"projectV2": {"id": "PVT_3"} if ours else None}}
+    if "addProjectV2ItemById" in q:
+        n = int(v["content"].split("_")[1])
+        if n not in [x[1] for x in board]:
+            board.append(("PVTI_%d" % n, n))
+        return {"addProjectV2ItemById": {"item": {"id": "PVTI_%d" % n}}}
+    if "updateProjectV2ItemFieldValue" in q:
+        return {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": v["item"]}}}
+    if "item: node" in q:
+        on = {"project": {"id": "PVT_3"}}
+        return {"item": on if v["item"] in [x[0] for x in board] else None, **({"field": on} if "field" in v else {})}
+    if "items(" in q:
+        a = int(v.get("after") or 0)
+        z = min(len(board), a + v["first"])
+        page = {"hasNextPage": z < len(board), "endCursor": str(z)}
+        return {"node": {"title": "Board", "items": {"totalCount": len(board), "pageInfo": page, "nodes": [item(*x) for x in board[a:z]]}}}
+    if "fields(" in q:
+        f = {"id": "F_status", "name": "Status", "dataType": "SINGLE_SELECT", "options": [{"id": "O_todo", "name": "Todo"}, {"id": "O_done", "name": "Done"}]}
+        return {"node": {"title": "Board", "fields": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [f]}}}
+    return None
+
+
+def rest(method, path, q, b):
+    """The status and the reply. A list is cut into pages by the caller; None: not known."""
+    if path == "/graphql":
+        d = graphql(b)
+        return d and (200, {"data": d})
+    if path == "/user":
+        return 200, ME
+    top = "/repos/" + REPO
+    if path == top:
+        return 200, {"id": 1, "full_name": REPO, "default_branch": "main", "private": True, "archived": False}
+    if not path.startswith(top + "/"):
+        return None
+    path = path[len(top):]
+
+    def is_(m, form):
+        return method == m and re.fullmatch(form, path)
+
+    def one(m, all_):
+        return all_.get(int(m[1]))
+
+    missing = (404, {"message": "Not Found"})
+    state = q.get("state", "open")
+    of = [i for n, i in sorted(issues.items(), reverse=True) if state in ("all", i["state"])]
+    if is_("GET", "/pulls"):
+        head = q.get("head", "").rpartition(":")[2]
+        return 200, [pull(i["number"]) for i in of if i["number"] in pulls and head in ("", pulls[i["number"]]["head"])]
+    if is_("POST", "/pulls"):
+        if not tip(b["head"].rpartition(":")[2]) or not tip(b["base"]):
+            return 422, {"message": "Validation Failed", "errors": [{"field": "head", "code": "invalid"}]}
+        n = max(issues) + 1
+        new(n, b["title"], head=b["head"].rpartition(":")[2], base=b["base"], body=b.get("body", ""), draft=b.get("draft", False))
+        return 201, pull(n)
+    if m := is_("GET", r"/pulls/(\d+)"):
+        return (200, pull(int(m[1]))) if one(m, pulls) else missing
+    if m := is_("PUT", r"/pulls/(\d+)/merge"):
+        return merge(int(m[1]), b) if one(m, pulls) else missing
+    if m := is_("PATCH", r"/pulls/(\d+)"):
+        if not one(m, pulls):
+            return missing
+        issues[int(m[1])].update({k: b[k] for k in ("title", "body", "state") if k in b})
+        pulls[int(m[1])].update({k: b[k] for k in ("base",) if k in b})
+        return 200, pull(int(m[1]))
+    if is_("GET", "/issues"):
+        return 200, of
+    if is_("POST", "/issues"):
+        return 201, new(max(issues) + 1, b["title"], body=b.get("body", ""), labels=b.get("labels", ()))
+    if m := is_("GET", r"/issues/(\d+)"):
+        return (200, one(m, issues)) if one(m, issues) else missing
+    if m := is_("PATCH", r"/issues/(\d+)"):
+        if not one(m, issues):
+            return missing
+        one(m, issues).update({k: v for k, v in b.items() if k in ("title", "body", "state")})
+        return 200, one(m, issues)
+    if m := is_("GET", r"/issues/(\d+)/comments"):
+        return 200, [c for c in comments.values() if c["issue_url"].endswith("/" + m[1])]
+    if m := is_("POST", r"/issues/(\d+)/comments"):
+        if not one(m, issues):
+            return missing
+        c = {"id": 500 + len(comments), "body": b["body"], "user": ME, "created_at": WHEN, "updated_at": WHEN,
+             "issue_url": "https://api.example/repos/%s/issues/%s" % (REPO, m[1]), "html_url": URL}
+        comments[c["id"]] = c
+        one(m, issues)["comments"] += 1
+        return 201, c
+    if m := is_("GET", r"/issues/comments/(\d+)"):
+        return (200, one(m, comments)) if one(m, comments) else missing
+    if m := is_("DELETE", r"/git/refs/heads/(.+)"):
+        return (204, None) if git("update-ref", "-d", "refs/heads/" + m[1]) is not None else (422, {"message": "Reference does not exist"})
+    if m := is_("GET", r"/branches/([^/]+)"):
+        return (200, {"name": m[1], "commit": {"sha": tip(m[1])}, "protected": False}) if tip(m[1]) else missing
+    if m := is_("GET", r"/compare/(.+)\.\.\.(.+)"):
+        return 200, {"status": "diverged" if git("merge-base", "--is-ancestor", m[1], m[2]) is None else "ahead"}
+    if is_("GET", r"/commits/[^/]+/check-runs"):
+        run = {"id": 9, "name": "test", "status": "completed", "conclusion": "failure", "html_url": URL, "details_url": URL}
+        return 200, {"total_count": 1, "check_runs": [run]}
+    if is_("GET", r"/commits/[^/]+/status"):
+        return 200, {"state": "pending", "total_count": 0, "statuses": []}
+    return None
+
+
+class Forge(Web):
+    def do(self):
+        path, _, query = self.path.partition("?")
+        host = self.headers.get("Host", "").partition(":")[0]
+        auth = "Authorization" in self.headers
+        note = {"host": host, "method": self.command, "path": self.path, "auth": auth}
+        if host == GIT_HOST:
+            self.log(note)
+            return self.git(path, query)
+        body = b"".join(self.pieces())
+        if not auth:
+            self.log(note)
+            return self.reply(401, {"message": "Requires authentication"})
+        q = dict(urllib.parse.parse_qsl(query))
+        with lock:
+            b = json.loads(body) if body else {}
+            r = rest(self.command, urllib.parse.unquote(path), q, b)
+            self.log(note if r else {**note, "unknown": True})
+            code, v = r or (404, {"message": "Not Found"})
+            text = None if v is None else json.dumps(v)
+        links = []
+        if isinstance(v, list):
+            page, per = int(q.get("page", 1)), int(q.get("per_page", 30))
+            if page * per < len(v):
+                more = urllib.parse.urlencode({**q, "page": page + 1})
+                links = [("Link", '<https://%s%s?%s>; rel="next"' % (host, path, more))]
+            text = json.dumps(v[(page - 1) * per:page * per])
+        if code == 201 and b.get("body") == "break":
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text[:len(text) // 2].encode())
+            self.close_connection = True
+            return
+        self.reply(code, text, *links)
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do
+
+    def reply(self, code, text, *headers):
+        text = "" if text is None else text if isinstance(text, str) else json.dumps(text)
+        self.answer(code, text.encode(), ("Content-Type", "application/json; charset=utf-8"), *headers)
+
+    def log(self, note):
+        with lock, open(DIR + "/forge.log", "a") as f:
+            f.write(json.dumps(note) + "\n")
+
+
+if __name__ == "__main__":
+    at, _, port = (sys.argv[3] if len(sys.argv) > 3 else SERVER + ":443").rpartition(":")
+    serve(DIR, Forge, (at, int(port)))
