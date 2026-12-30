@@ -78,6 +78,11 @@ fn run(
         };
         let canned = match step {
             Step::Send(r) => {
+                // whose credential goes with it
+                assert!(!r.owner.is_empty(), "{r:?}");
+                if let Some(rest) = r.target.strip_prefix("/repos/") {
+                    assert_eq!(rest.split('/').next(), Some(r.owner.as_str()));
+                }
                 let c = say(&format!("{} {}", r.method, r.target), r.body.as_ref());
                 ran.sent.push(r);
                 c
@@ -1692,4 +1697,126 @@ fn a_merge_deletes_the_branch_it_merged_and_only_that() {
         run(any, "other", json!({"full_name": "org/app"}), at(SHA), 204),
         refused(1, "head_not_allowed")
     );
+}
+
+#[test]
+fn each_request_names_the_owner_it_is_about() {
+    let y = "permissions: {allow: [project:add_item, project:update_item, issue:read, issue:update, issue:comment_update, pr:comment_update, pr:create, ci:read]}\nrepos: [{name: org/app, mode: read-write}, {name: me/tool, mode: read-write}]\nboards: [{name: orgs/org/projects/3}, {name: users/me/projects/4}]";
+    let f = Forge::new(&serde_yaml_ng::from_str::<ForgeDoc>(y).unwrap()).unwrap();
+    let owners = |r: &Ran| r.sent.iter().map(|s| s.owner.clone()).collect::<Vec<_>>();
+    let board = |what: &str, b: Option<&Value>| {
+        let q = b.map_or("", |b| b["query"].as_str().unwrap());
+        let on = json!({"project": {"id": "P"}});
+        if what.starts_with("GET") {
+            ok(json!({"number": 5, "id": 5, "node_id": "I"}))
+        } else if q.contains("projectV2(number") {
+            ok(json!({"data": {"owner": {"projectV2": {"id": "P"}}}}))
+        } else if q.starts_with("mutation") {
+            ok(json!({"errors": [{"message": "no"}]}))
+        } else {
+            ok(json!({"data": {"item": on, "field": on}}))
+        }
+    };
+    let says = |r: &Ran| r.json()["message"].as_str().unwrap_or_default().to_string();
+    // an issue of one owner on the board of another: the change goes with the board's
+    let add = |repo: &str| {
+        named(
+            &f,
+            "project.add_item",
+            json!({"board": "users/me/projects/4", "repo": repo, "number": 5}),
+            board,
+        )
+    };
+    let r = add("org/app");
+    assert_eq!(owners(&r), ["org", "me", "me"]);
+    assert!(says(&r).contains("fine-grained token"), "{}", says(&r));
+    let r = add("me/tool");
+    assert_eq!(
+        (owners(&r), says(&r)),
+        (vec!["me".into(); 3], String::new())
+    );
+    let r = named(
+        &f,
+        "project.archive",
+        json!({"board": "orgs/org/projects/3", "item_id": "I"}),
+        board,
+    );
+    assert_eq!(owners(&r), ["org"; 3]);
+    // who the credential for this repository is
+    let r = http(
+        &f,
+        "PATCH",
+        "/repos/me/tool/issues/comments/5",
+        json!({"body": "x"}),
+        |what, _| match what {
+            "GET /user" => ok(json!({"login": "me"})),
+            _ => ok(
+                json!({"user": {"login": "me"}, "issue_url": "https://api.github.com/repos/me/tool/issues/7"}),
+            ),
+        },
+    );
+    assert_eq!(owners(&r), ["me"; 3]);
+    let link = |child: &str| {
+        named(
+            &f,
+            "issue.sub_issue_add",
+            json!({"repo": "org/app", "number": 5, "child": 5, "child_repo": child}),
+            |what, _| match what {
+                w if w.starts_with("GET") => ok(json!({"number": 5, "id": 5})),
+                _ => Canned(404, None, "{\"message\": \"Not Found\"}".into()),
+            },
+        )
+    };
+    let r = link("me/tool");
+    assert_eq!(owners(&r), ["org", "me", "org"]);
+    assert!(
+        says(&r).starts_with("Not Found (sekimore-gw: ") && says(&r).contains("one owner"),
+        "{}",
+        says(&r)
+    );
+    assert_eq!(says(&link("org/app")), "Not Found");
+}
+
+#[test]
+fn what_a_fine_grained_token_may_not_do_is_said_with_the_refusal() {
+    let f = forge("ci:read, repo:read, project:read", "");
+    let ask = |t: &str, status, body: &'static str| {
+        let r = http(&f, "GET", t, Value::Null, move |_, _| {
+            Canned(status, None, body.into())
+        });
+        let a = r.end.as_ref().unwrap();
+        (a.status, String::from_utf8(a.body.clone()).unwrap())
+    };
+    let checks = "/repos/org/app/commits/main/check-runs";
+    for (status, body) in [
+        (403, "{\"message\":\"Resource not accessible\"}"),
+        (404, "{}"),
+        (403, ""),
+    ] {
+        let (s, text) = ask(checks, status, body);
+        assert!(
+            s == status && text.contains("fine-grained token") && text.contains("ci.runs"),
+            "{text}"
+        );
+    }
+    assert!(!ask(checks, 500, "{}").1.contains("fine-grained"));
+    assert!(
+        !ask("/repos/org/app/branches", 403, "{}")
+            .1
+            .contains("fine-grained")
+    );
+    for (board, hinted) in [
+        ("users/me/projects/4", true),
+        ("orgs/org/projects/3", false),
+    ] {
+        let r = named(&f, "project.list", json!({"board": board}), |_, _| {
+            ok(json!({"data": {"owner": null}}))
+        });
+        assert_eq!(r.kind(), "board_not_found");
+        assert_eq!(
+            r.end.unwrap_err().message.contains("fine-grained token"),
+            hinted,
+            "{board}"
+        );
+    }
 }

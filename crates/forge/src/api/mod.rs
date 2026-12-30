@@ -49,6 +49,9 @@ pub struct Request {
     /// Path and query
     pub target: String,
     pub body: Option<Value>,
+    /// Whose repository or board it is about, as the rules have it. A person can have a
+    /// credential for each owner
+    pub owner: String,
 }
 
 /// Something to get over HTTPS from another host, without any credential. The target may be a
@@ -108,7 +111,7 @@ enum Wait {
     Tag,
     /// The issue to put on a board
     Content(Arc<Board>),
-    BoardId,
+    BoardId(Arc<Board>),
     /// The boards an item and a field are on
     Parts,
     /// The pull request a conversation is on
@@ -130,6 +133,8 @@ enum What {
         /// Of the issue or pull request it is about
         number: u64,
         variables: Map<String, Value>,
+        /// Of what is changed or read in the end
+        owner: String,
     },
     Own(Own),
 }
@@ -338,60 +343,79 @@ impl Exchange {
         }
         let needs = perm(op.needs)?;
         let number = issue.as_ref().map_or(0, |i| i.1);
-        let ex = |repo, wait, variables| Exchange {
+        let ex = |owner: &str, repo, wait, variables| Exchange {
             forge: forge.clone(),
             what: What::Graph {
                 op,
                 repo,
                 number,
                 variables,
+                owner: owner.into(),
             },
             wait,
             delete: None,
         };
         Ok(match (board, issue) {
             (Some(b), None) => {
-                let step = resolve(&*forge.authorize_board(&b, needs)?);
-                (ex(None, Wait::BoardId, variables), step)
+                let board = forge.authorize_board(&b, needs)?;
+                let step = resolve(&board);
+                (
+                    ex(&board.owner.clone(), None, Wait::BoardId(board), variables),
+                    step,
+                )
             }
             (Some(b), Some((repo, n))) => {
                 let board = forge.authorize_board(&b, needs)?;
                 let repo = either(forge, &repo, "read")?.0;
-                let step = ask(format!("/repos/{}/issues/{n}", repo.name));
-                (ex(Some(repo), Wait::Content(board), variables), step)
+                let step = ask(repo.owner(), format!("/repos/{}/issues/{n}", repo.name));
+                (
+                    ex(
+                        &board.owner.clone(),
+                        Some(repo),
+                        Wait::Content(board),
+                        variables,
+                    ),
+                    step,
+                )
             }
             (None, issue) => {
                 let (repo, n) = issue.unwrap_or_default();
                 let repo = forge.authorize(&repo, needs)?.repo().clone();
+                let owner = repo.owner().to_string();
                 match op.about {
                     About::PullByName => {
                         // the forge takes 31 bits here
                         if n >= 1 << 31 {
                             return Err(bad("number is too large"));
                         }
-                        let (owner, short) = repo.name.split_once('/').unwrap_or_default();
+                        let (org, short) = repo.name.split_once('/').unwrap_or_default();
                         let mut variables = variables;
                         for (k, v) in [
-                            ("owner", json!(owner)),
+                            ("owner", json!(org)),
                             ("name", json!(short)),
                             ("number", json!(n)),
                         ] {
                             variables.insert(k.into(), v);
                         }
-                        let step = Step::Send(graph(op.query, Value::Object(variables.clone())));
-                        return Ok((ex(Some(repo), Wait::Main, variables), step));
+                        let step = Step::Send(graph(
+                            repo.owner(),
+                            op.query,
+                            Value::Object(variables.clone()),
+                        ));
+                        return Ok((ex(&owner, Some(repo), Wait::Main, variables), step));
                     }
                     About::Thread => {
                         let step = Step::Send(graph(
+                            repo.owner(),
                             graphql::THREAD_AT,
                             json!({"thread": variables.get("thread")}),
                         ));
-                        return Ok((ex(Some(repo), Wait::Thread, variables), step));
+                        return Ok((ex(&owner, Some(repo), Wait::Thread, variables), step));
                     }
                     _ => {}
                 }
-                let step = ask(format!("/repos/{}/pulls/{n}", repo.name));
-                (ex(Some(repo), Wait::Pull, variables), step)
+                let step = ask(repo.owner(), format!("/repos/{}/pulls/{n}", repo.name));
+                (ex(&owner, Some(repo), Wait::Pull, variables), step)
             }
         })
     }
@@ -399,7 +423,7 @@ impl Exchange {
     fn rest(forge: &Forge, mut call: Call) -> Result<(Self, Step), Denied> {
         let (repo, sure) = permit(forge, &call)?;
         call.repo = repo.name.clone();
-        let at = |rest: String| ask(format!("/repos/{}{rest}", repo.name));
+        let at = |rest: String| ask(repo.owner(), format!("/repos/{}{rest}", repo.name));
         let mut delete = None;
         if call.body.remove("delete_branch") == Some(Value::Bool(true)) {
             if !repo.delete_merged_branch {
@@ -509,6 +533,16 @@ impl Exchange {
         }
     }
 
+    /// What the forge is known not to give to every kind of credential. The gateway does not know
+    /// which kind the person has.
+    fn hint(&self) -> Option<&'static str> {
+        match &self.what {
+            What::Rest { call, .. } if call.op.name == "ci.checks" => Some(CHECKS_HINT),
+            What::Own(own) if own.is_of_two_owners() => Some(OWNERS_HINT),
+            _ => None,
+        }
+    }
+
     /// Whether the step on its way changes something at the forge. When no answer to it comes,
     /// nobody knows whether it was done.
     pub fn is_writing(&self) -> bool {
@@ -561,6 +595,11 @@ impl Exchange {
             ));
         }
         let ok = (200..300).contains(&r.status);
+        if matches!(r.status, 403 | 404) {
+            if let Some(hint) = self.hint() {
+                return Ok(Step::Answer(hinted(self.answer(r, redactor)?, hint)));
+            }
+        }
         if matches!(wait, Wait::Tag) && r.status == 404 {
             return Err(no_tag());
         }
@@ -587,6 +626,23 @@ impl Exchange {
                 own::Next::Reply => Step::Answer(self.answer(r, redactor)?),
             });
         }
+        if let (
+            Wait::Main,
+            What::Graph {
+                repo: Some(repo),
+                owner,
+                ..
+            },
+        ) = (&wait, &self.what)
+        {
+            // GraphQL refuses with a 200, which `answer` turns into a 422
+            let answer = self.answer(r, redactor)?;
+            let two = !repo.owner().eq_ignore_ascii_case(owner);
+            return Ok(Step::Answer(match answer.status {
+                422 if two => hinted(answer, OWNERS_HINT),
+                _ => answer,
+            }));
+        }
         if let (Wait::Main, Some((branch, _)), true) = (&wait, &self.delete, ok) {
             let answer = self.answer(r, redactor)?;
             let merged = serde_json::from_slice::<Value>(&answer.body).ok();
@@ -599,11 +655,10 @@ impl Exchange {
             let What::Rest { repo, .. } = &self.what else {
                 return Ok(Step::Answer(answer));
             };
-            let step = ask(format!(
-                "/repos/{}/git/ref/heads/{}",
-                repo.name,
-                path_of(branch)
-            ));
+            let step = ask(
+                repo.owner(),
+                format!("/repos/{}/git/ref/heads/{}", repo.name, path_of(branch)),
+            );
             self.wait = Wait::Merged(answer);
             return Ok(step);
         }
@@ -675,7 +730,7 @@ impl Exchange {
                 // so the forge merges what was judged or nothing
                 call.body.insert("sha".into(), sha.into());
             }
-            (What::Rest { .. }, Wait::Comment) => {
+            (What::Rest { repo, .. }, Wait::Comment) => {
                 let number = text("/issue_url")
                     .rsplit('/')
                     .next()
@@ -683,7 +738,7 @@ impl Exchange {
                     .ok_or_else(|| unread("where the comment is"))?;
                 let author = text("/user/login").to_string();
                 self.wait = Wait::Viewer(author, number);
-                return Ok(ask("/user".into()));
+                return Ok(ask(repo.owner(), "/user".into()));
             }
             (What::Rest { call, repo }, Wait::Viewer(author, number)) => {
                 let me = text("/login");
@@ -701,7 +756,10 @@ impl Exchange {
                     || all(&self.forge, &call.repo, &b).is_err()
                 {
                     // one of the two is enough only for its own kind
-                    let step = ask(format!("/repos/{}/issues/{number}", repo.name));
+                    let step = ask(
+                        repo.owner(),
+                        format!("/repos/{}/issues/{number}", repo.name),
+                    );
                     call.set_path_number(number);
                     self.wait = Wait::Numbered;
                     return Ok(step);
@@ -744,8 +802,9 @@ impl Exchange {
                     "content".into(),
                     node_id(v).ok_or_else(|| unread("the id of the issue"))?,
                 );
-                self.wait = Wait::BoardId;
-                return Ok(resolve(&board));
+                let step = resolve(&board);
+                self.wait = Wait::BoardId(board);
+                return Ok(step);
             }
             (
                 What::Graph {
@@ -761,15 +820,25 @@ impl Exchange {
                     node_id(v).ok_or_else(|| unread("the id of the pull request"))?,
                 );
             }
-            (What::Graph { variables, .. }, Wait::BoardId) => {
+            (
+                What::Graph {
+                    variables, owner, ..
+                },
+                Wait::BoardId(board),
+            ) => {
                 let id = text("/data/owner/projectV2/id");
                 if id.is_empty() {
                     let why = redactor.text(text("/errors/0/message"));
                     return Err(Denied::new(
                         "board_not_found",
                         format!(
-                            "the forge does not show this board to the person's sign-in: {}",
-                            plain(&why)
+                            "the forge does not show this board to the person's sign-in: {}{}",
+                            plain(&why),
+                            if board.org {
+                                String::new()
+                            } else {
+                                format!(". {BOARD_HINT}")
+                            }
                         ),
                     ));
                 }
@@ -780,7 +849,7 @@ impl Exchange {
                         None => (graphql::PART, json!({"item": item})),
                     };
                     self.wait = Wait::Parts;
-                    return Ok(Step::Send(graph(query, ids)));
+                    return Ok(Step::Send(graph(owner, query, ids)));
                 }
             }
             (
@@ -822,7 +891,12 @@ impl Exchange {
         }
         Ok(Step::Send(match &self.what {
             What::Rest { call, .. } => main(call),
-            What::Graph { op, variables, .. } => graph(op.query, Value::Object(variables.clone())),
+            What::Graph {
+                op,
+                variables,
+                owner,
+                ..
+            } => graph(owner, op.query, Value::Object(variables.clone())),
             What::Own(_) => return Err(unread("anything that was asked")),
         }))
     }
@@ -942,6 +1016,7 @@ impl Exchange {
             method: "DELETE",
             target,
             body: None,
+            owner: repo.owner().into(),
         }))
     }
 
@@ -993,12 +1068,33 @@ pub const ASK: &str = "Sending this again does not help until then; ask them to"
 /// What the zone is told when a change went out and no answer came back.
 pub const MAYBE_DONE: &str = "It may have been carried out: look before you send it again";
 
-fn get(target: String) -> Request {
+fn get(owner: &str, target: String) -> Request {
     Request {
         method: "GET",
         target,
         body: None,
+        owner: owner.into(),
     }
+}
+
+const CHECKS_HINT: &str = "This may not be possible with a fine-grained token. ci.runs with head_sha, and ci.jobs, show what GitHub Actions did";
+const OWNERS_HINT: &str = "This may not be possible with a fine-grained token, which is for one owner: here two have to permit it";
+const BOARD_HINT: &str = "A board of a person may not be reachable with a fine-grained token";
+
+/// The forge's refusal with a hint at the end of its message.
+fn hinted(mut answer: Answer, hint: &str) -> Answer {
+    let mut v = serde_json::from_slice::<Value>(&answer.body).unwrap_or_default();
+    if !v.is_object() {
+        v = json!({});
+        answer.content_type = "application/json";
+    }
+    let says = v
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the forge refuses this");
+    v["message"] = format!("{says} (sekimore-gw: {hint})").into();
+    answer.body = v.to_string().into_bytes();
+    answer
 }
 
 fn maybe_done() -> Denied {
@@ -1029,15 +1125,16 @@ fn path_of(name: &str) -> String {
     name.split('/').map(escape).collect::<Vec<_>>().join("/")
 }
 
-fn ask(target: String) -> Step {
-    Step::Send(get(target))
+fn ask(owner: &str, target: String) -> Step {
+    Step::Send(get(owner, target))
 }
 
-fn graph(query: &str, variables: Value) -> Request {
+fn graph(owner: &str, query: &str, variables: Value) -> Request {
     Request {
         method: "POST",
         target: "/graphql".into(),
         body: Some(graphql::body(query, variables)),
+        owner: owner.into(),
     }
 }
 
@@ -1047,7 +1144,11 @@ fn resolve(b: &Board) -> Step {
     } else {
         graphql::RESOLVE_USER
     };
-    Step::Send(graph(q, json!({"login": b.owner, "number": b.number})))
+    Step::Send(graph(
+        &b.owner,
+        q,
+        json!({"login": b.owner, "number": b.number}),
+    ))
 }
 
 fn main(call: &Call) -> Request {
@@ -1061,6 +1162,7 @@ fn main(call: &Call) -> Request {
         method: call.op.method,
         target: call.target(),
         body,
+        owner: call.repo.split('/').next().unwrap_or_default().into(),
     }
 }
 
@@ -1080,11 +1182,10 @@ fn no_tag() -> Denied {
 fn tag_request(repo: &Repo, tag: &str) -> Result<Step, Denied> {
     crate::push::check_ref(&format!("refs/tags/{tag}"))
         .map_err(|e| bad(format!("{}: {e}", plain(tag))))?;
-    Ok(ask(format!(
-        "/repos/{}/git/ref/tags/{}",
-        repo.name,
-        path_of(tag)
-    )))
+    Ok(ask(
+        repo.owner(),
+        format!("/repos/{}/git/ref/tags/{}", repo.name, path_of(tag)),
+    ))
 }
 
 fn check_base(repo: &Repo, base: &str) -> Result<(), Denied> {
@@ -1334,6 +1435,7 @@ pub fn ancestor_request(auth: &GitAuthorized, q: &Question) -> Request {
         method: "GET",
         target,
         body: None,
+        owner: auth.repo().owner().into(),
     }
 }
 
@@ -1366,7 +1468,7 @@ pub fn kinds_request(auth: &GitAuthorized, names: &[Oid]) -> Request {
         "query($owner:String!,$name:String!){{ repository(owner:$owner,name:$name){{{each} }} }}"
     );
     let (owner, name) = auth.repo().name.split_once('/').unwrap_or_default();
-    graph(&query, json!({"owner": owner, "name": name}))
+    graph(owner, &query, json!({"owner": owner, "name": name}))
 }
 
 /// And its answer, for [`crate::push::PushJudge::answer_kinds`]: one for each of the `n` names.

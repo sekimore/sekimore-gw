@@ -97,6 +97,10 @@ Show `message`; decide by `kind`. Kinds may be added.
 An error of the forge comes with the forge's status and body. GraphQL's errors (`errors` in the
 body) come as 422.
 
+Where the forge is known not to give something to a fine-grained token (`ci.checks`, the boards of a
+person, a change that two owners have to permit), its refusal ends with a hint that says so. For
+`ci.checks`, `ci.runs` with `head_sha` and `ci.jobs` show what GitHub Actions did.
+
 A request larger than 1 MiB or an answer larger than 64 MiB is refused. Eight calls of a zone run
 at once and two of its pushes; the others wait.
 

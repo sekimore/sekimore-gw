@@ -102,7 +102,7 @@ pub enum Next {
 }
 
 fn issue(repo: &Repo, n: u64) -> Request {
-    get(format!("/repos/{}/issues/{n}", repo.name))
+    get(repo.owner(), format!("/repos/{}/issues/{n}", repo.name))
 }
 
 impl Own {
@@ -189,6 +189,14 @@ impl Own {
         Ok((own, first))
     }
 
+    /// Whether the change needs what two owners permit.
+    pub fn is_of_two_owners(&self) -> bool {
+        match &self.work {
+            Work::Link { child, .. } => !child.owner().eq_ignore_ascii_case(self.repo.owner()),
+            Work::Tasks { .. } => false,
+        }
+    }
+
     pub fn is_writing(&self) -> bool {
         self.at == At::Change
     }
@@ -245,6 +253,7 @@ impl Own {
                     method,
                     target: format!("/repos/{}/issues/{number}/{path}", repo.name),
                     body: Some(json!({"sub_issue_id": id})),
+                    owner: repo.owner().into(),
                 }))
             }
             (Work::Tasks { done, .. }, At::Change) => {
@@ -267,7 +276,7 @@ impl Own {
                     Some(id) => {
                         self.at = At::Comment;
                         let target = format!("/repos/{}/issues/comments/{id}", repo.name);
-                        Ok(Next::Send(get(target)))
+                        Ok(Next::Send(get(repo.owner(), target)))
                     }
                 }
             }
@@ -334,6 +343,7 @@ impl Own {
                 Some(id) => format!("/repos/{}/issues/comments/{id}", self.repo.name),
             },
             body: Some(json!({"body": new})),
+            owner: self.repo.owner().into(),
         }))
     }
 }

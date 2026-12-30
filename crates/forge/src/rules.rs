@@ -172,6 +172,10 @@ impl Repo {
     pub fn allowed(&self) -> impl Iterator<Item = Permission> + '_ {
         self.allowed.iter().copied()
     }
+    /// Whose it is: the first part of its name.
+    pub fn owner(&self) -> &str {
+        self.name.split('/').next().unwrap_or_default()
+    }
     pub fn allows_push(&self, branch: &str) -> bool {
         self.push.iter().any(|g| glob(g, branch))
     }
