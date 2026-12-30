@@ -10,10 +10,13 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use sekimore_gw_core::{HandlerKind, RuleSet};
+use sekimore_gw_forge::relay::Relay;
+use sekimore_gw_forge_http::service;
 use serde_json::{Value, json};
 
 /// Where the files are in the container. Programs are told absolute paths.
@@ -41,6 +44,7 @@ pub fn of(
     program: &[u8],
     rules: &RuleSet,
     handlers: &BTreeMap<String, HandlerKind>,
+    forges: &[Arc<Relay>],
 ) -> Value {
     let file = |path: &str, mode: &str, content: &[u8]| json!({"path": path, "mode": mode, "content_base64": BASE64_STANDARD.encode(content)});
     json!({
@@ -52,10 +56,23 @@ pub fn of(
             file(CA, "0444", ca_pem.as_bytes()),
             file("gitconfig", "0444", gitconfig(rules, handlers).as_bytes()),
             file(PROGRAM, "0555", program),
+            file("services.json", "0444", services(forges).to_string().as_bytes()),
         ],
         // only what the approved rules name, and they have no key for that yet
         "env": [],
     })
+}
+
+/// The services the zone's command can call. With several forges it is the first one: they would all
+/// have the same name.
+fn services(forges: &[Arc<Relay>]) -> Value {
+    let all: Vec<Value> = forges
+        .iter()
+        .take(1)
+        .map(|f| service(f))
+        .map(|(name, url)| json!({"name": name, "url": url}))
+        .collect();
+    json!({"format": 1, "services": all})
 }
 
 /// All settings git gets from the gateway, for `include.path` in the container's own file.
@@ -134,6 +151,7 @@ mod tests {
             b"\x7fELF\0\xff",
             &rules,
             &handlers.collect(),
+            &[],
         )
     }
 
@@ -158,6 +176,18 @@ mod tests {
              [http \"https://ssh.example/\"]\n\tsslCAInfo = /opt/sekimore/gateway/ca.crt\n"
         );
         assert_eq!(text(&made(&[], &[]), "gitconfig").lines().count(), 1);
+    }
+
+    #[test]
+    fn the_command_is_told_where_the_forge_is() {
+        assert_eq!(services(&[]), json!({"format": 1, "services": []}));
+        let relay = |y: &str| Arc::new(Relay::new(&serde_yaml_ng::from_str(y).unwrap()).unwrap());
+        let two = [
+            relay("{host: github.com}"),
+            relay("{host: git.example, api: api.git.example}"),
+        ];
+        let one = json!({"name": "github", "url": "https://api.github.com/sekimore/v1/github"});
+        assert_eq!(services(&two), json!({"format": 1, "services": [one]}));
     }
 
     #[test]

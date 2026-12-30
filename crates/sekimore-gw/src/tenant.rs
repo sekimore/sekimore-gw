@@ -19,6 +19,7 @@ use sekimore_gw_egress::judge::{self, Kind, Rules, Verdict};
 use sekimore_gw_egress::tls::Ca;
 use sekimore_gw_egress::{Peek, host, sni};
 use sekimore_gw_forge::relay::Relay;
+use sekimore_gw_forge_http::{Room, Turns};
 use sekimore_gw_net::sock::{self, Listeners};
 use sekimore_gw_records::Kind::Refused;
 use sekimore_gw_records::Tenant as Streams;
@@ -174,6 +175,8 @@ pub struct Shared {
     pub memory: Memory,
     /// The way to the ssh-agent of the person
     pub signer: Arc<signing::Signer>,
+    /// The memory for what the handlers of the forges hold
+    pub room: Arc<Room>,
 }
 
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
@@ -208,6 +211,8 @@ pub struct Runtime {
     refused_log: Arc<Mutex<LogBudget>>,
     pub(crate) records: Streams,
     pub(crate) signing: signing::Zone,
+    /// Made when the first request to a forge comes
+    turns: OnceLock<Arc<Turns>>,
     /// Made when it is first asked for
     ca: OnceLock<Result<Ca, String>>,
     /// The number of the next connection
@@ -314,6 +319,7 @@ impl Runtime {
             refused_log: LogBudget::new(),
             records,
             signing: signing::Zone::default(),
+            turns: OnceLock::new(),
             ca: OnceLock::new(),
             conns: AtomicU64::new(1),
             guard_seen: Default::default(),
@@ -366,6 +372,12 @@ impl Runtime {
 
     pub(crate) fn is_denied(&self, ip: Ipv4Addr) -> bool {
         self.shared.filter.borrow().is_denied(ip)
+    }
+
+    /// What this tenant can do at once with all of its forges.
+    pub(crate) fn turns(&self) -> Arc<Turns> {
+        let new = || Turns::new(self.shared.room.clone());
+        self.turns.get_or_init(new).clone()
     }
 
     pub(crate) fn shared(&self) -> &Shared {
@@ -433,7 +445,13 @@ impl Runtime {
     }
 
     /// New rules; open connections they no longer allow are closed. False once stopped.
-    pub fn set_rules(&self, r: TenantRules) -> bool {
+    ///
+    /// The hosts of a forge get its handler here, whoever made the rules: with any other one, or
+    /// none, a request would pass unjudged.
+    pub fn set_rules(&self, mut r: TenantRules) -> bool {
+        let hosts = r.forges.iter().flat_map(|f| [&f.host, &f.api]);
+        let forges = hosts.map(|h| (h.clone(), HandlerKind::Forge));
+        r.handlers.extend(forges.collect::<Vec<_>>());
         self.rules.send_if_modified(|now| {
             if matches!(now, InForce::Stopped) {
                 return false;
@@ -1340,6 +1358,7 @@ pub(crate) mod tests {
                 events: Arc::default(),
                 memory: Memory::new(),
                 signer: Arc::default(),
+                room: Room::new(0),
             })
         }
     }

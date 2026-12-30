@@ -36,6 +36,7 @@ use sekimore_gw_handler::{
 };
 use tokio::sync::Semaphore;
 
+pub use describe::service;
 pub use room::Room;
 use room::{Held, ZoneRoom};
 
@@ -46,32 +47,42 @@ const REFS: usize = 2;
 /// Calls of the API at once.
 const CALLS: usize = 8;
 
-/// One for each tenant: a tenant that uses up its turns waits for itself and nobody else.
+/// The handler of one forge for one tenant. It keeps nothing: one can be made for each request.
 pub struct ForgeHandler {
     relay: Arc<Relay>,
     turns: Arc<Turns>,
 }
 
-struct Turns {
+/// One for each tenant, whatever forges it has and however often its rules change: a tenant that
+/// uses up its turns waits for itself and nobody else.
+pub struct Turns {
     room: Arc<ZoneRoom>,
     pushes: Semaphore,
     refs: Semaphore,
     calls: Semaphore,
 }
 
-impl ForgeHandler {
-    /// `room` is the same for all tenants.
-    pub fn new(relay: Arc<Relay>, room: Arc<Room>) -> Self {
-        let turns = Turns {
+impl Turns {
+    /// `room` is the same for all tenants. A tenant without a forge needs none of this, and would
+    /// take from the part of the others.
+    pub fn new(room: Arc<Room>) -> Arc<Self> {
+        Arc::new(Turns {
             room: ZoneRoom::new(room),
             refs: Semaphore::new(REFS),
             pushes: Semaphore::new(PUSHES),
             calls: Semaphore::new(CALLS),
-        };
-        ForgeHandler {
-            relay,
-            turns: Arc::new(turns),
-        }
+        })
+    }
+}
+
+impl ForgeHandler {
+    /// For a tenant with this forge only.
+    pub fn new(relay: Arc<Relay>, room: Arc<Room>) -> Self {
+        Self::of(relay, Turns::new(room))
+    }
+
+    pub fn of(relay: Arc<Relay>, turns: Arc<Turns>) -> Self {
+        ForgeHandler { relay, turns }
     }
 }
 

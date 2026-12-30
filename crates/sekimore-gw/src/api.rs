@@ -273,6 +273,7 @@ fn bundle(state: &State, name: &str) -> Result<Value, Refused> {
         &program,
         &r.set,
         &r.handlers,
+        &r.forges,
     ))
 }
 
