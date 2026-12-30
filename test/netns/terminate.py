@@ -347,6 +347,9 @@ for m in ("POST", "PUT", "PATCH", "DELETE"):
     c(m + " where only reading is permitted", (r[0], "only reading is permitted" in r[1]), ("403", True))
 r = curl("a", "--expect100-timeout", "20", "-H", "Expect: 100-continue", "--data-binary", "@%s/body" % D, "https://read.example/api")
 c("refused before the body is sent", r[0], "403")
+# a client that reads only when it has sent everything: closing at once would reset its connection
+c("a refusal is read after 20 MiB", raw_tls("a", "POST /api HTTP/1.1\r\nHost: read.example\r\nContent-Length: %d\r\n\r\n%s" % (20 << 20, "x" * (20 << 20))), "403")
+c("a client that waits is not told to go on", raw_tls("a", "POST /api HTTP/1.1\r\nHost: read.example\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n"), "403")
 c("none of them reached the server", len(server_saw()), n)
 r = zone("a", "curl", "--cacert", D + "/ca-a.pem", "-sS", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}", "https://read.example/redirect")
 c("a redirect is the client's to follow", r.stdout, "302 https://denied.example/x")
@@ -378,6 +381,7 @@ seen = server_saw()[n:]
 c("a length and chunked: one request at most", [r[1] for r in seen], lambda p: p in ([], ["/x"]))
 c("with one framing", [sum(k.lower() in ("content-length", "transfer-encoding") for k, _ in r[2]) for r in seen], lambda x: x in ([], [1]))
 c("port 80", probe("a", "http", GOOD, "80", "--host", "read.example"), lambda s: s.startswith("fail"))
+c("port 80: not even tried", "read.example has a handler: only over TLS" in open(LOG).read(), True)
 c.done("a Host, a second Host or a URI for another name, dot segments and slashes in any spelling, CONNECT, broken headers: refused, and the server saw none; a length with chunked goes on as one request with one framing; no plain HTTP to such a name")
 
 # --- tls.upstream: the real server's certificate

@@ -148,8 +148,6 @@ impl Runtime {
 
 impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
     async fn answer(&self, r: Request<Incoming>) -> Result<Response<Body>, Infallible> {
-        // a client that waits for "100 Continue" does not send what it was not asked for
-        let waits = r.headers().contains_key(header::EXPECT);
         let shared = Arc::new(Shared::default());
         let stop = match self.send(r, &shared).await {
             Ok(response) => return Ok(response),
@@ -168,7 +166,7 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                 Refusal::new(StatusCode::BAD_GATEWAY, why)
             }
         };
-        if let Some(mut rest) = shared.unread().filter(|_| !waits) {
+        if let Some(mut rest) = shared.unread() {
             // ends with the connection at the latest
             tokio::spawn(timeout(DRAIN_REFUSED, async move {
                 while let Some(Ok(_)) = rest.frame().await {}
