@@ -55,6 +55,13 @@ impl Relay {
             (None, "github.com") => "api.github.com".into(),
             _ => return Err(format!("{host}: api is missing")),
         };
+        // the credential goes to both, so neither of GitHub's stands beside somebody else's
+        let of_github = [&host, &api].map(|h| h == "github.com" || h.ends_with(".github.com"));
+        if of_github.contains(&true) && (host != "github.com" || api != "api.github.com") {
+            return Err(format!(
+                "{host}: the API of github.com is api.github.com, and of nothing else"
+            ));
+        }
         if api == host {
             return Err(format!(
                 "{host}: an API at the same host as git is not supported in this version"
@@ -106,6 +113,10 @@ mod tests {
             "{host: github.com, secret: x}",
             "{host: GitHub.com}",
             "{host: git.example}",
+            "{host: github.com, api: evil.example}",
+            "{host: github.com, api: uploads.github.com}",
+            "{host: evil.example, api: api.github.com}",
+            "{host: api.github.com, api: github.com}",
             "{host: git.example, api: git.example}",
             "{host: github.com, log_hosts: ['https://a']}",
             "{host: github.com, token: abc}",
