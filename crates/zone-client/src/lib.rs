@@ -10,6 +10,7 @@ mod board;
 mod describe;
 mod github;
 mod go;
+mod release;
 pub mod run;
 mod show;
 mod text;

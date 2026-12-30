@@ -14,6 +14,7 @@ use crate::text;
 const USAGE_TEXT: &str = "Usage: sekimore <COMMAND>
 
 Commands:
+  guide                   how to work with git and GitHub here; read it first
   whoami                  the repositories and boards of this zone and what is permitted on them
   <SERVICE> --help        the commands of a service, such as github
   <SERVICE> <COMMAND> --help";
@@ -50,6 +51,13 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     };
     if first == "help" {
         return out.say(USAGE_TEXT);
+    }
+    if first == "guide" {
+        if let Some(w) = words.first() {
+            return fail(USAGE, format!("unexpected argument {w:?}"));
+        }
+        args.end()?;
+        return out.say(include_str!("guide.md").trim_end());
     }
     let services = api::services(place)?;
     if first == "whoami" {

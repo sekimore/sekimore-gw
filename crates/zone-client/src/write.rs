@@ -150,7 +150,7 @@ pub const COMMANDS: [(&str, &str, &str); 37] = [
     (
         "ci dispatch",
         "--workflow <FILE> --ref <REF> [--input <KEY=VALUE>]…",
-        "Start a workflow that has workflow_dispatch",
+        "Start a workflow that has workflow_dispatch. An --input KEY= is sent, empty",
     ),
     (
         "ci rerun",
@@ -411,10 +411,7 @@ fn needed_if_known(words: &str, args: &mut Args) -> Result<u64, Fail> {
 
 /// A list with commas that has something in it.
 fn some(args: &mut Args, name: &str) -> Result<Vec<String>, Fail> {
-    match commas(&needed_text(args, name)?) {
-        v if v.is_empty() => fail(USAGE, format!("--{name} names nothing")),
-        v => Ok(v),
-    }
+    commas(name, &needed_text(args, name)?)
 }
 
 /// `path:line:body` or `path:start-end:body`. The body may have colons.
@@ -450,6 +447,9 @@ fn review_comment(s: &str) -> Result<Value, String> {
 fn review_comments(args: &mut Args) -> Result<Vec<Value>, Fail> {
     let mut all = Vec::new();
     for c in args.all("comment")? {
+        if c.trim().is_empty() {
+            return fail(USAGE, "--comment is empty: give it a value or leave it out");
+        }
         all.push(review_comment(&c).or_else(|e| fail(FAILED, e))?);
     }
     if let Some(path) = args.text("comments-file")? {
@@ -673,9 +673,8 @@ async fn issue_create(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> 
     if let Some(b) = args.loose("body")?.filter(|b| !b.is_empty()) {
         fields["body"] = b.into();
     }
-    let labels = commas(&args.loose("labels")?.unwrap_or_default());
-    if !labels.is_empty() {
-        fields["labels"] = json!(labels);
+    if let Some(l) = args.loose("labels")?.filter(|l| !l.trim().is_empty()) {
+        fields["labels"] = json!(commas("labels", &l)?);
     }
     let parent = args.text("parent")?.map(|p| issue_of(go, &p)).transpose()?;
     args.end()?;
@@ -728,7 +727,12 @@ async fn unlabel(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
 
 async fn sub(go: &mut Go<'_, '_>, args: &mut Args, add: bool) -> Result<(), Fail> {
     let number = needed(args, "number")?;
-    let names: Vec<String> = args.all("sub")?.iter().flat_map(|s| commas(s)).collect();
+    let names = args
+        .all("sub")?
+        .iter()
+        .map(|s| commas("sub", s))
+        .collect::<Result<Vec<_>, _>>()?
+        .concat();
     if names.is_empty() {
         return fail(USAGE, "--sub is missing");
     }

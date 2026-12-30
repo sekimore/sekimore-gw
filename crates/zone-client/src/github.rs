@@ -10,7 +10,7 @@ use crate::api::{FAILED, Fail, USAGE, fail};
 use crate::args::Args;
 use crate::go::{Go, List, Part};
 use crate::show::{self, at, int, raw};
-use crate::{board, text, write};
+use crate::{board, release, text, write};
 
 /// Words, options and what it does.
 pub const COMMANDS: [(&str, &str, &str); 14] = [
@@ -99,6 +99,7 @@ pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'sta
         .chain([&CI_LOG])
         .chain(&write::COMMANDS)
         .chain(&board::COMMANDS)
+        .chain(&release::COMMANDS)
 }
 
 /// The operation that a command of 0.3's form stands or falls with.
@@ -150,6 +151,10 @@ pub fn op_of(own: &str) -> &'static str {
         "project update-item" => "project.update_item",
         "project archive" => "project.archive",
         "project unarchive" => "project.unarchive",
+        "release list" => "release.list",
+        "release view" => "release.by_tag",
+        "release create" => "release.create",
+        "release edit" => "release.edit",
         _ => "",
     }
 }
@@ -159,7 +164,9 @@ pub fn has_own(described: &str) -> bool {
     let op = described.replace(' ', ".");
     // these have no command of their own: `pr comments` shows the first, the others are --inline
     let inline = ["pr.review_comments", "pr.comment_edit", "pr.comment_delete"];
-    op == "issue.tasks" || inline.contains(&op.as_str()) || all().any(|c| op_of(c.0) == op)
+    ["issue.tasks", "release.view"].contains(&op.as_str())
+        || inline.contains(&op.as_str())
+        || all().any(|c| op_of(c.0) == op)
 }
 
 /// Whether the 0.3 command says a refusal without "denied: ".
@@ -216,6 +223,7 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
         "ci log" => ci_log(go, args).await,
         "milestone list" => milestones(go, args).await,
         "repo vocabulary" => vocabulary(go, args).await,
+        w if w.starts_with("release ") => return release::run(go, words, args).await,
         w if w.starts_with("project ") => return board::run(go, words, args).await,
         _ => return write::run(go, words, args).await,
     })

@@ -26,7 +26,7 @@ log_hosts: [.logs.example]
 permissions:
   allow: [pr:read, pr:create, pr:merge, pr:comment, pr:comment_update, pr:comment_delete, pr:review, pr:close,
     issue:read, issue:create, issue:comment, issue:close, issue:update, issue:check, ci:read,
-    project:read, project:add_item, project:update_item, repo:read]
+    project:read, project:add_item, project:update_item, repo:read, release:read, release:create, release:publish]
 repos:
 - { name: org/app, mode: read-write, push: ['me/*', topic, late], bases: [main, late], delete_merged_branch: true, signing: required }
 - { name: org/docs }
@@ -280,34 +280,113 @@ async fn reading() {
         &w,
         &[
             ("whoami", 0, "permissions (every repo;…"),
-            ("github pr view --number 1 R", 0, "#1 The first change [open] main ← topic by me\n…"),
-            ("github pr list R", 0, "#1 [open] The first change (me, main ← topic)"),
-            ("github pr status --number 1 R", 0, "PR #1 [open] checks: failure (1 total)\n  ✗ failure      test"),
+            (
+                "github pr view --number 1 R",
+                0,
+                "#1 The first change [open] main ← topic by me\n…",
+            ),
+            (
+                "github pr list R",
+                0,
+                "#1 [open] The first change (me, main ← topic)",
+            ),
+            (
+                "github pr status --number 1 R",
+                0,
+                "PR #1 [open] checks: failure (1 total)\n  ✗ failure      test",
+            ),
             ("github pr comments --number 1 R", 0, "…  why"),
-            ("github pr files --number 1 R", 0, "…1 files, +1 -1. sekimore github pr diff --number 1 --path <path>"),
+            (
+                "github pr files --number 1 R",
+                0,
+                "…1 files, +1 -1. sekimore github pr diff --number 1 --path <path>",
+            ),
             // none, a page and more, the last page, exactly one page, all
             ("github issue list --state closed R", 0, "no closed issues"),
-            ("github issue list --limit 2 R", 0, &format!("{issues}\n(more on GitHub: --after 1.2.100 {more}")),
-            ("github issue list --limit 2 --after 3.0.2 R", 0, &format!("{last}\n(more on GitHub: --after 4.0.2 {more}")),
-            ("github issue list --limit 2 --after 4.0.2 R", 0, "no open issues"),
+            (
+                "github issue list --limit 2 R",
+                0,
+                &format!("{issues}\n(more on GitHub: --after 1.2.100 {more}"),
+            ),
+            (
+                "github issue list --limit 2 --after 3.0.2 R",
+                0,
+                &format!("{last}\n(more on GitHub: --after 4.0.2 {more}"),
+            ),
+            (
+                "github issue list --limit 2 --after 4.0.2 R",
+                0,
+                "no open issues",
+            ),
             ("github issue list --all R", 0, &format!("…\n{last}")),
-            ("github issue sub list --number 2 R", 0, "#2 has no sub-issues"),
-            ("github issue tasks --number 2 R", 0, "no task-list boxes in #2"),
-            ("github ci runs --ref late R", 0, "ci [failure] event=push run_id=9 2026-12-30T00:00:00Z"),
-            ("github ci runs --ref gone R", 1, "sekimore: sekimore-gw: the forge shows no branch, tag or commit gone in org/app"),
-            ("github ci jobs --number 1 R", 0, "ci / test [failure] job_id=90"),
-            ("github ci log --number 1 --window 2 R", 0, "2026-12-30T00:00:00.0000000Z line 499\n2026-12-30T00:00:00.0000000Z line 500"),
-            ("github milestone list R", 0, "1.0 [open], 1 open / 0 closed"),
-            ("github repo vocabulary R", 0, "labels:     bug, x\nassignees:  me\nmilestones: 1.0"),
-            ("github project list --first 2 --after 4", 0, "org/app#6 PVTI_6  Status: Todo  Issue 6"),
+            (
+                "github issue sub list --number 2 R",
+                0,
+                "#2 has no sub-issues",
+            ),
+            (
+                "github issue tasks --number 2 R",
+                0,
+                "no task-list boxes in #2",
+            ),
+            (
+                "github ci runs --ref late R",
+                0,
+                "ci [failure] event=push run_id=9 2026-12-30T00:00:00Z",
+            ),
+            (
+                "github ci runs --ref gone R",
+                1,
+                "sekimore: sekimore-gw: the forge shows no branch, tag or commit gone in org/app",
+            ),
+            (
+                "github ci jobs --number 1 R",
+                0,
+                "ci / test [failure] job_id=90",
+            ),
+            (
+                "github ci log --number 1 --window 2 R",
+                0,
+                "2026-12-30T00:00:00.0000000Z line 499\n2026-12-30T00:00:00.0000000Z line 500",
+            ),
+            (
+                "github milestone list R",
+                0,
+                "1.0 [open], 1 open / 0 closed",
+            ),
+            (
+                "github repo vocabulary R",
+                0,
+                "labels:     bug, x\nassignees:  me\nmilestones: 1.0",
+            ),
+            (
+                "github project list --first 2 --after 4",
+                0,
+                "org/app#6 PVTI_6  Status: Todo  Issue 6",
+            ),
             ("github project list --status none", 0, ""),
-            ("github project summary", 0, "5 items\nby Status: Todo 5\nby assignee: (nobody) 5"),
+            (
+                "github project summary",
+                0,
+                "5 items\nby Status: Todo 5\nby assignee: (nobody) 5",
+            ),
             // what is not there, not permitted, or no answer
-            ("github pr view --number 99 R", 1, "sekimore: HTTP 404: Not Found"),
-            ("github pr view --number 1 --repo org/none", 1, "sekimore: sekimore-gw: \"org/none\" is not a repository in the approved rules"),
-            ("github release list R", 1, "sekimore: denied: sekimore-gw: release:read is not permitted on org/app by the approved rules"),
+            (
+                "github pr view --number 99 R",
+                1,
+                "sekimore: HTTP 404: Not Found",
+            ),
+            (
+                "github pr view --number 1 --repo org/none",
+                1,
+                "sekimore: sekimore-gw: \"org/none\" is not a repository in the approved rules",
+            ),
             ("github issue view --number 666 R", 1, "sekimore: …"),
-            ("github issue view --number 429 R", 1, "…. Try again in 61 s"),
+            (
+                "github issue view --number 429 R",
+                1,
+                "…. Try again in 61 s",
+            ),
         ],
     )
     .await;
@@ -399,6 +478,108 @@ async fn changing() {
             json!(["POST /issues/2/comments", {"body": "break"}]),
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn releases() {
+    let w = world("releases", RULES).await;
+    let repo = w.dir.join("repos/org/app.git");
+    for tag in ["v1", "v2"] {
+        git(&repo, &["tag", tag, "main"]);
+    }
+    let url = "https://forge.example/releases";
+    let blank = w.dir.join("blank.md");
+    std::fs::write(&blank, " \n\n").unwrap();
+    let blank = blank.display();
+    check(
+        &w,
+        &[
+            ("github release list R", 0, "no releases"),
+            ("github release view --tag v1 R", 0, "no release for tag v1"),
+            (
+                "github release create --tag v1 --title One R",
+                0,
+                "created release v1",
+            ),
+            (
+                "github release create --tag v2 --notes x --draft --prerelease R",
+                0,
+                "created release v2 (draft)",
+            ),
+            ("github release create --tag v3 R", 1, "sekimore: …"),
+            (
+                "github release view --tag v2 R",
+                0,
+                &format!("v2 (draft) {url}/v2"),
+            ),
+            (
+                "github release list R",
+                0,
+                &format!("v2 [draft] [prerelease] {url}/v2\nv1 {url}/v1"),
+            ),
+            (
+                "github release list --limit 1 R",
+                0,
+                &format!("v2 [draft] [prerelease] {url}/v2\n(more on GitHub: …"),
+            ),
+            (
+                "github release edit --tag v2 --title Two R",
+                0,
+                "updated v2 (draft)",
+            ),
+            (
+                "github release edit --tag v2 --draft false --prerelease=false R",
+                0,
+                "published v2",
+            ),
+            ("github release view --tag v2 R", 0, &format!("v2 {url}/v2")),
+            (
+                "github release edit --tag v9 --title x R",
+                1,
+                "sekimore: no release for tag v9",
+            ),
+            (
+                "github release edit --tag v2 R",
+                2,
+                "sekimore: release edit needs…",
+            ),
+            (
+                &format!("github release edit --tag v2 --notes-file {blank} R"),
+                2,
+                "sekimore: the notes are empty",
+            ),
+            (
+                &format!("github release create --tag v2 --notes-file {blank} R"),
+                2,
+                "sekimore: the notes are empty",
+            ),
+            ("guide x", 2, "sekimore: unexpected argument \"x\""),
+            (
+                "github release edit --tag v2 --draft no R",
+                2,
+                "sekimore: --draft is true or false, not \"no\"",
+            ),
+            (
+                "github release create --tag v2 --notes x --notes-file y R",
+                2,
+                "sekimore: pass either…",
+            ),
+        ],
+    )
+    .await;
+    let v: Value =
+        serde_json::from_str(&w.sh("github release list --json --repo org/app").await.1).unwrap();
+    assert_eq!(
+        (&v[0]["name"], &v[1]["name"]),
+        (&json!("Two"), &json!("One"))
+    );
+    // without a title the release has the tag's name
+    let made = |c: &Value| c[0] == "POST /releases" && c[1]["tag_name"] == "v2";
+    let sent = w.changes().into_iter().find(made).unwrap();
+    assert_eq!(sent[1]["name"], "v2");
+    // it is read before anything works, so it needs nothing
+    let guide = w.sh("guide").await;
+    assert!(guide.0 == 0 && guide.1.contains("sekimore github pr create"));
 }
 
 /// Two boards have the number 3, and one a number that ends with it.

@@ -400,10 +400,18 @@ impl Filter {
     fn read(args: &mut Args) -> Result<Filter, Fail> {
         let mut all = Vec::new();
         for f in args.all("field")? {
-            if f.split_once('=')
-                .is_none_or(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
-            {
-                return fail(FAILED, format!("--field {f:?}: write Name=value"));
+            match f.split_once('=') {
+                Some((k, v)) if !k.trim().is_empty() && !v.trim().is_empty() => {}
+                Some(_) => {
+                    return fail(
+                        USAGE,
+                        format!("--field {f:?}: the name or the value is empty"),
+                    );
+                }
+                None if f.trim().is_empty() => {
+                    return fail(USAGE, "--field is empty: give it a value or leave it out");
+                }
+                None => return fail(FAILED, format!("--field {f:?}: write Name=value")),
             }
             all.push(("field", f));
         }

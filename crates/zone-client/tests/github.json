@@ -1889,7 +1889,7 @@
     },
     {
       "about": "List releases, drafts too",
-      "allowed": false,
+      "allowed": true,
       "args": [
         {
           "aliases": [],
@@ -1923,12 +1923,11 @@
       "name": "release list",
       "permission": "release:read",
       "reply": "json",
-      "requires": [],
-      "why": "the approved rules permit release:read on no repository"
+      "requires": []
     },
     {
       "about": "Show the latest release",
-      "allowed": false,
+      "allowed": true,
       "args": [
         {
           "aliases": [],
@@ -1941,12 +1940,11 @@
       "name": "release latest",
       "permission": "release:read",
       "reply": "json",
-      "requires": [],
-      "why": "the approved rules permit release:read on no repository"
+      "requires": []
     },
     {
       "about": "Show a release",
-      "allowed": false,
+      "allowed": true,
       "args": [
         {
           "aliases": [],
@@ -1966,12 +1964,11 @@
       "name": "release view",
       "permission": "release:read",
       "reply": "json",
-      "requires": [],
-      "why": "the approved rules permit release:read on no repository"
+      "requires": []
     },
     {
       "about": "Show the release of a tag; drafts are not found",
-      "allowed": false,
+      "allowed": true,
       "args": [
         {
           "aliases": [],
@@ -1991,12 +1988,11 @@
       "name": "release by_tag",
       "permission": "release:read",
       "reply": "json",
-      "requires": [],
-      "why": "the approved rules permit release:read on no repository"
+      "requires": []
     },
     {
       "about": "Make a release of a tag that is pushed",
-      "allowed": false,
+      "allowed": true,
       "args": [
         {
           "aliases": [],
@@ -2063,12 +2059,11 @@
       "name": "release create",
       "permission": "release:create",
       "reply": "json",
-      "requires": [],
-      "why": "the approved rules permit release:create on no repository"
+      "requires": []
     },
     {
       "about": "Change a release, or publish a draft",
-      "allowed": false,
+      "allowed": true,
       "args": [
         {
           "aliases": [],
@@ -2129,8 +2124,7 @@
       "permission": "release:create",
       "permission_note": "and release:publish to end a draft or for make_latest",
       "reply": "json",
-      "requires": [],
-      "why": "the approved rules permit release:create on no repository"
+      "requires": []
     },
     {
       "about": "Show the repository",
@@ -2989,6 +2983,9 @@
           "project:add_item",
           "project:read",
           "project:update_item",
+          "release:create",
+          "release:publish",
+          "release:read",
           "repo:read"
         ],
         "push": [
@@ -3013,6 +3010,7 @@
           "issue:read",
           "pr:read",
           "project:read",
+          "release:read",
           "repo:read"
         ],
         "push": [
