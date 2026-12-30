@@ -185,6 +185,11 @@ impl Repo {
     pub fn allows_base(&self, branch: &str) -> bool {
         self.bases.is_empty() || self.bases.iter().any(|g| glob(g, branch))
     }
+    /// Whether the rules name this branch as a base; a list that takes any branch names none.
+    pub fn is_named_base(&self, branch: &str) -> bool {
+        let named = |g: &&String| !g.bytes().all(|b| b == b'*');
+        self.bases.iter().filter(named).any(|g| glob(g, branch))
+    }
 }
 
 /// One board's rules, checked.
