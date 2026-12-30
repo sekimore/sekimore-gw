@@ -473,7 +473,7 @@ fork = multiprocessing.get_context("fork")
 go, tell = fork.Event(), fork.Queue()
 b = fork.Process(target=b_alone, args=(go, tell))
 b.start()  # before there are threads
-feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly + full for z in (("a", "a", "c", "check") if d in costly else ("a", "check"))]
+feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly + full for z in ("a", "a", "c", "check")[: 4 if d in costly else 1]]  # 8 checks at once are the most that are let in
 for t in feeders:
     t.start()
 go.set()
