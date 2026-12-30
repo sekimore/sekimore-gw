@@ -5,9 +5,11 @@
 //! real forge answers is still to be checked against it.
 #![allow(clippy::unwrap_used)]
 
-use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::api::{self, Answer, Exchange, Fetch, Redactor, Reply, Request, Step};
+use sekimore_gw_forge::pack::Kind;
+use sekimore_gw_forge::rules::Service;
 use sekimore_gw_forge::rules::{Forge, ForgeDoc};
+use sekimore_gw_forge::{Denied, Oid};
 use serde_json::{Map, Value, json};
 
 const CREDENTIAL: &str = "gho_ThePersonsOwnCredential0123456789abcd";
@@ -943,4 +945,51 @@ fn the_question_of_a_push() {
             && say(500, "").is_err()
             && say(403, "").is_err()
     );
+}
+
+#[test]
+fn the_kinds_of_objects_a_push_builds_on() {
+    let auth = forge("", "")
+        .authorize_git("org/app", Service::ReceivePack)
+        .unwrap();
+    let names = [Oid::of("blob", b"a"), Oid::of("tree", b"")];
+    let r = api::kinds_request(&auth, &names);
+    assert_eq!((r.method, r.target.as_str()), ("POST", "/graphql"));
+    let b = r.body.unwrap();
+    assert_eq!(b["variables"], json!({"owner": "org", "name": "app"}));
+    let q = b["query"].as_str().unwrap();
+    assert!(
+        q.contains(&format!("o1: object(oid:\"{}\"){{ __typename }}", names[1])),
+        "{q}"
+    );
+    let say = |status, v: Value| {
+        api::kinds_answer(
+            Reply {
+                status,
+                body: v.to_string().as_bytes(),
+                ..Reply::default()
+            },
+            2,
+        )
+    };
+    let data = |o: Value| json!({"data": {"repository": o}});
+    let two = |a: Value, b: Value| data(json!({"o0": a, "o1": b}));
+    let t = |k: &str| json!({"__typename": k});
+    assert_eq!(
+        say(200, two(t("Blob"), t("Tree"))),
+        Ok(vec![Some(Kind::Blob), Some(Kind::Tree)])
+    );
+    assert_eq!(
+        say(200, two(t("Commit"), Value::Null)),
+        Ok(vec![Some(Kind::Commit), None])
+    );
+    for (status, v) in [
+        (200, data(json!({"o0": t("Blob")}))),
+        (200, two(t("Blob"), t("Other"))),
+        (200, data(Value::Null)),
+        (200, json!({"errors": [{"message": "x"}]})),
+        (502, json!({})),
+    ] {
+        assert!(say(status, v.clone()).is_err(), "{v}");
+    }
 }

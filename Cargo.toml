@@ -20,6 +20,7 @@ sekimore-gw-dns = { path = "crates/dns" }
 sekimore-gw-egress = { path = "crates/egress" }
 sekimore-gw-records = { path = "crates/records" }
 sekimore-gw-forge = { path = "crates/forge" }
+sekimore-gw-signing = { path = "crates/signing" }
 base64 = "0.22"
 # the zlib streams of git packs, inflated in Rust; without its default features the lock file holds
 # no backend that is not built

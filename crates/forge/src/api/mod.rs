@@ -30,6 +30,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use crate::oid::Oid;
+use crate::pack::Kind;
 use crate::permission::Permission;
 use crate::push::Question;
 use crate::rules::{Authorized, Board, Denied, Forge, GitAuthorized, Repo, plain};
@@ -910,4 +911,44 @@ pub fn ancestor_answer(r: Reply<'_>) -> Result<bool, String> {
         404 | 422 => Ok(false),
         s => Err(format!("it answers {s}")),
     }
+}
+
+/// The request for the kinds a push judge asks for ([`crate::push::Verdict::AskKinds`]).
+pub fn kinds_request(auth: &GitAuthorized, names: &[Oid]) -> Request {
+    // names are hex digits, so they are safe in the query
+    let each: String = names
+        .iter()
+        .enumerate()
+        .map(|(i, o)| format!(" o{i}: object(oid:\"{o}\"){{ __typename }}"))
+        .collect();
+    let query = format!(
+        "query($owner:String!,$name:String!){{ repository(owner:$owner,name:$name){{{each} }} }}"
+    );
+    let (owner, name) = auth.repo().name.split_once('/').unwrap_or_default();
+    graph(&query, json!({"owner": owner, "name": name}))
+}
+
+/// And its answer, for [`crate::push::PushJudge::answer_kinds`]: one for each of the `n` names.
+pub fn kinds_answer(r: Reply<'_>, n: usize) -> Result<Vec<Option<Kind>>, String> {
+    if r.status != 200 {
+        return Err(format!("it answers {}", r.status));
+    }
+    let v: Value =
+        serde_json::from_slice(r.body).map_err(|_| "its reply cannot be read".to_string())?;
+    let repo = v
+        .pointer("/data/repository")
+        .and_then(Value::as_object)
+        .ok_or("it does not show the repository")?;
+    let kind = |i| match repo.get(&format!("o{i}")) {
+        Some(Value::Null) => Ok(None),
+        Some(o) => match o.get("__typename").and_then(Value::as_str) {
+            Some("Commit") => Ok(Some(Kind::Commit)),
+            Some("Tree") => Ok(Some(Kind::Tree)),
+            Some("Blob") => Ok(Some(Kind::Blob)),
+            Some("Tag") => Ok(Some(Kind::Tag)),
+            _ => Err("it names a kind of object there is not".to_string()),
+        },
+        None => Err("its reply leaves out an object".to_string()),
+    };
+    (0..n).map(kind).collect()
 }
