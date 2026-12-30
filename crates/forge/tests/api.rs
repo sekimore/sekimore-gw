@@ -2312,6 +2312,7 @@ fn every_error_has_a_kind() {
         (pulls, 403, Some("retry 1800"), text(limit), json!(1800)),
         (pulls, 403, None, text(second), Value::Null),
         (pulls, 429, Some("retry 60"), String::new(), json!(60)),
+        (pulls, 403, Some("retry 5"), text("Slow down"), json!(5)),
         // not what a kind of token cannot do
         (checks, 403, Some("retry 60"), text(second), json!(60)),
     ] {
