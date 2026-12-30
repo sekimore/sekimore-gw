@@ -229,7 +229,7 @@ impl World {
         });
         let doc: RelayDoc = serde_yaml_ng::from_str(RULES).unwrap();
         let handler = Arc::new(ForgeHandler::new(Arc::new(Relay::new(&doc).unwrap())));
-        // the gateway's part: here without TLS, and with the host as git was given it
+        // the gateway's part: here without TLS, so git knows the host by another name
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let (h, f) = (handler.clone(), forge.clone());
@@ -241,7 +241,9 @@ impl World {
                     let answer = |r: Request<hyper::body::Incoming>| {
                         let (h, f) = (h.clone(), f.clone());
                         async move {
-                            let r = r.map(|b| b.map_err(Into::into).boxed_unsync());
+                            let mut r = r.map(|b| b.map_err(Into::into).boxed_unsync());
+                            r.headers_mut()
+                                .insert("host", "git.example".parse().unwrap());
                             Ok::<_, std::convert::Infallible>(
                                 done(h.judge(r, Arc::new(Up(f))).await).0,
                             )
@@ -776,6 +778,92 @@ impl Drop for World {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// The credential opens everything the person has, so nothing unknown may reach the way out.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_known_never_gets_as_far_as_the_credential() {
+    let w = World::new(nothing).await;
+    let api = [
+        "/",
+        "/user",
+        "/user/repos",
+        "/user/keys",
+        "/gists",
+        "/orgs/org/repos",
+        "/search/code?q=x",
+        "/graphql",
+        "/graphql/",
+        "/repositories/1",
+        "/repos/org/other",
+        "/repos/org/other/pulls",
+        "/repos/org/app/",
+        "/repos/org/app/contents/README",
+        "/repos/org/app/keys",
+        "/repos/org/app/hooks",
+        "/repos/org/app/collaborators/x",
+        "/repos/org/app/actions/secrets",
+        "/repos/org/app/git/refs",
+        "/repos/org/app/git/refs/heads/me/x",
+        "/repos/org/app/merges",
+        "/repos/org/app/forks",
+        "/repos/org/app/transfer",
+        "/repos/org/app/branches/main/protection",
+        "/repos/org/app/zipball/main",
+        "/repos/org/app/releases/1/assets",
+        "/repos/org/app/issues/5/sub_issues/priority",
+        "/repos/org/app/../other/pulls",
+        "/repos/org/app/pulls/%2e%2e/%2e%2e/other/pulls",
+        "/sekimore/v1/operations/",
+        "/sekimore/v1/operations/repo.delete",
+        "/sekimore/v1/operations/pr.list/x",
+    ];
+    let git = [
+        "/",
+        "/org/app",
+        "/org/app.git",
+        "/org/app.git/HEAD",
+        "/org/app.git/objects/info/packs",
+        "/org/app.git/info/refs",
+        "/org/app.git/info/refs?service=git-upload-archive",
+        "/org/app.git/info/lfs/objects/batch",
+        "/org/app/archive/main.zip",
+        "/org/app/raw/main/x",
+        "/org/other.git/info/refs?service=git-upload-pack",
+        "/org/docs.git/info/refs?service=git-receive-pack",
+        "/org/docs.git/git-receive-pack",
+        "/org/other.git/git-upload-pack",
+        "/login/device/code",
+        "/settings/tokens",
+        "/org/app.git/git-upload-archive",
+        "/org/app.git/../other.git/git-upload-pack",
+    ];
+    for (host, targets) in [
+        ("api.example", &api[..]),
+        ("git.example", &git[..]),
+        (
+            "other.example",
+            &[
+                "/",
+                "/user",
+                "/org/app.git/info/refs?service=git-upload-pack",
+            ][..],
+        ),
+    ] {
+        for t in targets {
+            for m in [
+                "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "QUERY",
+            ] {
+                let (r, why) = w.call(host, m, t, "{}").await;
+                assert!(
+                    r.status().is_client_error() && why.is_some(),
+                    "{host} {m} {t}: {}",
+                    r.status()
+                );
+                assert_eq!(w.forge.log(), Vec::<String>::new(), "{host} {m} {t}");
+            }
         }
     }
 }

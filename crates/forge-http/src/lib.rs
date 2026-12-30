@@ -1,5 +1,10 @@
 //! The forge relay as a handler: what `sekimore_gw_forge` decides, carried out over HTTP.
 //!
+//! The person's credential opens all of the person's repositories, so what is decided here is the
+//! only border around them. Nothing is passed along: every request that gets the credential is
+//! written by an operation of the table or by git's protocol, after its judgement, and what is
+//! not known is refused before anything goes out.
+//!
 //! One [`ForgeHandler`] serves both hosts of a forge. On the git host only git's own requests
 //! pass; on the API host only the operations the rules permit. Everything the forge gets is
 //! written here from what was understood, and no header of the zone goes on but `Git-Protocol`
@@ -63,7 +68,8 @@ impl Handler for ForgeHandler {
         // held to the connection's server name before this
         let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
         let host = host.unwrap_or_default().to_ascii_lowercase();
-        let is_api = host.strip_suffix(":443").unwrap_or(&host) == self.relay.api;
+        let host = host.strip_suffix(":443").unwrap_or(&host);
+        let (is_api, is_git) = (host == self.relay.api, host == self.relay.host);
         let ask = Ask {
             relay: self.relay.clone(),
             turns: self.turns.clone(),
@@ -72,8 +78,11 @@ impl Handler for ForgeHandler {
         Box::pin(async move {
             let done = if is_api {
                 api::judge(&ask, request).await
-            } else {
+            } else if is_git {
                 git::judge(&ask, request).await
+            } else {
+                let why = "this is no host of the forge in the approved rules";
+                Err(Refusal::new(StatusCode::MISDIRECTED_REQUEST, why))
             };
             done.unwrap_or_else(Verdict::Refuse)
         })

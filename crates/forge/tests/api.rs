@@ -1820,3 +1820,37 @@ fn what_a_fine_grained_token_may_not_do_is_said_with_the_refusal() {
         );
     }
 }
+
+#[test]
+fn the_parent_of_an_issue_is_named_only_where_it_may_be_read() {
+    let f = forge("issue:read, pr:read", "");
+    let with = |repo: &str| {
+        let mut v = issue(5, false);
+        v["parent_issue_url"] = format!("https://api.github.com/repos/{repo}/issues/1").into();
+        v
+    };
+    let view = |v: Value| {
+        http(
+            &f,
+            "GET",
+            "/repos/org/app/issues/5",
+            Value::Null,
+            move |_, _| ok(v.clone()),
+        )
+        .json()
+    };
+    assert!(view(with("org/docs"))["parent_issue_url"].is_string());
+    let hidden = view(with("other/secret"));
+    assert!(
+        !hidden.to_string().contains("secret") && hidden["parent_hidden"] == true,
+        "{hidden}"
+    );
+    let r = http(&f, "GET", "/repos/org/app/issues", Value::Null, |_, _| {
+        ok(json!([with("other/secret"), with("org/app")]))
+    });
+    let v = r.json();
+    assert!(
+        !v.to_string().contains("secret") && v[1]["parent_issue_url"].is_string(),
+        "{v}"
+    );
+}

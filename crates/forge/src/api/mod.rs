@@ -958,6 +958,21 @@ impl Exchange {
                     let read = perm("issue:read").and_then(|p| self.forge.authorize(name, p));
                     read.is_ok()
                 };
+                // where an issue's parent is, is a word about that repository too
+                let parent = |i: &mut Value| {
+                    let Some(url) = i.get("parent_issue_url").and_then(Value::as_str) else {
+                        return;
+                    };
+                    let repo = url.rsplit_once("/issues/").map_or("", |u| u.0);
+                    if !readable(&json!({"repository_url": repo})) {
+                        i["parent_issue_url"] = Value::Null;
+                        i["parent_hidden"] = true.into();
+                    }
+                };
+                match &mut v {
+                    Value::Array(list) => list.iter_mut().for_each(parent),
+                    one => parent(one),
+                }
                 match call.op.extra {
                     Extra::SubIssues => {
                         let list = v.as_array_mut().ok_or_else(|| {

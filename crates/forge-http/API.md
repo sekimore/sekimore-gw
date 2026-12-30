@@ -54,6 +54,8 @@ A new release becomes the latest one unless it is a draft, a prerelease, or sent
 Some answers have parts of the gateway's own:
 
 - `issue.sub_issues`: an issue of a repository this zone may not read is `{"hidden": true}`.
+- An issue whose parent is in such a repository has `"parent_hidden": true` and no
+  `parent_issue_url`.
 - `issue.tasks`: `{"tasks": [{"id", "checked", "text", "heading", "parent"}]}`, the boxes in the text
   of an issue or pull request, or with `comment_id` of a comment in its conversation.
 - `issue.check`: `{"changed", "task"}`. `match` is a part of the item's text and has to fit exactly

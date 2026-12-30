@@ -39,7 +39,7 @@ pub struct RelayDoc {
 }
 
 /// The same, checked.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Relay {
     pub host: String,
     pub api: String,

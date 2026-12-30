@@ -7,6 +7,9 @@
 //! schema: 1                            # optional; 1 when left out
 //! allow_domains: [pypi.org, .pythonhosted.org]
 //! allow_tcp: ["git.example:22"]
+//! forges:                              # git and its API, judged; see sekimore_gw_forge::relay
+//!   - host: github.com
+//!     repos: [{ name: org/app, mode: read-write }]
 //! trusted:                             # what differs for the trusted zone
 //!   add: ["*.cloud.example", "deploy.example:22"]
 //!   remove: [pypi.org]
@@ -23,8 +26,10 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use sekimore_gw_core::{AllowList, Layer, RuleSet};
+use sekimore_gw_forge::relay::{Relay, RelayDoc};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
@@ -43,7 +48,8 @@ pub const MAX_ENTRIES: usize = 2000;
 pub const MAX_BRACKETS: usize = 250;
 pub const MAX_PROJECT_NAME: usize = 64;
 
-pub(crate) const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp", "trusted"];
+pub(crate) const PROJECT_KEYS: &[&str] =
+    &["schema", "allow_domains", "allow_tcp", "forges", "trusted"];
 /// Keys of the format this version cannot enforce. Skipping one could open more than was meant
 /// (or promise what does not happen), so a document with one is refused.
 pub(crate) const NOT_YET: &[&str] = &[
@@ -76,6 +82,8 @@ pub struct Project {
     pub allow_domains: Vec<String>,
     #[serde(default)]
     pub allow_tcp: Vec<String>,
+    #[serde(default)]
+    pub forges: Vec<RelayDoc>,
     #[serde(default)]
     pub trusted: Diff,
 }
@@ -242,11 +250,19 @@ impl Project {
         }
         let p: Project = typed(m)?;
         check_schema(p.schema)?;
-        check_count(p.allow_domains.len() + p.allow_tcp.len() + p.trusted.len())?;
+        let forges = crate::forges::count(&p.forges);
+        check_count(p.allow_domains.len() + p.allow_tcp.len() + p.trusted.len() + forges)?;
         // every entry is checked, also those the tenant at hand does not use
         p.base()?;
         p.trusted.layer("trusted")?;
+        p.relays()?;
         Ok(p)
+    }
+
+    /// The forges, whichever zone they are for: `forges_of` has those of one.
+    pub fn relays(&self) -> Result<Vec<Arc<Relay>>, ConfigError> {
+        let allow = list(&self.allow_domains, "allow_domains")?;
+        crate::forges::read(&self.forges, |h| allow.allows_normalized(h))
     }
 
     pub(crate) fn base(&self) -> Result<Layer, ConfigError> {
@@ -308,6 +324,13 @@ pub fn effective(
     Ok(RuleSet::new(layers, s.deny()?))
 }
 
+/// The forges a tenant with these rules reaches: those of which no host is cut away.
+pub fn forges_of(p: &Project, set: &RuleSet) -> Result<Vec<Arc<Relay>>, ConfigError> {
+    let mut all = p.relays()?;
+    all.retain(|f| set.allows_name(&f.host) && set.allows_name(&f.api));
+    Ok(all)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -355,6 +378,70 @@ projects:
         // another project's own difference is not used
         let other = effective(&p, &s, "blog", true).unwrap();
         assert!(!other.allows_name("status.example") && other.allows_tcp("git.example", 22));
+    }
+
+    const FORGE: &str = r#"
+allow_domains: [github.com, api.github.com]
+forges:
+- host: github.com
+  secret: github
+  permissions: { allow: [pr:read] }
+  repos: [{ name: org/app, mode: read-write, push: ["me/*"] }]
+"#;
+
+    #[test]
+    fn a_forge_works_where_all_its_hosts_are_allowed() {
+        let p = Project::read(FORGE.as_bytes(), &[]).unwrap();
+        let hosts = |p: &Project, settings: &str, trusted| {
+            let s = Settings::read(settings.as_bytes()).unwrap();
+            let set = effective(p, &s, "shop", trusted).unwrap();
+            forges_of(p, &set).unwrap().len()
+        };
+        assert_eq!((hosts(&p, "{}", false), hosts(&p, "{}", true)), (1, 1));
+        // half of a forge is none
+        for h in ["github.com", "api.github.com"] {
+            assert_eq!(
+                hosts(&p, &format!("ceiling: {{deny_domains: [{h}]}}"), false),
+                0,
+                "{h}"
+            );
+        }
+        let less = format!("{FORGE}trusted: {{remove: [api.github.com]}}\n");
+        let p = Project::read(less.as_bytes(), &[]).unwrap();
+        assert_eq!((hosts(&p, "{}", false), hosts(&p, "{}", true)), (1, 0));
+    }
+
+    #[test]
+    fn a_forge_that_does_not_read_refuses_the_document() {
+        for (from, to, says) in [
+            (
+                "api.github.com]",
+                "x.example]",
+                "api.github.com is not in allow_domains",
+            ),
+            ("pr:read", "pr:raed", "is not a permission"),
+            ("mode: read-write", "mode: write", "forges: "),
+            ("push:", "pushes:", "unknown field"),
+            (
+                "secret: github",
+                "secret: github\n  token: x",
+                "unknown field",
+            ),
+        ] {
+            let text = FORGE.replace(from, to);
+            assert_ne!(text, FORGE);
+            assert!(e(&text).contains(says), "{to}: {}", e(&text));
+        }
+        assert!(e(&format!("{FORGE}forges: []\n")).contains("duplicate"));
+        let twice = FORGE.replace("  secret: github", "  secret: github\n  secret: other");
+        assert!(e(&twice).contains("duplicate"), "{}", e(&twice));
+        let many: String = (0..MAX_ENTRIES)
+            .map(|i| format!("  - {{name: o/r{i}}}\n").replace(['{', '}'], ""))
+            .collect();
+        let text = format!(
+            "allow_domains: [github.com, api.github.com]\nforges:\n- host: github.com\n  secret: s\n  repos:\n{many}"
+        );
+        assert!(e(&text).contains("more than 2000 entries"), "{}", e(&text));
     }
 
     #[test]
