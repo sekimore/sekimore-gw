@@ -19,6 +19,7 @@ sekimore-gw-net = { path = "crates/net" }
 sekimore-gw-dns = { path = "crates/dns" }
 sekimore-gw-egress = { path = "crates/egress" }
 sekimore-gw-records = { path = "crates/records" }
+sekimore-gw-signing = { path = "crates/signing" }
 base64 = "0.22"
 libc = "0.2"
 # signatures: the crate rustls uses as well
