@@ -26,12 +26,12 @@ fn bad(why: impl Into<String>) -> Denied {
     Denied::new("bad_request", why)
 }
 
-fn names(path: &'static str) -> impl Iterator<Item = &'static str> {
+pub(super) fn names(path: &'static str) -> impl Iterator<Item = &'static str> {
     path.split('/')
         .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
 }
 
-fn is_number(name: &str) -> bool {
+pub(super) fn is_number(name: &str) -> bool {
     matches!(name, "number" | "id")
 }
 
