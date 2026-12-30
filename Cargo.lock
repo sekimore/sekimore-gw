@@ -671,6 +671,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sekimore-gw-zone-client"
+version = "0.5.0-dev"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "sekimore-gw-dns",
+ "sekimore-gw-egress",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"

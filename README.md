@@ -144,6 +144,29 @@ git config --system --get-all include.path | grep -qxF /opt/sekimore/gateway/git
   that use `certifi` (`requests`). They cannot reach a name with a handler unless told to use
   `/etc/ssl/certs/ca-certificates.crt`. For Node.js: `NODE_EXTRA_CA_CERTS=/opt/sekimore/gateway/ca.crt`.
 
+## The command in a zone's container
+
+[crates/zone-client](crates/zone-client) is `sekimore`, the command an AI agent or a person uses in
+the container: `sekimore github pr list`. It is **for the evaluation** and only for the sandbox;
+[Issue #18](https://github.com/sekimore/sekimore-gw/issues/18) replaces it.
+
+- It holds no secret and no rule. The gateway judges every request and says why it refuses one.
+- The first word is a service of the gateway, from the bundle's `services.json`. The gateway describes
+  a service's commands, so a new service needs no new client.
+- The commands of `github` have the names, options, output and exit codes of the 0.3 gateway's
+  `sgw-agent github …`. So far those that read pull requests, issues and CI; the others are made of the
+  description and print JSON.
+- Text of others is shown without control characters and without those that hide or turn text.
+- Exit codes: 0 done, 1 refused or failed, 2 a mistake in the command line. A failed or pending check is
+  in the output of `pr status`, not in its exit code.
+
+Not in the package and not in the bundle yet. A static program for any container of the same processor:
+
+```
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
+  -p sekimore-gw-zone-client --target "$(rustc -vV | sed -n 's/^host: //p')"
+```
+
 ## Managed mode
 
 A program on the host owns the tenants and the approved rules and gives them to the gateway. They
