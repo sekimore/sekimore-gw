@@ -179,6 +179,14 @@ impl PushJudge {
         &self.commands
     }
 
+    /// Bytes that are kept of the pack so far.
+    pub fn memory(&self) -> usize {
+        match &self.state {
+            State::Pack(p) => p.memory(),
+            _ => 0,
+        }
+    }
+
     /// Takes the next bytes of the body and appends to `out` those that may go upstream.
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), Denied> {
         let r = self.take(data, out);
@@ -474,7 +482,10 @@ impl PushJudge {
                 // delete and create again leaves the same as a move, so both need the same right
                 now.is_none() || repo.delete || c.is_delete()
             } else {
-                return no("ref_not_allowed", "only branches and tags can be pushed");
+                return no(
+                    "ref_not_allowed",
+                    "only branches and tags can be pushed. For a pull request push its branch, then use pr.create",
+                );
             };
             if !allowed {
                 return no(

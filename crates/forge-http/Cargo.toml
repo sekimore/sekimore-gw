@@ -22,7 +22,7 @@ tokio.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 serde_yaml_ng.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "test-util"] }
 
 [lints]
 workspace = true
