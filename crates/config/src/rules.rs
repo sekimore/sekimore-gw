@@ -308,6 +308,9 @@ pub fn check_project_name(n: &str) -> Result<(), ConfigError> {
 
 /// The rules in effect for one tenant of `project`: the project's base; for the trusted zone
 /// the project's difference, then the person's own; all of it cut by the ceiling.
+///
+/// A forge is judged at both of its hosts or at none. Where one of them is cut away the other one
+/// is closed too, or it would pass with nobody to judge it.
 pub fn effective(
     p: &Project,
     s: &Settings,
@@ -321,7 +324,20 @@ pub fn effective(
             layers.push(own.trusted.layer("trusted")?);
         }
     }
-    Ok(RuleSet::new(layers, s.deny()?))
+    let deny = s.deny()?;
+    let set = RuleSet::new(layers.clone(), deny.clone());
+    let alone: Vec<String> = p
+        .relays()?
+        .iter()
+        .filter(|f| set.allows_name(&f.host) != set.allows_name(&f.api))
+        .flat_map(|f| [f.host.clone(), f.api.clone()])
+        .collect();
+    if alone.is_empty() {
+        return Ok(set);
+    }
+    let all: Vec<String> = deny.patterns().iter().map(|p| p.to_string()).collect();
+    let deny = list(&[all, alone].concat(), "ceiling.deny_domains")?;
+    Ok(RuleSet::new(layers, deny))
 }
 
 /// The forges a tenant with these rules reaches: those of which no host is cut away.
@@ -394,6 +410,8 @@ forges:
         let hosts = |p: &Project, settings: &str, trusted| {
             let s = Settings::read(settings.as_bytes()).unwrap();
             let set = effective(p, &s, "shop", trusted).unwrap();
+            let open = ["github.com", "api.github.com"].map(|h| set.allows_name(h));
+            assert_eq!(open[0], open[1], "one of them is judged by nobody");
             forges_of(p, &set).unwrap().len()
         };
         assert_eq!((hosts(&p, "{}", false), hosts(&p, "{}", true)), (1, 1));
