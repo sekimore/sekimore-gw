@@ -21,6 +21,7 @@
 //! prefix before them.
 
 mod call;
+mod describe;
 mod graphql;
 mod ops;
 mod own;
@@ -37,6 +38,7 @@ use crate::permission::Permission;
 use crate::push::Question;
 use crate::rules::{Authorized, Board, Denied, Forge, GitAuthorized, Repo, plain};
 use call::{Call, escape, unescape};
+pub use describe::{Arg, Described, guide, operations};
 use graphql::{About, GRAPH_OPS, GraphOp};
 use ops::{Extra, Needs, OPS};
 use own::{OWN_OPS, Own};
@@ -168,119 +170,6 @@ fn perm(name: &str) -> Result<Permission, Denied> {
 
 fn bad(why: impl Into<String>) -> Denied {
     Denied::new("bad_request", why)
-}
-
-/// An operation as a client is told of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Described {
-    pub name: &'static str,
-    /// What permits it, in words
-    pub permission: String,
-    pub fields: Vec<Field>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Field {
-    pub name: &'static str,
-    /// `text`, `int`, `flag`, `one_of` (of `values`), `texts` (a list), `int_or_null`, `inputs`
-    /// (names with a text, number or flag each), `notes` (of a review) or `value` (of a field of a
-    /// board)
-    pub kind: &'static str,
-    /// All that a `one_of` can be
-    pub values: &'static [&'static str],
-    /// The gateway refuses the operation without it. The forge may want others too
-    pub required: bool,
-}
-
-/// The kinds without a list of values.
-fn plain_kind(k: ops::Kind) -> &'static str {
-    match k {
-        ops::Kind::Int => "int",
-        ops::Kind::Flag => "flag",
-        ops::Kind::Notes => "notes",
-        _ => "text",
-    }
-}
-
-/// All operations.
-pub fn operations() -> Vec<Described> {
-    use ops::Kind as K;
-    let field = |name, kind, required| Field {
-        name,
-        kind,
-        values: &[],
-        required,
-    };
-    let rest = OPS.iter().map(|o| {
-        let permission = match o.needs {
-            Needs::Any(list) if o.extra == Extra::EditRelease => format!("{}, and release:publish to end a draft or for make_latest", list.join(" or ")),
-            Needs::Any(list) => list.join(" or "),
-            Needs::Numbered(a) => format!("issue:{a} or pr:{a}, by what the number is"),
-            Needs::IssueFields => "by the fields: issue:… or pr:… update (create for a pull request), close, label, assign, milestone".into(),
-            Needs::PrFields => "by the fields: pr:create, pr:close".into(),
-            Needs::NewIssue => "issue:create, and issue:label, issue:assign, issue:milestone for these fields".into(),
-        };
-        let must: &[&str] = match o.extra {
-            Extra::NewPull => &["head", "base"],
-            Extra::NewRelease => &["tag_name"],
-            _ => &[],
-        };
-        let path = call::names(o.path).map(|n| field(n, if call::is_number(n) { "int" } else { "text" }, true));
-        let more = o.query.iter().chain(o.body).map(|(n, kind)| {
-            let (kind, values): (_, &[&str]) = match kind {
-                K::Text => ("text", &[]),
-                K::Int => ("int", &[]),
-                K::Flag => ("flag", &[]),
-                K::OneOf(list) => ("one_of", list),
-                K::Texts => ("texts", &[]),
-                K::IntOrNull => ("int_or_null", &[]),
-                K::Inputs => ("inputs", &[]),
-                K::Notes => ("notes", &[]),
-            };
-            Field { name: n, kind, values, required: must.contains(n) }
-        });
-        let fields = std::iter::once(field("repo", "text", true)).chain(path).chain(more).collect();
-        Described { name: o.name, permission, fields }
-    });
-    let graph = GRAPH_OPS.iter().map(|o| {
-        let about: &[&'static str] = match o.about {
-            About::Pull | About::PullByName | About::Thread => &["repo", "number"],
-            About::Board => &["board"],
-            About::BoardAndIssue => &["board", "repo", "number"],
-        };
-        let permission = match o.about {
-            About::BoardAndIssue => format!("{}, and issue:read or pr:read", o.needs),
-            _ => o.needs.into(),
-        };
-        let about = about
-            .iter()
-            .map(|n| field(n, if *n == "number" { "int" } else { "text" }, true));
-        let own = o.fields.iter().map(|(n, _)| match *n {
-            "first" => field(n, "int", false),
-            "after" => field(n, "text", false),
-            "archived" => Field {
-                values: &["only", "include"],
-                ..field(n, "one_of", false)
-            },
-            "value" => field(n, "value", true),
-            n => field(n, "text", true),
-        });
-        Described {
-            name: o.name,
-            permission,
-            fields: about.chain(own).collect(),
-        }
-    });
-    let own = OWN_OPS.iter().map(|o| Described {
-        name: o.name,
-        permission: o.permission.into(),
-        fields: o
-            .fields
-            .iter()
-            .map(|(n, k, required)| field(n, plain_kind(*k), *required))
-            .collect(),
-    });
-    rest.chain(graph).chain(own).collect()
 }
 
 impl Exchange {

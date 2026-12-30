@@ -1,11 +1,95 @@
-# The forge service, for whoever writes a client
+# What the gateway offers a client in the zone
 
 The gateway terminates TLS for two hosts of a forge, and a client talks to them by their own names
 (`github.com` and `api.github.com`; the approved rules may name others). It needs the tenant's CA
 and nothing else: it sends no credential, and one that it sends is dropped. The gateway adds the
 person's.
 
+The first part, [Services](#services), is one form for everything the gateway or a plugin of it does
+for a zone. The rest is about the forge.
+
 Not in any release yet: names may still be added. A name that is here keeps its meaning.
+
+## Services
+
+This form was agreed between those who write the forge, the plugins and the client. A change of it is
+a change for all three. It is the description of a sidecar of sekimore-gw 0.3 with some additions.
+
+| Request | What it does |
+|---|---|
+| `GET /sekimore/v1/services` | The services there are |
+| `GET /sekimore/v1/<service>/operations` | What one of them can do, and what is approved of it |
+| `POST /sekimore/v1/<service>/operations/<name>` | One operation. `<name>` is the command's words joined by `.` |
+
+The forge's service is called `github`. Take the address up to `/sekimore/v1/<service>` from
+`services.json` in the bundle; do not build it from the host.
+
+```json
+{"protocol": 1, "services": [
+  {"name": "github", "source": "gateway", "version": "0.5.0", "state": "ready"},
+  {"name": "notes", "source": "plugin", "plugin": "notes", "version": "1.2", "state": "not_available", "why": "…"}]}
+```
+
+A service that is `not_available` answers everything else with 503 and that kind.
+
+### The description
+
+```json
+{"protocol": 1, "name": "github", "version": "0.5.0", "source": "gateway",
+ "features": [], "requires": [], "resources": ["ci", "issue", "pr", "project", "release", "repo"],
+ "about": "…", "guide": "…",
+ "commands": [
+   {"name": "pr ready", "about": "Mark a draft as ready for review", "permission": "pr:create",
+    "requires": [], "reply": "json", "allowed": true,
+    "args": [
+      {"name": "repo", "kind": "string", "required": true, "help": "The repository in full: org/app", "aliases": []},
+      {"name": "number", "kind": "int", "required": true, "help": "The number of the pull request", "aliases": []}]}],
+ "rules": {}}
+```
+
+- **`source`**: `gateway` or `plugin`. The texts of a plugin are the plugin's: show them as such.
+- **`requires`**, of the service and of a command: a client that does not know an entry offers neither,
+  and says so. Restrictions are listed there, and so are `map`, `json` and `file`. Any other field that
+  a client does not know, it ignores.
+- **`permission`** is `<resource>:<action>`; each of `or_permissions` does as well. `permission_note` says
+  what the names do not.
+- **`allowed`**: whether the approved rules permit it anywhere at all; if not, `why`. For the forge that is
+  on at least one repository or board. The call itself decides.
+- **`reply`**: `json`, the body is the data; `text`; `message`, `{"message": …, "data": …}`.
+- **`timeout_s`**, if it can take longer than 120 seconds. **`targets`** of a service, `[{"name", "grants"}]`,
+  and `target`, `locate` and `file` of a command are as in 0.3; the forge has none.
+- **`rules`** is what is approved for this zone, in a form of the service's own.
+
+| `kind` | In JSON |
+|---|---|
+| `string` | a text; with `values`, one of these |
+| `int` | an integer |
+| `bool` | `true` or `false`; never required |
+| `list` | a list of texts |
+| `map` | an object: names with a text, a number or `true` / `false` each |
+| `json` | a value whose form `help` says |
+
+With `nullable`, null is a value and clears the field. `required` says what the gateway cannot do
+without; the forge may want more, and says so (422).
+
+A command's name is 1 to 3 words and never the beginning of another's. A word has small letters,
+digits, `_` and `-`, and begins with a letter. No argument is called `help`. `about` and `help` are one
+line of at most 120 characters, without `[` and `]`.
+
+### A call
+
+```json
+{"args": {"repo": "org/app", "number": 7}}
+```
+
+A command with `target` has `"target": "<name>"` beside it. Anything else beside `args` is refused.
+Errors are [below](#errors), for all services.
+
+A client may send the versions it speaks, `Sekimore-Protocol: 1`, by commas. If the gateway speaks none
+of them, that is 400, `protocol`. Without the header it is version 1.
+
+Reserved for later: a digest of the approved declaration and a signature over the bytes of the body, in
+headers of the answer. Who keeps a description keeps its bytes.
 
 ## git host
 
@@ -17,31 +101,20 @@ for a password.
 
 | Request | What it does |
 |---|---|
-| `POST /sekimore/v1/operations/<name>` | One operation. The body is a JSON object with its fields |
-| `GET /sekimore/v1/operations` | All operations with their fields, as in the table below |
+| `/sekimore/v1/…` | As above. The service is `github`, its operations are in the [table](#operations) |
 | The forge's own REST paths, such as `GET /repos/org/app/pulls` | The same operations, for programs written for the forge. GraphQL does not pass |
 
-`GET /sekimore/v1/operations` answers:
+The `rules` of its description:
 
 ```json
-{"operations": [
-   {"name": "pr.view", "permission": "pr:read", "fields": [
-     {"name": "repo", "kind": "text", "required": true},
-     {"name": "number", "kind": "int", "required": true}]}],
- "rules": {
-   "host": "github.com", "api": "api.github.com",
-   "repos": [{"name": "org/app", "mode": "read-write", "push": ["me/*"], "tags": [], "bases": ["main"],
-     "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": false, "signed_tags": true,
-     "signing": "required", "permissions": ["pr:create", "pr:read"]}],
-   "boards": [{"name": "orgs/org/projects/3", "permissions": ["project:read"]}]}}
+{"host": "github.com", "api": "api.github.com",
+ "repos": [{"name": "org/app", "mode": "read-write", "push": ["me/*"], "tags": [], "bases": ["main"],
+   "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": false, "signed_tags": true,
+   "signing": "required", "permissions": ["pr:create", "pr:read"]}],
+ "boards": [{"name": "orgs/org/projects/3", "permissions": ["project:read"]}]}
 ```
 
-- `kind` is `text`, `int`, `flag`, `one_of` (one of `values`), `texts` (a list), `int_or_null`,
-  `inputs` (names with a text, number or flag each) or `value` (one of `singleSelectOptionId`,
-  `iterationId`, `text`, `date` and `number`, with its value).
-- `required` says what the gateway cannot do without. The forge may want more, and says so (422).
-- `operations` is what the gateway knows; `rules` is what is approved for this zone.
-  `permissions` is what is left of them after all denials and the mode. An empty `bases` means any.
+`permissions` is what is left of them after all denials and the mode. An empty `bases` means any.
 
 ### Answers
 
@@ -112,6 +185,7 @@ Show `message`; decide by `kind`. Kinds may be added.
 | Status | `kind` | Meaning |
 |---|---|---|
 | 400 | `bad_request` | A field is missing, unknown or of the wrong form |
+| 400 | `protocol` | No version of the protocol in common |
 | 403 | `no_operation` | No such operation |
 | 403 | `not_permitted`, `repo_not_in_rules`, `repo_read_only`, `board_not_in_rules` | The approved rules do not permit it |
 | 403 | `base_not_allowed`, `head_not_allowed`, `not_own_comment`, `not_on_board`, `not_on_pull`, `no_tag`, `head_moved` | Permitted in general, but not for this branch, comment, item or tag, or no longer |
@@ -123,7 +197,9 @@ Show `message`; decide by `kind`. Kinds may be added.
 | 403 | `board_not_found`, `moved` | The forge does not show the board to the person, or has the repository under another name |
 | 403 | `host_not_allowed` | The log is at a host that is not in `log_hosts` |
 | 503 | `busy` | The gateway has too much to do for all zones together. Nothing was sent: try again later |
-| 405, 415 | `bad_request` | Not a POST; an encoded body |
+| 503 | `not_available` | The service is away |
+| 405, 415 | `bad_request` | Not the method of that path; an encoded body |
+| 403 | `not_in_target`, `masked_value` | Of plugins: the item is outside the target; a value was sent back as the mask |
 | 502, 504 | `forge_reply`, `redirect`, `failed` | The forge, or the way to it, failed. After 120 seconds the gateway gives up |
 | 502, 504 | `maybe_done` | A change went out and its answer was lost. It may have been carried out: look before sending it again |
 
@@ -143,74 +219,74 @@ which one zone gets no more than half: a call waits 30 seconds for room, then it
 
 `*` marks a required field; without a type it is a text.
 
-| Name | Permission | Fields |
-|---|---|---|
-| `pr.list` | pr:read | repo*, state (open/closed/all), head, base, sort (created/updated/popularity/long-running), direction (asc/desc), per_page (int), page (int), after |
-| `pr.view` | pr:read | repo*, number* (int) |
-| `pr.files` | pr:read | repo*, number* (int), per_page (int), page (int), after |
-| `pr.commits` | pr:read | repo*, number* (int), per_page (int), page (int), after |
-| `pr.reviews` | pr:read | repo*, number* (int), per_page (int), page (int), after |
-| `pr.review_comments` | pr:read | repo*, number* (int), per_page (int), page (int), after |
-| `pr.create` | pr:create | repo*, title, head*, base*, body, draft (flag) |
-| `pr.update` | by the fields: pr:create, pr:close | repo*, number* (int), title, body, base, state (open/closed) |
-| `pr.merge` | pr:merge | repo*, number* (int), merge_method (merge/squash/rebase), commit_title, commit_message, sha, delete_branch (flag) |
-| `pr.review` | pr:review | repo*, number* (int), event (APPROVE/REQUEST_CHANGES/COMMENT), body, commit_id, comments (notes) |
-| `pr.request_review` | pr:request_review | repo*, number* (int), reviewers (texts), team_reviewers (texts) |
-| `pr.reply` | pr:comment | repo*, number* (int), id* (int), body |
-| `pr.comment_edit` | pr:comment_update | repo*, id* (int), body |
-| `pr.comment_delete` | pr:comment_delete | repo*, id* (int) |
-| `issue.list` | issue:read | repo*, state (open/closed/all), labels, assignee, creator, mentioned, milestone, since, sort (created/updated/comments), direction (asc/desc), per_page (int), page (int), after |
-| `issue.view` | issue:read or pr:read, by what the number is | repo*, number* (int) |
-| `issue.comments` | issue:read or pr:read, by what the number is | repo*, number* (int), since, per_page (int), page (int), after |
-| `issue.sub_issues` | issue:read | repo*, number* (int), per_page (int), page (int), after |
-| `issue.parent` | issue:read | repo*, number* (int) |
-| `issue.create` | issue:create, and issue:label, issue:assign, issue:milestone for these fields | repo*, title, body, labels (texts), assignees (texts), milestone (int) |
-| `issue.update` | by the fields: issue:… or pr:… update (create for a pull request), close, label, assign, milestone | repo*, number* (int), title, body, state (open/closed), state_reason (completed/not_planned/duplicate/reopened), labels (texts), assignees (texts), milestone (int_or_null) |
-| `issue.comment` | issue:comment or pr:comment, by what the number is | repo*, number* (int), body |
-| `issue.comment_edit` | issue:comment_update or pr:comment_update, by what the number is | repo*, id* (int), body |
-| `issue.comment_delete` | issue:comment_delete or pr:comment_delete, by what the number is | repo*, id* (int) |
-| `issue.label` | issue:label or pr:label, by what the number is | repo*, number* (int), labels (texts) |
-| `issue.unlabel` | issue:label or pr:label, by what the number is | repo*, number* (int), label* |
-| `issue.assign` | issue:assign or pr:assign, by what the number is | repo*, number* (int), assignees (texts) |
-| `issue.unassign` | issue:assign or pr:assign, by what the number is | repo*, number* (int), assignees (texts) |
-| `issue.milestones` | issue:read | repo*, state (open/closed/all), sort (due_on/completeness), direction (asc/desc), per_page (int), page (int), after |
-| `ci.workflows` | ci:read | repo*, per_page (int), page (int), after |
-| `ci.runs` | ci:read | repo*, head_sha, ref, branch, event, status, actor, created, per_page (int), page (int), after |
-| `ci.run` | ci:read | repo*, id* (int) |
-| `ci.jobs` | ci:read | repo*, id* (int), filter (latest/all), per_page (int), page (int), after |
-| `ci.job` | ci:read | repo*, id* (int) |
-| `ci.log` | ci:read | repo*, id* (int) |
-| `ci.dispatch` | ci:dispatch | repo*, workflow*, ref, inputs (inputs) |
-| `ci.rerun` | ci:rerun | repo*, id* (int) |
-| `ci.rerun_failed` | ci:rerun | repo*, id* (int) |
-| `ci.cancel` | ci:rerun | repo*, id* (int) |
-| `ci.checks` | ci:read or pr:read | repo*, ref*, check_name, status (queued/in_progress/completed), filter (latest/all), per_page (int), page (int), after |
-| `ci.statuses` | ci:read or pr:read | repo*, ref*, per_page (int), page (int), after |
-| `release.list` | release:read | repo*, per_page (int), page (int), after |
-| `release.latest` | release:read | repo* |
-| `release.view` | release:read | repo*, id* (int) |
-| `release.by_tag` | release:read | repo*, tag* |
-| `release.create` | release:create | repo*, tag_name*, name, body, draft (flag), prerelease (flag), generate_release_notes (flag), make_latest (true/false/legacy) |
-| `release.edit` | release:create, and release:publish to end a draft or for make_latest | repo*, id* (int), name, body, draft (flag), prerelease (flag), make_latest (true/false/legacy) |
-| `repo.view` | repo:read | repo* |
-| `repo.branches` | repo:read | repo*, per_page (int), page (int), after |
-| `repo.branch` | repo:read | repo*, branch* |
-| `repo.commits` | repo:read | repo*, sha, path, author, since, until, per_page (int), page (int), after |
-| `repo.commit` | repo:read | repo*, ref*, per_page (int), page (int), after |
-| `repo.labels` | repo:read | repo*, per_page (int), page (int), after |
-| `repo.assignees` | repo:read | repo*, per_page (int), page (int), after |
-| `pr.threads` | pr:read | repo*, number* (int), first (int), after |
-| `pr.resolve` | pr:resolve | repo*, number* (int), thread_id* |
-| `pr.unresolve` | pr:resolve | repo*, number* (int), thread_id* |
-| `pr.ready` | pr:create | repo*, number* (int) |
-| `pr.draft` | pr:create | repo*, number* (int) |
-| `project.fields` | project:read | board*, first (int), after |
-| `project.list` | project:read | board*, first (int), after, archived (only/include) |
-| `project.add_item` | project:add_item, and issue:read or pr:read | board*, repo*, number* (int) |
-| `project.update_item` | project:update_item | board*, item_id*, field_id*, value* (value) |
-| `project.archive` | project:update_item | board*, item_id* |
-| `project.unarchive` | project:update_item | board*, item_id* |
-| `issue.sub_issue_add` | issue:update on both repositories | repo*, number* (int), child* (int), child_repo |
-| `issue.sub_issue_remove` | issue:update on both repositories | repo*, number* (int), child* (int), child_repo |
-| `issue.tasks` | issue:read or pr:read, by what the number is | repo*, number* (int), comment_id (int) |
-| `issue.check` | issue:check or pr:check, by what the number is | repo*, number* (int), comment_id (int), checked* (flag), task_id, match, under, parent |
+| Name | What it does | Permission | Fields |
+|---|---|---|---|
+| `pr.list` | List pull requests | pr:read | repo*, state (open/closed/all), head, base, sort (created/updated/popularity/long-running), direction (asc/desc), per_page (int), page (int), after |
+| `pr.view` | Show a pull request | pr:read | repo*, number* (int) |
+| `pr.files` | List the files a pull request changes, with the diffs | pr:read | repo*, number* (int), per_page (int), page (int), after |
+| `pr.commits` | List the commits of a pull request | pr:read | repo*, number* (int), per_page (int), page (int), after |
+| `pr.reviews` | List the reviews of a pull request | pr:read | repo*, number* (int), per_page (int), page (int), after |
+| `pr.review_comments` | List the comments on lines of a pull request | pr:read | repo*, number* (int), per_page (int), page (int), after |
+| `pr.create` | Open a pull request for a branch that is pushed | pr:create | repo*, title, head*, base*, body, draft (bool) |
+| `pr.update` | Change the title, text or base of a pull request, close or reopen it | pr:create or pr:close; pr:close for the state, pr:create for the rest | repo*, number* (int), title, body, base, state (open/closed) |
+| `pr.merge` | Merge a pull request at the commit that was looked at | pr:merge | repo*, number* (int), merge_method (merge/squash/rebase), commit_title, commit_message, sha, delete_branch (bool) |
+| `pr.review` | Review a pull request: approve, ask for changes or comment | pr:review | repo*, number* (int), event (APPROVE/REQUEST_CHANGES/COMMENT), body, commit_id, comments (json) |
+| `pr.request_review` | Ask people or teams for a review | pr:request_review | repo*, number* (int), reviewers (list), team_reviewers (list) |
+| `pr.reply` | Answer in a conversation on a line | pr:comment | repo*, number* (int), id* (int), body |
+| `pr.comment_edit` | Change an own comment on a line | pr:comment_update | repo*, id* (int), body |
+| `pr.comment_delete` | Delete an own comment on a line | pr:comment_delete | repo*, id* (int) |
+| `issue.list` | List issues; pull requests are among them and have pull_request | issue:read | repo*, state (open/closed/all), labels, assignee, creator, mentioned, milestone, since, sort (created/updated/comments), direction (asc/desc), per_page (int), page (int), after |
+| `issue.view` | Show an issue or a pull request as an issue | issue:read or pr:read; by what the number is | repo*, number* (int) |
+| `issue.comments` | List the comments of an issue or pull request | issue:read or pr:read; by what the number is | repo*, number* (int), since, per_page (int), page (int), after |
+| `issue.sub_issues` | List the sub-issues of an issue | issue:read | repo*, number* (int), per_page (int), page (int), after |
+| `issue.parent` | Show the issue this one is a sub-issue of | issue:read | repo*, number* (int) |
+| `issue.create` | Open an issue | issue:create; and issue:label, issue:assign, issue:milestone for these fields | repo*, title, body, labels (list), assignees (list), milestone (int) |
+| `issue.update` | Change an issue or pull request, close or reopen it | issue:update or issue:close or issue:label or issue:assign or issue:milestone or pr:create or pr:close or pr:label or pr:assign or pr:milestone; each field needs its own, for an issue or a pull request by what the number is | repo*, number* (int), title, body, state (open/closed), state_reason (completed/not_planned/duplicate/reopened), labels (list), assignees (list), milestone (int or null) |
+| `issue.comment` | Comment on an issue or pull request | issue:comment or pr:comment; by what the number is | repo*, number* (int), body |
+| `issue.comment_edit` | Change an own comment | issue:comment_update or pr:comment_update; by what the number is | repo*, id* (int), body |
+| `issue.comment_delete` | Delete an own comment | issue:comment_delete or pr:comment_delete; by what the number is | repo*, id* (int) |
+| `issue.label` | Add labels to an issue or pull request | issue:label or pr:label; by what the number is | repo*, number* (int), labels (list) |
+| `issue.unlabel` | Take a label off an issue or pull request | issue:label or pr:label; by what the number is | repo*, number* (int), label* |
+| `issue.assign` | Assign people to an issue or pull request | issue:assign or pr:assign; by what the number is | repo*, number* (int), assignees (list) |
+| `issue.unassign` | Take people off an issue or pull request | issue:assign or pr:assign; by what the number is | repo*, number* (int), assignees (list) |
+| `issue.milestones` | List milestones | issue:read | repo*, state (open/closed/all), sort (due_on/completeness), direction (asc/desc), per_page (int), page (int), after |
+| `ci.workflows` | List workflows | ci:read | repo*, per_page (int), page (int), after |
+| `ci.runs` | List workflow runs | ci:read | repo*, head_sha, ref, branch, event, status, actor, created, per_page (int), page (int), after |
+| `ci.run` | Show a workflow run | ci:read | repo*, id* (int) |
+| `ci.jobs` | List the jobs of a run and how they ended | ci:read | repo*, id* (int), filter (latest/all), per_page (int), page (int), after |
+| `ci.job` | Show a job and its steps | ci:read | repo*, id* (int) |
+| `ci.log` | Show the log of a job | ci:read | repo*, id* (int) |
+| `ci.dispatch` | Start a workflow that takes a dispatch | ci:dispatch | repo*, workflow*, ref, inputs (map) |
+| `ci.rerun` | Run all jobs of a run again | ci:rerun | repo*, id* (int) |
+| `ci.rerun_failed` | Run the failed jobs of a run again | ci:rerun | repo*, id* (int) |
+| `ci.cancel` | Cancel a run | ci:rerun | repo*, id* (int) |
+| `ci.checks` | List the checks of a branch, tag or commit | ci:read or pr:read | repo*, ref*, check_name, status (queued/in_progress/completed), filter (latest/all), per_page (int), page (int), after |
+| `ci.statuses` | Show the commit statuses of a branch, tag or commit | ci:read or pr:read | repo*, ref*, per_page (int), page (int), after |
+| `release.list` | List releases, drafts too | release:read | repo*, per_page (int), page (int), after |
+| `release.latest` | Show the latest release | release:read | repo* |
+| `release.view` | Show a release | release:read | repo*, id* (int) |
+| `release.by_tag` | Show the release of a tag; drafts are not found | release:read | repo*, tag* |
+| `release.create` | Make a release of a tag that is pushed | release:create | repo*, tag_name*, name, body, draft (bool), prerelease (bool), generate_release_notes (bool), make_latest (true/false/legacy) |
+| `release.edit` | Change a release, or publish a draft | release:create; and release:publish to end a draft or for make_latest | repo*, id* (int), name, body, draft (bool), prerelease (bool), make_latest (true/false/legacy) |
+| `repo.view` | Show the repository | repo:read | repo* |
+| `repo.branches` | List branches | repo:read | repo*, per_page (int), page (int), after |
+| `repo.branch` | Show a branch and whether it is protected | repo:read | repo*, branch* |
+| `repo.commits` | List commits | repo:read | repo*, sha, path, author, since, until, per_page (int), page (int), after |
+| `repo.commit` | Show a commit and what it changes | repo:read | repo*, ref*, per_page (int), page (int), after |
+| `repo.labels` | List the labels there are | repo:read | repo*, per_page (int), page (int), after |
+| `repo.assignees` | List who can be assigned | repo:read | repo*, per_page (int), page (int), after |
+| `pr.threads` | List the conversations on lines and whether they are resolved | pr:read | repo*, number* (int), first (int), after |
+| `pr.resolve` | Mark a conversation as resolved | pr:resolve | repo*, number* (int), thread_id* |
+| `pr.unresolve` | Mark a conversation as not resolved | pr:resolve | repo*, number* (int), thread_id* |
+| `pr.ready` | Mark a draft as ready for review | pr:create | repo*, number* (int) |
+| `pr.draft` | Turn a pull request into a draft | pr:create | repo*, number* (int) |
+| `project.fields` | List the fields of a board with the ids of their options | project:read | board*, first (int), after |
+| `project.list` | List the items of a board with their values | project:read | board*, first (int), after, archived (only/include) |
+| `project.add_item` | Put an issue or pull request on a board | project:add_item; and issue:read or pr:read on the repository, by what the number is | board*, repo*, number* (int) |
+| `project.update_item` | Set a field of an item, such as its status | project:update_item | board*, item_id*, field_id*, value* (json) |
+| `project.archive` | Archive an item of a board | project:update_item | board*, item_id* |
+| `project.unarchive` | Bring an archived item back | project:update_item | board*, item_id* |
+| `issue.sub_issue_add` | Make an issue a sub-issue of another | issue:update; on both repositories | repo*, number* (int), child* (int), child_repo |
+| `issue.sub_issue_remove` | Take a sub-issue from its parent | issue:update; on both repositories | repo*, number* (int), child* (int), child_repo |
+| `issue.tasks` | List the task boxes in the text of an issue, pull request or comment | issue:read or pr:read; by what the number is | repo*, number* (int), comment_id (int) |
+| `issue.check` | Check or uncheck one task box, and change nothing else | issue:check or pr:check; by what the number is | repo*, number* (int), comment_id (int), checked (bool), task_id, match, under, parent |

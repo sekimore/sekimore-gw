@@ -1652,7 +1652,7 @@ fn a_box_is_ticked_and_nothing_else_changes() {
         all.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        let op = if fields.get("checked").is_some() {
+        let op = if fields.get("checked").or(fields.get("task_id")).is_some() {
             "issue.check"
         } else {
             "issue.tasks"
@@ -1688,11 +1688,7 @@ fn a_box_is_ticked_and_nothing_else_changes() {
     );
     let third = tasks[2]["id"].clone();
 
-    let r = run(
-        "issue:check",
-        false,
-        json!({"checked": true, "task_id": third}),
-    );
+    let r = run("issue:check", false, json!({"task_id": third}));
     assert_eq!(
         r.sent[1].body.as_ref().unwrap(),
         &json!({"body": TODO.replace("Two\n- [ ]", "Two\n- [x]")})
