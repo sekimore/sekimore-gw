@@ -999,9 +999,13 @@ async fn changes_are_sent_as_the_service_takes_them_and_said_as_0_3_did() {
             "1.0 [open] due 2027-01-02, 1 open / 2 closed",
         ),
     ] {
+        let note = match op {
+            "pr.merge" => format!("sekimore: merged at {HEAD}\n"),
+            _ => String::new(),
+        };
         assert_eq!(
-            z.good(&format!("github {line} {R}")).await,
-            format!("{said}\n"),
+            z.sh(&format!("github {line} {R}")).await,
+            (0, format!("{said}\n"), note),
             "{line}"
         );
         let mut sent = sent;
@@ -1174,6 +1178,7 @@ async fn what_the_rules_do_not_permit_is_marked() {
 #[tokio::test]
 async fn a_merge_names_the_commit_it_was_of() {
     let z = zone(None, |op, a| match op {
+        "pr.view" if a["number"] == 8 => text(502, "oh"),
         "pr.view" if a["number"] == 7 => text(
             403,
             &json!({"message": "no", "kind": "not_permitted"}).to_string(),
@@ -1196,7 +1201,7 @@ async fn a_merge_names_the_commit_it_was_of() {
         (
             0,
             "merged #5\n".to_string(),
-            format!("sekimore: merged at {h}, as c0ffee\n"),
+            format!("sekimore: merged at {h} as c0ffee\n"),
         )
     };
     assert_eq!(z.sh(&line("5")).await, note(HEAD));
@@ -1205,6 +1210,20 @@ async fn a_merge_names_the_commit_it_was_of() {
     z.asked.lock().unwrap().clear();
     assert_eq!(z.sh(&line(&format!("5 --sha {other}"))).await, note(&other));
     assert_eq!(sent(), [("pr.merge".to_string(), json!(other))]);
+    // also when the branch goes, for which the pull request is looked at
+    z.asked.lock().unwrap().clear();
+    assert!(
+        z.sh(&line(&format!("5 --delete-branch --sha {other}")))
+            .await
+            .2
+            .contains(&other)
+    );
+    assert_eq!(sent()[1], ("pr.merge".to_string(), json!(other)));
+    // not known for another reason than the rules: nothing is merged
+    z.asked.lock().unwrap().clear();
+    let (code, err) = z.bad(&line("8")).await;
+    assert_eq!((code, err.as_str()), (1, "sekimore: HTTP 502: oh\n"));
+    assert_eq!(sent(), [("pr.view".to_string(), Value::Null)]);
     // half a name of a commit is never the head: said here, not as "it has moved"
     z.asked.lock().unwrap().clear();
     let (code, err) = z.bad(&line("5 --sha bbbbbbb")).await;
@@ -1219,7 +1238,7 @@ async fn a_merge_names_the_commit_it_was_of() {
         (
             0,
             "merged #7\n".into(),
-            "sekimore: merged as c0ffee\n".into()
+            "sekimore: merged as c0ffee; the head was not looked at (pr:read)\n".into()
         )
     );
     let (code, err) = z.bad(&line("6")).await;
@@ -1259,7 +1278,8 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
         (
             0,
             "merged #5\n",
-            "sekimore: b is not deleted: it is protected\n"
+            format!("sekimore: merged at {HEAD}\nsekimore: b is not deleted: it is protected\n")
+                .as_str()
         )
     );
     for (line, code, why) in [
@@ -1302,6 +1322,17 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
         ("issue sub add --number 5 --sub x", 1),
         ("ci dispatch --workflow a --ref b --input k", 2),
         ("issue close --number 0", 2),
+        // a variable that was not set
+        ("pr merge --number 5 --sha=", 2),
+        ("pr merge --number 5 --method=", 2),
+        ("pr merge --number 5 --title=", 2),
+        ("pr merge --number 5 --message=", 2),
+        ("pr update --number 5 --title t --body=", 2),
+        ("pr review --number 5 --body x --event=", 2),
+        ("pr review --number 5 --body x --comments-file=", 2),
+        ("issue check --number 5 --match x --under=", 2),
+        ("issue check --number 5 --match x --parent=", 2),
+        ("issue check --number 5 --match x --id=", 2),
         ("pr comment-delete --number 5 --comment-id 0", 2),
         ("pr review --number 5", 2),
         ("pr review --number 5 --event request_changes", 2),
@@ -1336,6 +1367,14 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
             .await;
         assert!(code == 1 && err.contains(why), "{name}: {err}");
     }
+    let (code, err) = z.bad("github issue close --number 5 --repo=").await;
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            2,
+            "sekimore: --repo is empty: give it a value or leave it out\n"
+        )
+    );
     assert!(z.asked.lock().unwrap().is_empty());
     // approving needs no words
     z.good(&format!("github pr review --number 5 --event APPROVE {R}"))

@@ -114,7 +114,7 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     } else if is_github && (own.is_some() || found.is_some_and(|c| c.has("repo"))) {
         repo = the_repo(
             &d.rules,
-            args.text("repo")?,
+            args.filled("repo")?,
             std::env::var("SEKIMORE_REPO").ok(),
             origin,
         )?;
