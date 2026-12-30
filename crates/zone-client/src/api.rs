@@ -38,13 +38,15 @@ pub struct Fail {
     pub why: String,
     /// The gateway or the service said it, with this status. 0: it is the client's own
     pub status: u16,
+    /// A rule or a check of the gateway refused it
+    pub refused: bool,
 }
 
 pub fn fail<T>(code: i32, why: impl Into<String>) -> Result<T, Fail> {
     Err(Fail {
         code,
         why: why.into(),
-        status: 0,
+        ..Fail::default()
     })
 }
 
@@ -167,13 +169,26 @@ pub async fn call(
     }
 }
 
+/// Kinds of a 403 that say something else than that the rules do not permit it.
+const NO_REFUSAL: [&str; 7] = [
+    "forge",
+    "rate_limited",
+    "forge_sign_in",
+    "no_credential",
+    "board_not_found",
+    "moved",
+    "no_operation",
+];
+
 fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Answer, Fail> {
     if (200..300).contains(&status) {
         return Ok(Answer { body, next });
     }
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let message = v["message"].as_str().or(v["errors"][0]["message"].as_str());
-    let why = match (message, v["kind"].as_str()) {
+    // what the forge said has the kind `forge`, or none from an older service
+    let kind = v["kind"].as_str();
+    let mut why = match (message, kind.filter(|k| *k != "forge")) {
         (Some(m), Some(_)) => m.to_string(),
         (Some(m), None) => {
             let mut why = format!("HTTP {status}: {m}");
@@ -194,10 +209,14 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
             format!("HTTP {status}: {text}")
         }
     };
+    if let Some(s) = v["retry_after"].as_u64() {
+        why += &format!(". Try again in {s} s");
+    }
     Err(Fail {
         code: FAILED,
         why,
         status,
+        refused: status == 403 && kind.is_some_and(|k| !NO_REFUSAL.contains(&k)),
     })
 }
 
@@ -392,5 +411,37 @@ mod tests {
             "HTTP 403: only reading is permitted here"
         );
         assert_eq!(j(502, ""), "HTTP 502: ");
+        assert_eq!(
+            j(302, r#"{"message": "x", "kind": "forge"}"#),
+            "HTTP 302: x"
+        );
+        assert_eq!(
+            j(
+                429,
+                r#"{"message": "too many", "kind": "rate_limited", "retry_after": 61}"#
+            ),
+            "too many. Try again in 61 s"
+        );
+    }
+
+    #[test]
+    fn only_a_rule_refuses() {
+        for (status, kind, want) in [
+            (403, "not_permitted", true),
+            (403, "not_own_comment", true),
+            (403, "", false),
+            (403, "forge", false),
+            (403, "no_credential", false),
+            (404, "no_ref", false),
+            (429, "rate_limited", false),
+            (502, "failed", false),
+        ] {
+            let mut v = json!({"message": "x"});
+            if !kind.is_empty() {
+                v["kind"] = kind.into();
+            }
+            let e = judge(status, Bytes::from(v.to_string()), None).expect_err("a failure");
+            assert_eq!(e.refused, want, "{status} {kind}");
+        }
     }
 }
