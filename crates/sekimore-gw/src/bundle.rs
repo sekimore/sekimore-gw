@@ -260,6 +260,9 @@ mod tests {
             ),
             (None, None, None)
         );
+    }
+
+    #[test]
     fn the_command_is_told_where_the_forge_is() {
         let relay = |y: &str| Arc::new(Relay::new(&serde_yaml_ng::from_str(y).unwrap()).unwrap());
         let two = [
