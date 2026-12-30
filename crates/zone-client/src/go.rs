@@ -311,7 +311,7 @@ impl Go<'_, '_> {
         for _ in 0..SCAN_PAGES {
             let first = at.1 == "1" && at.0 == "page";
             let page = self
-                .page(l.op, &fields, per, Some(&at).filter(|_| !first))
+                .page(l.op, &fields, per, (!first).then_some(&at))
                 .await?;
             for (i, v) in page.items.into_iter().enumerate().skip(skip) {
                 if l.keep.is_some_and(|keep| !keep(&v)) {
