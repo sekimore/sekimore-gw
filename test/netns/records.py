@@ -138,8 +138,10 @@ http("x\u202e\u2066y\"z.example")
 probe("a", "tcp", GOOD, "8443")
 conns = until(lambda: (lambda v: v if sum(r["event"] in ("deny", "end") for r in v) >= 8 else None)(every("tenant/a/conn"))) or every("tenant/a/conn")
 c("start", pick(conns[0], "event", "instance"), ("start", inst))
+# each stream is written after the other: what is in conn may not be in this one yet
+firsts = until(lambda: (lambda v: v if len(v) >= 9 else None)(every("tenant/a/first"))) or every("tenant/a/first")
 al = [r for r in conns if r["event"] == "allow"]
-c("where to, once", [pick(r, "verdict", "kind", "name", "address", "port") for r in every("tenant/a/first")],
+c("where to, once", [pick(r, "verdict", "kind", "name", "address", "port") for r in firsts],
   [("allowed", "dns", "allowed.example", None, None), ("refused", "dns", "denied.example", None, None),
    ("allowed", "tls", "allowed.example", None, 443), ("refused", "tls", "denied.example", None, 443),
    ("allowed", "http", "allowed.example", None, 80), ("refused", "http", "denied.example", None, 80),

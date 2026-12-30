@@ -103,12 +103,15 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
            {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
-           {"path": "services.json", "mode": "0444", "content_base64": "..."}],
+           {"path": "services.json", "mode": "0444", "content_base64": "..."},
+           {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
  "env": []}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
 would be followed.
+
+`sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB.
 
 No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
 approved rules name; they cannot name any yet.
@@ -161,12 +164,9 @@ the container: `sekimore github pr list`. It is **for the evaluation** and only 
 - Exit codes: 0 done, 1 refused or failed, 2 a mistake in the command line. A failed or pending check is
   in the output of `pr status`, not in its exit code.
 
-Not in the package and not in the bundle yet. A static program for any container of the same processor:
-
-```
-RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
-  -p sekimore-gw-zone-client --target "$(rustc -vV | sed -n 's/^host: //p')"
-```
+The package has it as a static program for any container of the same processor, in
+`/usr/lib/sekimore-gw/<version>/zone/`, and the bundle carries it. The bundle's
+`services.json` names no service yet.
 
 ## Managed mode
 

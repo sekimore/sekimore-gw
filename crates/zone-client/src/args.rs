@@ -61,7 +61,7 @@ impl Args {
             why: format!(
                 "--{name} needs a value (one that starts with - is written --{name}=\"…\")"
             ),
-            status: 0,
+            ..Fail::default()
         };
         mine.into_iter()
             .map(|(_, v)| v.ok_or_else(missing))

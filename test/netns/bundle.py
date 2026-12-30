@@ -166,16 +166,19 @@ OK = ["ok"] * 3
 # --- bundle.content
 c = Checks("bundle.content")
 ba, bb = bundle("a"), bundle("b")
-files = {f["path"]: base64.b64decode(f["content_base64"]).decode() for f in ba["files"]}
+files = {f["path"]: base64.b64decode(f["content_base64"]) for f in ba["files"]}
+program = files.pop("sekimore", b"")
+files = {k: v.decode() for k, v in files.items()}
 c("keys", {k: v for k, v in ba.items() if k != "files"}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
-c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "services.json": "0444"})
+c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "services.json": "0444", "sekimore": "0555"})
 c("the gateway", json.loads(files["services.json"]), {"format": 1, "gateway": GW["a"], "services": []})
 c("the CA", files["ca.crt"], sh("sekimore-gw", "ca", "a").stdout)
 c("no private key", "PRIVATE" in json.dumps(files), False)
 c("each tenant its own", ba["files"][0] != bb["files"][0], True)
 c("no such tenant, method", (api("GET", "/v1/tenants/x/bundle")[0], api("PUT", "/v1/tenants/a/bundle", {})[0]), (404, 405))
 p = sh("sekimore-gw", "bundle", "a", D + "/out")
-c("the CLI", (p.returncode, p.stdout, p.stderr, {n: open(D + "/out/" + n).read() for n in os.listdir(D + "/out")}), (0, "", "", files))
+c("the CLI", (p.returncode, p.stdout, p.stderr, {n: open(D + "/out/" + n, "rb").read() for n in os.listdir(D + "/out")}),
+  (0, "", "", {**{k: v.encode() for k, v in files.items()}, "sekimore": program}))
 p = sh("sekimore-gw", "bundle", "a", D + "/out")
 c("not over what is there", (p.returncode, p.stderr.count("\n")), (1, 1))
 c("the CLI, --json", json.loads(sh("sekimore-gw", "bundle", "a", "--json").stdout), ba)
@@ -204,6 +207,10 @@ USER = ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "env", "H
 c("an ordinary user: curl", zone("a", *USER, "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "https://read.example/x").stdout, "200")
 p = zone("a", *USER, "git", "clone", "-q", "git@read.example:git/o/r.git", "/tmp/user")
 c("an ordinary user: git", (p.returncode, p.stderr), (0, ""))
+p = zone("a", *USER, FOLDER + "/sekimore", "--version")
+c("an ordinary user: the zone's command", (p.returncode, p.stdout.split(" ")[0], p.stderr), (0, "sekimore", ""))
+p = zone("a", FOLDER + "/sekimore", "whoami")
+c("no service for the zone", (p.returncode, p.stdout, "services.json" in p.stderr), (1, "", True))
 c.done("curl, Python and git trust the gateway for read.example, also as an ordinary user, git also by its SSH addresses; the store has one certificate more; plain.example is checked by the public roots")
 
 # --- bundle.ssh: where the rules open SSH to the host, git's SSH addresses are left alone

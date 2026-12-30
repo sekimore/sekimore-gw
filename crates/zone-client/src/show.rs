@@ -386,7 +386,7 @@ pub fn issue(v: &Value, here: &str) -> String {
     out += &format!("\n{} comments\n{}", int(v, "/comments"), at(v, "/html_url"));
     if v["is_pull_request"] == true {
         out += &format!(
-            "\nthis is a pull request, not an issue: sgw-agent github pr view --number {n}"
+            "\nthis is a pull request, not an issue: sekimore github pr view --number {n}"
         );
     }
     let body = block(raw(v, "/body"));
