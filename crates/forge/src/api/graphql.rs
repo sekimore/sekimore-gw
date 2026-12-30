@@ -43,11 +43,22 @@ pub const PARTS: &str = "query($item:ID!,$field:ID!){ item: node(id:$item){ ... 
 pub const PART: &str =
     "query($item:ID!){ item: node(id:$item){ ... on ProjectV2Item { project{ id } } } }";
 
+// without the last argument it is served under an old name too, which REST answers with a redirect
+const THREADS: &str = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String){ repository(owner:$owner,name:$name,followRenames:false){ pullRequest(number:$number){ number reviewThreads(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved isOutdated path line comments(first:100){ totalCount nodes{ databaseId author{ login } body createdAt url } } } } } } }";
+const RESOLVE: &str = "mutation($thread:ID!){ resolveReviewThread(input:{threadId:$thread}){ thread{ id isResolved } } }";
+const UNRESOLVE: &str = "mutation($thread:ID!){ unresolveReviewThread(input:{threadId:$thread}){ thread{ id isResolved } } }";
+/// Which pull request a conversation is on: its id alone names it anywhere at the forge.
+pub const THREAD_AT: &str = "query($thread:ID!){ node(id:$thread){ ... on PullRequestReviewThread { pullRequest{ number repository{ nameWithOwner } } } } }";
+
 /// What the operation is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum About {
     /// `repo` and `number` of a pull request
     Pull,
+    /// The same, by its name and without a question before
+    PullByName,
+    /// The same, and a conversation on it
+    Thread,
     /// `board`
     Board,
     /// `board`, and `repo` and `number` of an issue or pull request
@@ -64,9 +75,31 @@ pub struct GraphOp {
 }
 
 const PAGED: &[(&str, &str)] = &[("first", "first"), ("after", "after")];
+const THREAD: &[(&str, &str)] = &[("thread_id", "thread")];
 const ITEM: &[(&str, &str)] = &[("item_id", "item")];
 
 pub const GRAPH_OPS: &[GraphOp] = &[
+    GraphOp {
+        name: "pr.threads",
+        needs: "pr:read",
+        about: About::PullByName,
+        query: THREADS,
+        fields: PAGED,
+    },
+    GraphOp {
+        name: "pr.resolve",
+        needs: "pr:resolve",
+        about: About::Thread,
+        query: RESOLVE,
+        fields: THREAD,
+    },
+    GraphOp {
+        name: "pr.unresolve",
+        needs: "pr:resolve",
+        about: About::Thread,
+        query: UNRESOLVE,
+        fields: THREAD,
+    },
     GraphOp {
         name: "pr.ready",
         needs: "pr:create",

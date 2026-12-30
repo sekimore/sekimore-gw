@@ -209,7 +209,7 @@ impl Go<'_, '_> {
         let unread = || Fail {
             code: FAILED,
             why: format!("{name}: the answer cannot be read: it is no list"),
-            status: 0,
+            ..Fail::default()
         };
         if first {
             let c = connection(&whole).ok_or_else(unread)?;
@@ -280,28 +280,35 @@ impl Go<'_, '_> {
 
     /// The first `enough` items and whatever came with them on their page, or an error.
     pub async fn first(&self, name: &str, more: Value, enough: usize) -> Result<Vec<Value>, Fail> {
+        let (all, total) = self.up_to(name, more, enough).await?;
+        let n = all.len();
+        match total {
+            Some(t) if n < enough && t > n as u64 => fail(
+                FAILED,
+                format!("{name}: the forge gave only {n} of {t}: nothing can be said from it"),
+            ),
+            _ => Ok(all),
+        }
+    }
+
+    /// The same, and how many the forge says there are: it may have given fewer.
+    pub async fn up_to(
+        &self,
+        name: &str,
+        more: Value,
+        enough: usize,
+    ) -> Result<(Vec<Value>, Option<u64>), Fail> {
         let fields = self.fields(name, more);
         let (mut all, mut at, mut seen) = (Vec::new(), None, HashSet::new());
         for _ in 0..MAX_PAGES {
             let p = self.page(name, &fields, 100, at.as_ref()).await?;
             all.extend(p.items);
-            if all.len() >= enough {
-                return Ok(all);
-            }
             at = p.next;
+            if all.len() >= enough {
+                return Ok((all, p.total));
+            }
             match &at {
-                None => {
-                    let n = all.len();
-                    return match p.total {
-                        Some(t) if t > n as u64 => fail(
-                            FAILED,
-                            format!(
-                                "{name}: the forge gave only {n} of {t}: nothing can be said from it"
-                            ),
-                        ),
-                        _ => Ok(all),
-                    };
-                }
+                None => return Ok((all, p.total)),
                 Some(a) if !seen.insert(a.clone()) => break,
                 _ => {}
             }
@@ -414,7 +421,7 @@ impl Go<'_, '_> {
             }
             let more = format!("(more on GitHub: --after {next} for the next page");
             if part.json {
-                self.out.note(format!("sgw-agent: {more})"));
+                self.out.note(format!("sekimore: {more})"));
             } else {
                 self.out.say(format!("{more}, or --all for every page)"))?;
             }

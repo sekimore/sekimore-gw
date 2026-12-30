@@ -43,8 +43,8 @@ const MAX_BUF: usize = 64 * 1024;
 const DRAIN_REFUSED: Duration = Duration::from_secs(30);
 
 /// Headers about one connection, not about the request (RFC 9110, 7.6.1), and those the gateway
-/// answers itself. `Content-Length` is written anew from what the body is.
-const NOT_FORWARDED: [HeaderName; 9] = [
+/// answers itself; also what changes the meaning of a request. `Content-Length` is written anew from what the body is.
+const NOT_FORWARDED: [HeaderName; 15] = [
     header::CONNECTION,
     header::PROXY_AUTHENTICATE,
     header::PROXY_AUTHORIZATION,
@@ -54,6 +54,13 @@ const NOT_FORWARDED: [HeaderName; 9] = [
     header::UPGRADE,
     header::EXPECT,
     HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+    // some servers take the method or the path from these: not what was judged
+    HeaderName::from_static("x-http-method"),
+    HeaderName::from_static("x-http-method-override"),
+    HeaderName::from_static("x-method-override"),
+    HeaderName::from_static("x-original-url"),
+    HeaderName::from_static("x-rewrite-url"),
 ];
 
 /// What the connection is, as judged.
@@ -159,12 +166,12 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         };
         let refusal = match stop {
             Stop::Refused(r) => {
-                self.log(&format!("refuse reason={:?}", r.why));
+                self.log(true, &format!("refuse reason={:?}", r.why));
                 self.rec.refuse(&r.why);
                 r
             }
             Stop::Failed(why) => {
-                self.log(&format!("fail reason={why:?}"));
+                self.log(false, &format!("fail reason={why:?}"));
                 self.rec.fail(&why);
                 Refusal::new(StatusCode::BAD_GATEWAY, why)
             }
@@ -178,10 +185,13 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         Ok(refusal.response.map(full))
     }
 
-    fn log(&self, what: &str) {
-        info!(
-            "request tenant={} name={} handler={} {what}",
-            self.rt.cfg.name, self.to.name, self.to.handler
+    fn log(&self, refused: bool, what: &str) {
+        self.rt.request_log(
+            refused,
+            format_args!(
+                "request tenant={} name={} handler={} {what}",
+                self.rt.cfg.name, self.to.name, self.to.handler
+            ),
         );
     }
 
@@ -208,7 +218,7 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             Verdict::Refuse(why) => return Err(Stop::Refused(why)),
             Verdict::Forward(f) => f,
             Verdict::Answer(a) => {
-                self.log(&format!("answer operation={}", a.operation));
+                self.log(false, &format!("answer operation={}", a.operation));
                 let mut response = a.response;
                 end_to_end(response.headers_mut());
                 return Ok(response);
@@ -238,11 +248,14 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             exchange(name, &tls, tcp, request).await
         };
         let mut response = sent.await.map_err(Stop::Failed)?;
-        self.log(&format!(
-            "allow operation={operation} to={} status={}",
-            to.map_or_else(String::new, |t: SocketAddrV4| t.to_string()),
-            response.status().as_u16()
-        ));
+        self.log(
+            false,
+            &format!(
+                "allow operation={operation} to={} status={}",
+                to.map_or_else(String::new, |t: SocketAddrV4| t.to_string()),
+                response.status().as_u16()
+            ),
+        );
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             return Err(Stop::Failed(format!("{name} changed the protocol")));
         }
@@ -282,13 +295,26 @@ fn upstream_request(
 ) -> Result<Request<Body>, String> {
     let bad = "the handler made a request that cannot be sent";
     let (mut p, body) = r.into_parts();
-    let path = p.uri.path_and_query().map_or("/", |p| p.as_str());
+    let mut path = p
+        .uri
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_owned();
+    // `https://api.example?x=1`
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
     p.uri = path.parse::<Uri>().map_err(|_| bad)?;
     p.version = Version::HTTP_11;
     end_to_end(&mut p.headers);
     p.headers.remove(header::CONTENT_LENGTH);
     let host = HeaderValue::from_str(name).map_err(|_| bad)?;
     p.headers.insert(header::HOST, host);
+    // for some methods hyper leaves out a body of unknown length unless this says there is one
+    if !body.is_end_stream() && body.size_hint().exact().is_none() {
+        let chunked = HeaderValue::from_static("chunked");
+        p.headers.insert(header::TRANSFER_ENCODING, chunked);
+    }
     let shared = shared.clone();
     Ok(Request::from_parts(
         p,
@@ -340,7 +366,6 @@ fn end_to_end(h: &mut HeaderMap) {
     for n in named.iter().chain(&NOT_FORWARDED) {
         h.remove(n);
     }
-    h.remove("proxy-connection");
 }
 
 /// Of one request: between the bodies, which the handler and the connection upstream own, and
@@ -670,6 +695,15 @@ mod tests {
         assert!(!got.contains("wrong.example") && !got.contains("x-hop"));
         assert!(!got.contains("content-length"), "{got}");
         assert!(got.ends_with("3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_path_that_is_only_a_query_gets_its_slash() {
+        let shared = Arc::new(Shared::default());
+        let r = Request::get("https://api.example?x=1").body(full(Bytes::new()));
+        let r = upstream_request("api.example", r.unwrap(), &shared).unwrap();
+        assert_eq!(r.uri(), "/?x=1");
+        assert!(!r.headers().contains_key("transfer-encoding"));
     }
 
     #[tokio::test]

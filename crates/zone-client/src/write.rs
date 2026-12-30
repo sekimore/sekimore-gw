@@ -539,7 +539,7 @@ async fn pr_merge(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     go.out.say(format!("merged #{number}{how}{gone}"))?;
     if delete && gone.is_empty() {
         go.out.note(format!(
-            "sgw-agent: {branch} is not deleted: {}",
+            "sekimore: {branch} is not deleted: {}",
             at(&v, "/branch_message")
         ));
     }
@@ -576,7 +576,7 @@ async fn check(go: &mut Go<'_, '_>, args: &mut Args, words: &str) -> Result<(), 
         return fail(
             FAILED,
             format!(
-                "--match <text> or --id is required; sgw-agent github {} --number {number} lists them",
+                "--match <text> or --id is required; sekimore github {} --number {number} lists them",
                 words.replace("check", "tasks")
             ),
         );

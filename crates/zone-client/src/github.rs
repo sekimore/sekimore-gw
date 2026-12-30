@@ -120,6 +120,7 @@ pub fn plain_refusal(words: &str) -> bool {
 }
 
 const COMMENTS_MAX: u64 = 1000;
+const RUNS_MAX: usize = 1000;
 
 pub fn needed(args: &mut Args, name: &str) -> Result<u64, Fail> {
     match args.number(name)? {
@@ -303,7 +304,7 @@ pub async fn milestone(go: &Go<'_, '_>, title: &str) -> Result<u64, Fail> {
         None => fail(
             FAILED,
             format!(
-                "{} has no milestone titled {title:?}; sgw-agent github milestone list --state all shows them",
+                "{} has no milestone titled {title:?}; sekimore github milestone list --state all shows them",
                 go.repo
             ),
         ),
@@ -543,7 +544,7 @@ async fn comments(go: &mut Go<'_, '_>, args: &mut Args, pr: bool) -> Result<(), 
                 Window::Newest(n) => ("newest", n),
             };
             go.out.note(format!(
-                "sgw-agent: more on GitHub: this is the {end} {n} of each kind"
+                "sekimore: more on GitHub: this is the {end} {n} of each kind"
             ));
         }
         return Ok(());
@@ -577,7 +578,7 @@ async fn pr_files(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     let tail = |files: &[Value], more: bool| {
         let sum = |p| files.iter().map(|f| int(f, p)).sum::<u64>();
         Some(format!(
-            "{}{} files, +{} -{}. sgw-agent github pr diff --number {number} --path <path>",
+            "{}{} files, +{} -{}. sekimore github pr diff --number {number} --path <path>",
             files.len(),
             if more { "+" } else { "" },
             sum("/additions"),
@@ -603,7 +604,7 @@ async fn pr_diff(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         return fail(
             FAILED,
             format!(
-                "#{number} does not touch {path}; sgw-agent github pr files --number {number} lists what it does"
+                "#{number} does not touch {path}; sekimore github pr files --number {number} lists what it does"
             ),
         );
     };
@@ -643,7 +644,7 @@ async fn pr_diff(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     for l in &lines[start..end] {
         go.out.say(show::patch_line(l))?;
     }
-    let diff = format!("sgw-agent github pr diff --number {number} --path");
+    let diff = format!("sekimore github pr diff --number {number} --path");
     if end < lines.len() {
         let word = quoted(raw(&v, "/path"));
         go.out.note(format!(
@@ -729,9 +730,15 @@ async fn sub_list(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     go.out.say(lines.join("\n"))
 }
 
-/// Newest first.
-async fn runs(go: &Go<'_, '_>, fields: Value) -> Result<Vec<Value>, Fail> {
-    let all = go.every("ci.runs", fields).await?;
+/// Newest first. The forge gives no more than the newest 1000, which is said and is no failure.
+async fn runs(go: &mut Go<'_, '_>, fields: Value) -> Result<Vec<Value>, Fail> {
+    let (all, total) = go.up_to("ci.runs", fields, RUNS_MAX).await?;
+    if let Some(t) = total.filter(|t| *t > all.len() as u64) {
+        go.out.note(format!(
+            "sekimore: there are {t} runs; these are the newest {}",
+            all.len()
+        ));
+    }
     let mut all: Vec<Value> = all
         .iter()
         .map(|r| {
@@ -787,7 +794,11 @@ async fn ci_runs(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
 }
 
 /// The jobs of a run, or those of the newest run of each workflow for a pull request's commit.
-async fn jobs(go: &Go<'_, '_>, number: Option<u64>, run: Option<u64>) -> Result<Vec<Value>, Fail> {
+async fn jobs(
+    go: &mut Go<'_, '_>,
+    number: Option<u64>,
+    run: Option<u64>,
+) -> Result<Vec<Value>, Fail> {
     let mut of: Vec<(u64, String)> = Vec::new();
     match (number, run) {
         (_, Some(r)) => of.push((r, String::new())),
@@ -882,7 +893,7 @@ async fn ci_log(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         go.out.say(text::block(l))?;
     }
     if start > 0 {
-        go.out.note(format!("-- more above. next: sgw-agent github ci log --job-id {id} --before {start} --window <n>"));
+        go.out.note(format!("-- more above. next: sekimore github ci log --job-id {id} --before {start} --window <n>"));
     }
     Ok(())
 }

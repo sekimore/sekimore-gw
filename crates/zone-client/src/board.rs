@@ -169,7 +169,7 @@ async fn fields(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     go.out.json(&v)?;
     if let Some((_, n)) = go.more(&v) {
         go.out.note(format!(
-            "sgw-agent: the board has more fields than these {n}: --first, up to 100"
+            "sekimore: the board has more fields than these {n}: --first, up to 100"
         ));
     }
     Ok(())
