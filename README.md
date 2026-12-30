@@ -16,7 +16,7 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   in the file; with `mode: managed` they come through the API (below).
 - Wire guard (nftables and sysctls, in the tenant's namespace, before the interface goes up):
   one peer MAC and one peer IPv4 source, ARP only for that pair, IPv6 off, DHCP dropped, and
-  nothing addressed to the gateway but DNS and ping. It cannot be turned off.
+  nothing addressed to the gateway but DNS, ping and requests for signatures. It cannot be turned off.
 - DNS from the tenant's `allow_domains` and `allow_tcp` hosts; answers pointing at private,
   loopback, link-local or other special addresses, the host's own addresses (read at start,
   on reload and when a tenant is created: list one that comes later in `deny`) or the `deny` ranges are dropped. IPv4 only.
@@ -28,6 +28,7 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   them, when their tenant is removed, and after 10 minutes without traffic.
 - For the names in `domain_handlers`, and no others, TLS is terminated and every request is judged
   (below).
+- Git in a zone can sign commits and tags with a key that stays in an ssh-agent outside of it (below).
 - API on a unix socket (`/run/sekimore-gw/api.sock`, for root and the group
   `sekimore-gw-admin`; with `mode: managed` that group can create, stop and delete tenants).
   The CLI reads from it:
@@ -150,6 +151,7 @@ GET /v1/tenants
 schema: 1
 allow_domains: [pypi.org, .pythonhosted.org]
 allow_tcp: ["git.example:22"]
+git_signing: true                 # git can sign, with the key the person's settings name
 trusted:                          # what differs for the trusted zone
   add: ["*.cloud.example", "deploy.example:22"]
   remove: [pypi.org]
@@ -164,6 +166,7 @@ ceiling:
 projects:
   shop:
     trusted: { add: [status.example] }
+git_signing: { key: "SHA256:..." }  # as `ssh-add -l` shows it
 ```
 
 - A tenant with `trusted: true` gets the project's `trusted` difference and then the person's.
@@ -285,14 +288,58 @@ POST /v1/requests:check
   anything at all would pass that is refused now, in either zone. `ok` does not say so.
 - `over_ceiling` and `held_back` are about every entry of the document, changed or not. `whole`:
   nothing of the entry is left; otherwise a part of its wildcard is cut.
-- `held_back` are the entries that do nothing, or less than they say, in the trusted zone because
-  the person's own settings remove them there (`by`). They start to work when the person drops
-  that removal, without another approval (but with a new signature): show them to who approves.
+- `held_back` are the entries that do nothing, or less than they say, because of the person's own
+  settings (`by`): those remove them in the trusted zone, or name no key for `git_signing`. They start
+  to work when the person changes that, without another approval (but with a new signature): show them
+  to who approves.
 - `others_keys` are the top-level keys that are not the gateway's. Show `shown`, compare `key`:
   that one is as written and can hold anything. `callers` is whether `caller_keys` has it.
   Everything else in the answer is plain ASCII and safe to show.
 - `approved_base64` is left out before the first approval. An approved copy that does not read
   any more is reported in `approved_error`, and every entry then counts as new.
+
+## Signed commits
+
+Git in a zone can sign with a key of a person's ssh-agent. The zone gets signatures, never the key.
+It is off until both name it: the project (`git_signing: true` in the approved `config.yml`) and the
+person (the key's fingerprint, in the settings). With `mode: standalone`:
+
+```yaml
+tenants:
+  - name: sandbox
+    ...
+    git_signing: "SHA256:..."
+```
+
+The gateway then answers the ssh-agent protocol on TCP port 15002 of its address on the wire:
+
+- It shows that one key, whatever else the agent holds, and signs git's commits and tags with it.
+  Refused is everything else: other keys, ssh logins, signatures for other purposes, adding or removing
+  keys.
+- **A signature says that the zone asked, not that a person looked.** Whatever runs in the zone can have
+  anything signed that git calls a commit or a tag, for any repository, also under another name. Use a
+  key for this only, and add it with `ssh-add -c` to be asked each time.
+- A tenant with `trusted: true` does not get the port.
+- `ssh-keygen` wants a unix socket in `SSH_AUTH_SOCK`: something in the zone has to join one with the
+  port. This is not in the package yet.
+
+The agent is reached over a stream that the host opens: a program there connects to
+`/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
+answers it. The last one to connect is used. That program should check the requests too
+(`crates/signing` is the filter). `signing.agent` in `GET /v1/status` is whether a stream is there;
+without one a commit fails at once.
+
+Each tenant has
+
+- one request at a time with the agent or waiting for it, in turn with the other tenants
+- 200 requests at once and then 4 a second (a commit is two), and 2,000 signatures in the 24 hours
+  from the first one; stopping and creating the tenant again starts the count anew
+- after the agent declines or does not answer within 40 seconds: a pause of 2 seconds, doubled each
+  time up to 5 minutes. The other tenants go on
+
+Turning it off closes the port and its connections at once; a signature that comes after that is not
+handed out. Every signature is in the records of the tenant (stream `conn`) and in the log, with the hash
+of what was signed; it is not known whether that was a commit or a tag.
 
 ## Records
 
@@ -302,7 +349,7 @@ What each tenant did, and what was done to the tenants, as numbered JSON lines u
 | Stream | |
 |---|---|
 | `tenant/<name>/dns` | names asked for, the answer and why; `forwarded` if an upstream was asked |
-| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed` |
+| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. `signature` for each one asked for (above) |
 | `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
 | `tenant/<name>/first` | where it went and what it was refused, each once (below) |
 | `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and stops of the service |
