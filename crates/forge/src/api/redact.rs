@@ -179,6 +179,7 @@ static IN_LOG: LazyLock<Rule> = LazyLock::new(|| {
 });
 
 /// `pin: 482913`. Shorter numbers than any other secret, so the name has to stand alone.
+#[allow(clippy::unwrap_used)]
 static PIN: LazyLock<Rule> = LazyLock::new(|| Rule {
     re: Regex::new(r#"(?i)(?:\bpin(?:[_ -]?code)?|暗証番号)["']?\s*[:：=]\s*["']?([0-9]{4,12})\b"#)
         .unwrap(),

@@ -8,15 +8,17 @@
 //! written here from what was understood, and no header of the zone goes on but `Git-Protocol`
 //! and the encoding of a fetch.
 //!
-//! On the API host the gateway has a path of its own, for operations that are no single request
-//! of the forge's REST API:
+//! On the API host the gateway has paths of its own, also for operations that are no single
+//! request of the forge's REST API:
 //!
-//! - `GET /sekimore/v1/operations`: all operations and their fields
-//! - `POST /sekimore/v1/operations/<name>`: does one; its fields are a JSON object
+//! - `GET /sekimore/v1/services`: the services there are
+//! - `GET /sekimore/v1/github/operations`: all operations with their fields
+//! - `POST /sekimore/v1/github/operations/<name>`: does one
 //!
 //! `API.md` beside this crate describes both for whoever writes a client.
 
 mod api;
+mod describe;
 mod git;
 mod room;
 mod stream;
@@ -186,7 +188,7 @@ async fn collect(mut body: Body, max: usize) -> Result<Bytes, String> {
 fn status(d: &Denied) -> StatusCode {
     match d.kind {
         "bad_request" | "malformed" => StatusCode::BAD_REQUEST,
-        "forge_reply" | "forge_silent" | "redirect" | "maybe_done" => StatusCode::BAD_GATEWAY,
+        "upstream_reply" | "redirect" | "maybe_done" => StatusCode::BAD_GATEWAY,
         "no_ref" => StatusCode::NOT_FOUND,
         "busy" => StatusCode::SERVICE_UNAVAILABLE,
         "failed" => StatusCode::INTERNAL_SERVER_ERROR,

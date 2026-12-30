@@ -13,11 +13,12 @@ use crate::rules::{Denied, Forge, Repo, plain};
 pub struct OwnOp {
     pub name: &'static str,
     pub permission: &'static str,
+    /// The one for a pull request, where the number can be one
+    pub or_permission: Option<&'static str>,
     /// And whether it is required
     pub fields: &'static [(&'static str, Kind, bool)],
 }
 
-const LINK: &str = "issue:update on both repositories";
 const LINK_FIELDS: &[(&str, Kind, bool)] = &[
     ("repo", Text, true),
     ("number", Int, true),
@@ -28,17 +29,20 @@ const LINK_FIELDS: &[(&str, Kind, bool)] = &[
 pub const OWN_OPS: &[OwnOp] = &[
     OwnOp {
         name: "issue.sub_issue_add",
-        permission: LINK,
+        permission: "issue:update",
+        or_permission: None,
         fields: LINK_FIELDS,
     },
     OwnOp {
         name: "issue.sub_issue_remove",
-        permission: LINK,
+        permission: "issue:update",
+        or_permission: None,
         fields: LINK_FIELDS,
     },
     OwnOp {
         name: "issue.tasks",
-        permission: "issue:read or pr:read, by what the number is",
+        permission: "issue:read",
+        or_permission: Some("pr:read"),
         fields: &[
             ("repo", Text, true),
             ("number", Int, true),
@@ -47,12 +51,13 @@ pub const OWN_OPS: &[OwnOp] = &[
     },
     OwnOp {
         name: "issue.check",
-        permission: "issue:check or pr:check, by what the number is",
+        permission: "issue:check",
+        or_permission: Some("pr:check"),
         fields: &[
             ("repo", Text, true),
             ("number", Int, true),
             ("comment_id", Int, false),
-            ("checked", Flag, true),
+            ("checked", Flag, false),
             ("task_id", Text, false),
             ("match", Text, false),
             ("under", Text, false),
@@ -152,7 +157,7 @@ impl Own {
                     ));
                 }
                 let repo = super::either(forge, text("repo"), "check")?.0;
-                let checked = fields.get("checked") == Some(&Value::Bool(true));
+                let checked = fields.get("checked") != Some(&Value::Bool(false));
                 let work = Work::Tasks {
                     comment: int("comment_id"),
                     change: Some(Box::new((pick, checked))),
@@ -209,7 +214,7 @@ impl Own {
     pub fn next(&mut self, forge: &Forge, v: &Value, redactor: &Redactor) -> Result<Next, Denied> {
         let unread = |what: &str| {
             let why = format!("the forge's reply does not say {what}");
-            Err(Denied::new("forge_reply", why))
+            Err(Denied::new("upstream_reply", why))
         };
         let is = |n: u64| v.get("number").and_then(Value::as_u64) == Some(n);
         let is_pull = v.get("pull_request").is_some_and(|p| !p.is_null());
