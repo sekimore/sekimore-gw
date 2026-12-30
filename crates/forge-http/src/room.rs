@@ -10,6 +10,7 @@
 //! the others cannot take.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -23,6 +24,8 @@ const LEAST: usize = 256 * MIB;
 const MOST: usize = 1024 * MIB;
 /// Work under this is not counted: what each call and push begins with has room for it.
 const SMALL: usize = MIB;
+/// Who held more than this gives it back to the system when it ends.
+const LARGE: usize = 8 * MIB;
 /// How long a zone waits for others to give something back.
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -102,10 +105,14 @@ pub struct ZoneRoom {
     large: Arc<Semaphore>,
 }
 
-/// Memory in use. Given back when dropped.
-pub struct Held {
+/// Memory in use. Given back when it is dropped and no work with it goes on.
+pub struct Held(Arc<Part>);
+
+struct Part {
     zone: Arc<ZoneRoom>,
-    bytes: usize,
+    bytes: AtomicUsize,
+    /// It once was more than what is worth giving back to the system
+    large: AtomicBool,
 }
 
 pub fn busy() -> Denied {
@@ -119,7 +126,7 @@ pub fn busy() -> Denied {
 fn never() -> Denied {
     Denied {
         kind: "too_large",
-        message: "this needs more memory than the gateway has for one zone. Do it in smaller parts, or give the gateway more memory".into(),
+        message: "this needs more memory than the gateway has for one zone. Do it in smaller parts, or give the gateway more memory (forge_memory_mib)".into(),
     }
 }
 
@@ -157,40 +164,11 @@ impl ZoneRoom {
             }
         };
         timeout(PATIENCE, one).await.map_err(|_| busy())?;
-        Ok(Held {
+        Ok(Held(Arc::new(Part {
             zone: self.clone(),
-            bytes,
-        })
-    }
-
-    /// Does `f` off the threads that serve connections. `cost` is what it needs of memory besides
-    /// what is held.
-    pub async fn work<T: Send + 'static>(
-        &self,
-        cost: usize,
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, Denied> {
-        if cost > self.share() {
-            return Err(never());
-        }
-        let turn = if cost > SMALL {
-            let n = u32::try_from(units(cost)).map_err(|_| never())?;
-            let one = self.large.clone().acquire_owned().await;
-            let room = self.room.work.clone().acquire_many_owned(n).await;
-            Some((one, room))
-        } else {
-            None
-        };
-        // the turn goes with the work, which goes on when nobody waits for it any more
-        let done = tokio::task::spawn_blocking(move || {
-            let done = f();
-            drop(turn);
-            done
-        });
-        done.await.map_err(|_| Denied {
-            kind: "failed",
-            message: "the gateway failed at this".into(),
-        })
+            bytes: AtomicUsize::new(bytes),
+            large: AtomicBool::new(bytes > LARGE),
+        })))
     }
 }
 
@@ -204,28 +182,86 @@ impl Drop for ZoneRoom {
 impl Held {
     /// Makes it as much as `bytes`, or says that there is no room.
     pub fn grow(&mut self, bytes: usize) -> Result<(), Denied> {
-        let more = bytes.saturating_sub(self.bytes);
-        if bytes > self.zone.share() {
+        let zone = &self.0.zone;
+        let more = bytes.saturating_sub(self.0.bytes.load(Relaxed));
+        if bytes > zone.share() {
             return Err(never());
         }
-        if more > 0 && !self.zone.room.try_take(self.zone.zone, more) {
+        if more > 0 && !zone.room.try_take(zone.zone, more) {
             return Err(busy());
         }
-        self.bytes += more;
+        self.0.bytes.fetch_add(more, Relaxed);
+        self.0.large.fetch_or(bytes > LARGE, Relaxed);
         Ok(())
     }
 
     /// Gives back what is over `bytes`.
     pub fn shrink(&mut self, bytes: usize) {
-        let over = self.bytes.saturating_sub(bytes);
-        self.bytes -= over;
-        self.zone.room.give(self.zone.zone, over);
+        let over = self.0.bytes.load(Relaxed).saturating_sub(bytes);
+        self.0.bytes.fetch_sub(over, Relaxed);
+        self.0.zone.room.give(self.0.zone.zone, over);
+    }
+
+    /// Does `f` off the threads that serve connections. `cost` is what it needs of memory besides
+    /// what is held.
+    ///
+    /// The work goes on when nobody waits for it any more, and what it has stays counted until
+    /// it ends.
+    pub async fn work<T: Send + 'static>(
+        &self,
+        cost: usize,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Denied> {
+        let zone = &self.0.zone;
+        if cost > zone.share() {
+            return Err(never());
+        }
+        let turn = if cost > SMALL {
+            let n = u32::try_from(units(cost)).map_err(|_| never())?;
+            let one = zone.large.clone().acquire_owned().await;
+            let room = zone.room.work.clone().acquire_many_owned(n).await;
+            Some((one, room))
+        } else {
+            None
+        };
+        let part = self.0.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            let done = f();
+            if turn.is_some() {
+                trim();
+            }
+            drop(turn);
+            // in this order they are dropped, too, when nobody takes them
+            (done, part)
+        });
+        done.await.map(|(done, _)| done).map_err(|_| Denied {
+            kind: "failed",
+            message: "the gateway failed at this".into(),
+        })
     }
 }
 
-impl Drop for Held {
+impl Drop for Part {
     fn drop(&mut self) {
-        self.shrink(0);
+        let bytes = self.bytes.load(Relaxed);
+        self.zone.room.give(self.zone.zone, bytes);
+        if !self.large.load(Relaxed) {
+            return;
+        }
+        // who held it dropped before this what it was for
+        if let Ok(here) = tokio::runtime::Handle::try_current() {
+            drop(here.spawn_blocking(trim));
+        }
+    }
+}
+
+/// Gives what was freed back to the system. glibc would keep it for each thread that ever worked,
+/// and nothing would count that.
+fn trim() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: gives free memory back; may be called at any time from any thread.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -285,6 +321,10 @@ mod tests {
             ZoneRoom::new(room.clone()),
             ZoneRoom::new(room),
         ];
+        let mut held = Vec::new();
+        for z in &zones {
+            held.push(z.take(1).await.unwrap());
+        }
         let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let job = || {
             let (now, most) = (now.clone(), most.clone());
@@ -295,34 +335,76 @@ mod tests {
             }
         };
         // one zone alone does one at a time, also when there is room for more
-        let own = (0..4).map(|_| zones[0].work(50 * MIB, job()));
+        let own = (0..4).map(|_| held[0].work(50 * MIB, job()));
         futures_all(own).await;
         assert_eq!(most.swap(0, SeqCst), 1);
-        let all = (0..9).map(|i| zones[i % 3].work(60 * MIB, job()));
+        let all = (0..9).map(|i| held[i % 3].work(60 * MIB, job()));
         futures_all(all).await;
         assert_eq!(most.swap(0, SeqCst), 2);
         // small work does not wait for large
         let (gone, wait) = std::sync::mpsc::channel::<()>();
-        let large = zones[0].work(64 * MIB, move || {
+        let large = held[0].work(64 * MIB, move || {
             let _ = wait.recv_timeout(Duration::from_secs(20));
         });
         let small = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            zones[0].work(SMALL, || ()).await.unwrap();
-            zones[1].work(SMALL, || ()).await.unwrap();
+            held[0].work(SMALL, || ()).await.unwrap();
+            held[1].work(SMALL, || ()).await.unwrap();
             let started = std::time::Instant::now();
             gone.send(()).unwrap();
             started
         };
         let (_, sent) = tokio::join!(large, small);
         assert!(sent.elapsed().as_secs() < 10);
-        let e = zones[0].work(65 * MIB, || ()).await.unwrap_err();
+        let e = held[0].work(65 * MIB, || ()).await.unwrap_err();
         assert_eq!(e.kind, "too_large");
         // what fails there fails alone
-        let e = zones[0].work(64 * MIB, || panic!("on purpose")).await;
+        let e = held[0].work(64 * MIB, || panic!("on purpose")).await;
         let e: Result<(), Denied> = e;
         assert_eq!(e.unwrap_err().kind, "failed");
-        zones[0].work(64 * MIB, || ()).await.unwrap();
+        held[0].work(64 * MIB, || ()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_that_nobody_waits_for_is_still_counted() {
+        let zone = ZoneRoom::new(Room::new(0));
+        let held = zone.take(60 * MIB).await.unwrap();
+        let (gone, wait) = std::sync::mpsc::channel::<()>();
+        let cut = async move {
+            let _ = held.work(0, move || wait.recv()).await;
+        };
+        assert!(timeout(Duration::from_millis(50), cut).await.is_err());
+        let more = zone.take(5 * MIB);
+        assert!(timeout(Duration::from_millis(50), more).await.is_err());
+        gone.send(()).unwrap();
+        zone.take(64 * MIB).await.unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn what_a_push_kept_goes_back_to_the_system() {
+        let resident = || {
+            let all = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = all.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+            let kib = line.split_whitespace().nth(1).unwrap();
+            kib.parse::<usize>().unwrap() / 1024
+        };
+        let zone = ZoneRoom::new(Room::new(0));
+        let held = zone.take(60 * MIB).await.unwrap();
+        let before = resident();
+        // small pieces, and the last one stays, so that the heap cannot just get shorter
+        let fill = || (0..50_000).map(|_| vec![1u8; 1000]).collect::<Vec<_>>();
+        let mut all = held.work(0, fill).await.unwrap();
+        assert!(resident() > before + 40);
+        let last = all.pop();
+        drop((all, held));
+        let mut tries = 0;
+        while resident() >= before + 15 {
+            tries += 1;
+            assert!(tries < 200, "{} MiB, before {before}", resident());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        drop(last);
     }
 
     async fn futures_all<F: Future<Output = Result<(), Denied>>>(all: impl Iterator<Item = F>) {

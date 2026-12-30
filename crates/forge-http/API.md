@@ -238,7 +238,8 @@ person, a change that two owners have to permit), its refusal ends with a hint t
 `ci.checks`, `ci.runs` with `head_sha` and `ci.jobs` show what GitHub Actions did.
 
 A request larger than 1 MiB is refused, and so is an answer of the forge larger than 8 MiB (ask for
-less with `per_page` or `first`) or a log larger than 16 MiB. Eight calls of a zone run at once and
+less with `per_page` or `first`) or a log larger than 16 MiB; with little memory
+it is less, 8 MiB of a log where the gateway has 256 MiB for its forges (see below). Eight calls of a zone run at once and
 two of its pushes; the others wait.
 
 What all zones together take of the gateway's memory has a limit, 35 % of the machine's and between
