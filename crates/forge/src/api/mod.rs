@@ -1,0 +1,954 @@
+//! Calls of the forge's API, from the zone's request to the answer it gets.
+//!
+//! ```text
+//! let (mut call, mut step) = Exchange::http(&forge, method, target, body)?;   // or ::named
+//! loop {
+//!     let reply = match step {
+//!         Step::Send(r) => send it to the forge's API with the person's credential,
+//!         Step::Fetch(f) => get it with no credential, by the gateway's address filter,
+//!         Step::Answer(a) => return a to the zone,
+//!     };
+//!     step = call.reply(reply, &redactor)?;
+//! }
+//! ```
+//!
+//! The caller adds the credential to a [`Step::Send`] and to nothing else, and follows no
+//! redirect itself. An operation may need more than one request: what the forge says of a pull
+//! request decides whether it may be merged. An `Err` is the refusal for the zone (403, or 400
+//! for the kind `bad_request`), and no request comes after it.
+//!
+//! The paths are those of GitHub's REST API; a caller for a GitHub Enterprise Server puts its
+//! prefix before them.
+
+mod call;
+mod graphql;
+mod ops;
+mod redact;
+
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+
+use crate::oid::Oid;
+use crate::pack::Kind;
+use crate::permission::Permission;
+use crate::push::Question;
+use crate::rules::{Authorized, Board, Denied, Forge, GitAuthorized, Repo, plain};
+use call::{Call, escape, unescape};
+use graphql::{About, GRAPH_OPS, GraphOp};
+use ops::{Extra, Needs, OPS};
+pub use redact::{MASK, Redactor};
+
+/// A request for the forge's API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub method: &'static str,
+    /// Path and query
+    pub target: String,
+    pub body: Option<Value>,
+}
+
+/// Something to get over HTTPS from another host, without any credential. The target may be a
+/// credential itself (a signed link), so it goes into no record and no message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Fetch {
+    pub host: String,
+    pub target: String,
+}
+
+impl std::fmt::Debug for Fetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Fetch({}/…)", self.host)
+    }
+}
+
+/// What came back for a [`Step::Send`] or [`Step::Fetch`]. The caller has bounded the body.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Reply<'a> {
+    pub status: u16,
+    pub link: Option<&'a str>,
+    pub location: Option<&'a str>,
+    pub body: &'a [u8],
+}
+
+/// What the zone gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+    /// Path and query of the next page, for a `Link` header with `rel="next"`
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Send(Request),
+    Fetch(Fetch),
+    Answer(Answer),
+}
+
+/// Redirects followed after the forge's own.
+const MAX_HOPS: u8 = 3;
+
+/// What the next reply is about.
+enum Wait {
+    Main,
+    Fetched(Fetch, u8),
+    /// The issue or pull request behind the number
+    Numbered,
+    Pull,
+    Comment,
+    /// The person; the comment's author and number
+    Viewer(String, u64),
+    Release,
+    Tag,
+    /// The issue to put on a board
+    Content(Arc<Board>),
+    BoardId,
+}
+
+enum What {
+    Rest {
+        call: Call,
+        repo: Arc<Repo>,
+    },
+    Graph {
+        op: &'static GraphOp,
+        repo: Option<Arc<Repo>>,
+        variables: Map<String, Value>,
+    },
+}
+
+/// One operation on its way.
+pub struct Exchange {
+    forge: Forge,
+    what: What,
+    wait: Wait,
+}
+
+fn perm(name: &str) -> Result<Permission, Denied> {
+    Permission::parse(name).map_err(|e| Denied::new("not_permitted", e))
+}
+
+fn bad(why: impl Into<String>) -> Denied {
+    Denied::new("bad_request", why)
+}
+
+/// The names of all operations.
+pub fn operations() -> impl Iterator<Item = &'static str> {
+    OPS.iter()
+        .map(|o| o.name)
+        .chain(GRAPH_OPS.iter().map(|o| o.name))
+}
+
+impl Exchange {
+    /// A request of the forge's REST API as the zone sent it.
+    pub fn http(
+        forge: &Forge,
+        method: &str,
+        target: &str,
+        body: &[u8],
+    ) -> Result<(Self, Step), Denied> {
+        if target.split('?').next() == Some("/graphql") {
+            return Err(Denied::new(
+                "no_operation",
+                "GraphQL does not pass the gateway: a query is not one operation it can judge. Boards and drafts have operations of their own (project.list, pr.ready, …)",
+            ));
+        }
+        Self::rest(forge, Call::from_http(method, target, body)?)
+    }
+
+    /// An operation by its name. `fields` has `repo` or `board`, and what the operation takes.
+    pub fn named(
+        forge: &Forge,
+        name: &str,
+        fields: &Map<String, Value>,
+    ) -> Result<(Self, Step), Denied> {
+        let mut fields = fields.clone();
+        let mut take = |k: &str| match fields.remove(k) {
+            Some(Value::String(s)) => Ok(s),
+            _ => Err(bad(format!("{} needs {k}, a text", plain(name)))),
+        };
+        if let Some(op) = OPS.iter().find(|o| o.name == name) {
+            let repo = take("repo")?;
+            return Self::rest(forge, Call::from_fields(op, &repo, &fields)?);
+        }
+        let op = GRAPH_OPS.iter().find(|o| o.name == name).ok_or_else(|| {
+            Denied::new(
+                "no_operation",
+                format!("{} is not an operation the gateway knows", plain(name)),
+            )
+        })?;
+        let board = (op.about != About::Pull)
+            .then(|| take("board"))
+            .transpose()?;
+        let issue = match op.about {
+            About::Board => None,
+            _ => {
+                let repo = take("repo")?;
+                let n = fields
+                    .remove("number")
+                    .and_then(|n| n.as_u64())
+                    .ok_or_else(|| bad(format!("{name} needs number")))?;
+                Some((repo, n))
+            }
+        };
+        let mut variables = Map::new();
+        for (k, v) in &fields {
+            let Some((_, var)) = op.fields.iter().find(|(n, _)| n == k) else {
+                return Err(bad(format!("{name} has no field {}", plain(k))));
+            };
+            variables.insert(
+                var.to_string(),
+                graphql::field(k, v).map_err(|e| bad(format!("{k} is {e}")))?,
+            );
+        }
+        for (k, var) in op.fields {
+            if *k == "first" {
+                variables.entry(*var).or_insert(json!(50));
+            } else if *k != "after" && !variables.contains_key(*var) {
+                return Err(bad(format!("{name} needs {k}")));
+            }
+        }
+        let needs = perm(op.needs)?;
+        let ex = |repo, wait, variables| Exchange {
+            forge: forge.clone(),
+            what: What::Graph {
+                op,
+                repo,
+                variables,
+            },
+            wait,
+        };
+        Ok(match (board, issue) {
+            (Some(b), None) => {
+                let step = resolve(&*forge.authorize_board(&b, needs)?);
+                (ex(None, Wait::BoardId, variables), step)
+            }
+            (Some(b), Some((repo, n))) => {
+                let board = forge.authorize_board(&b, needs)?;
+                let repo = either(forge, &repo, "read")?.0;
+                let step = get(format!("/repos/{}/issues/{n}", repo.name));
+                (ex(Some(repo), Wait::Content(board), variables), step)
+            }
+            (None, issue) => {
+                let (repo, n) = issue.unwrap_or_default();
+                let repo = forge.authorize(&repo, needs)?.repo().clone();
+                let step = get(format!("/repos/{}/pulls/{n}", repo.name));
+                (ex(Some(repo), Wait::Pull, variables), step)
+            }
+        })
+    }
+
+    fn rest(forge: &Forge, mut call: Call) -> Result<(Self, Step), Denied> {
+        let (repo, sure) = permit(forge, &call)?;
+        call.repo = repo.name.clone();
+        let at = |rest: String| get(format!("/repos/{}{rest}", repo.name));
+        let first = match call.op.extra {
+            Extra::OwnComment => Some((
+                Wait::Comment,
+                at(format!("/issues/comments/{}", call.path_field("id"))),
+            )),
+            Extra::Merge => Some((
+                Wait::Pull,
+                at(format!("/pulls/{}", call.path_field("number"))),
+            )),
+            Extra::EditRelease => Some((
+                Wait::Release,
+                at(format!("/releases/{}", call.path_field("id"))),
+            )),
+            Extra::NewRelease => {
+                let tag = call
+                    .text("tag_name")
+                    .ok_or_else(|| bad("release.create needs tag_name"))?;
+                Some((Wait::Tag, tag_request(&repo, tag)?))
+            }
+            Extra::NewPull => {
+                let base = call
+                    .text("base")
+                    .ok_or_else(|| bad("pr.create needs base"))?;
+                check_base(&repo, base)?;
+                let head = call
+                    .text("head")
+                    .ok_or_else(|| bad("pr.create needs head"))?;
+                // `owner:branch` can name a fork, also one of the same owner: only the branch goes on
+                let branch = match head.split_once(':') {
+                    Some((owner, b))
+                        if repo
+                            .name
+                            .split('/')
+                            .next()
+                            .is_some_and(|o| o.eq_ignore_ascii_case(owner)) =>
+                    {
+                        b
+                    }
+                    Some(_) => {
+                        return Err(Denied::new(
+                            "head_not_allowed",
+                            format!(
+                                "{}: a pull request comes from a branch of {} itself",
+                                plain(head),
+                                repo.name
+                            ),
+                        ));
+                    }
+                    None => head,
+                };
+                if !repo.allows_push(branch) {
+                    return Err(Denied::new(
+                        "head_not_allowed",
+                        format!(
+                            "{}: a pull request comes from a branch a push may write ({})",
+                            plain(branch),
+                            repo.push.join(", ")
+                        ),
+                    ));
+                }
+                let branch = Value::from(branch);
+                call.body.insert("head".into(), branch);
+                None
+            }
+            _ if !sure => Some((
+                Wait::Numbered,
+                at(format!("/issues/{}", call.path_field("number"))),
+            )),
+            _ => None,
+        };
+        let main = Step::Send(main(&call));
+        let (wait, step) = first.unwrap_or((Wait::Main, main));
+        Ok((
+            Exchange {
+                forge: forge.clone(),
+                what: What::Rest { call, repo },
+                wait,
+            },
+            step,
+        ))
+    }
+
+    /// Takes the reply to the last step and gives the next one.
+    pub fn reply(&mut self, r: Reply<'_>, redactor: &Redactor<'_>) -> Result<Step, Denied> {
+        let wait = std::mem::replace(&mut self.wait, Wait::Main);
+        if let Wait::Fetched(from, hops) = wait {
+            return self.fetched(r, redactor, &from, hops);
+        }
+        if r.status == 401 {
+            return Err(Denied::new(
+                "forge_sign_in",
+                "the forge does not accept the person's credential: the person has to sign in again",
+            ));
+        }
+        if (300..400).contains(&r.status) {
+            if let (Wait::Main, What::Rest { call, .. }) = (&wait, &self.what) {
+                if call.op.extra == Extra::Log {
+                    return self.fetch(r.location, None, 0);
+                }
+            }
+            return Err(Denied::new(
+                "moved",
+                "the forge has the repository under another name now, and the approved rules name the old one",
+            ));
+        }
+        let ok = (200..300).contains(&r.status);
+        if matches!(wait, Wait::Tag) && r.status == 404 {
+            return Err(no_tag());
+        }
+        if matches!(wait, Wait::Main) || !ok {
+            return Ok(Step::Answer(self.answer(r, redactor)?));
+        }
+        let v: Value = serde_json::from_slice(r.body)
+            .map_err(|_| Denied::new("forge_reply", "the forge's reply cannot be read"))?;
+        self.decide(wait, &v, redactor)
+    }
+
+    /// Goes on from a question that was asked before the operation itself.
+    fn decide(&mut self, wait: Wait, v: &Value, redactor: &Redactor<'_>) -> Result<Step, Denied> {
+        let text = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default();
+        let is_pull = v.get("pull_request").is_some_and(|p| !p.is_null());
+        let unread = |what: &str| {
+            Denied::new(
+                "forge_reply",
+                format!("the forge's reply does not say {what}"),
+            )
+        };
+        match (&mut self.what, wait) {
+            (What::Rest { call, .. }, Wait::Numbered) => {
+                // the reply is taken for what it is about only when it says so itself
+                if v.get("number")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.to_string())
+                    .as_deref()
+                    != Some(call.number())
+                {
+                    return Err(unread("which issue it is"));
+                }
+                all(&self.forge, &call.repo, &numbered_needs(call, is_pull))?;
+            }
+            (What::Rest { call, repo }, Wait::Pull) => {
+                check_merge(repo, v, call.path_field("number"))?;
+                let sha = Oid::from_hex(text("/head/sha").as_bytes())
+                    .ok_or_else(|| unread("the pull request's commit"))?
+                    .to_string();
+                if call
+                    .text("sha")
+                    .is_some_and(|s| !s.eq_ignore_ascii_case(&sha))
+                {
+                    return Err(Denied::new(
+                        "head_moved",
+                        "the pull request has another commit now than the one named in sha",
+                    ));
+                }
+                // so the forge merges what was judged or nothing
+                call.body.insert("sha".into(), sha.into());
+            }
+            (What::Rest { .. }, Wait::Comment) => {
+                let number = text("/issue_url")
+                    .rsplit('/')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| unread("where the comment is"))?;
+                let author = text("/user/login").to_string();
+                self.wait = Wait::Viewer(author, number);
+                return Ok(get("/user".into()));
+            }
+            (What::Rest { call, repo }, Wait::Viewer(author, number)) => {
+                let me = text("/login");
+                if me.is_empty() || !me.eq_ignore_ascii_case(&author) {
+                    return Err(Denied::new(
+                        "not_own_comment",
+                        format!(
+                            "the comment was written by {}; only comments written through this sign-in can be changed",
+                            plain(&author)
+                        ),
+                    ));
+                }
+                let (a, b) = (numbered_needs(call, false), numbered_needs(call, true));
+                if all(&self.forge, &call.repo, &a).is_err()
+                    || all(&self.forge, &call.repo, &b).is_err()
+                {
+                    // one of the two is enough only for its own kind
+                    let step = get(format!("/repos/{}/issues/{number}", repo.name));
+                    call.set_path_number(number);
+                    self.wait = Wait::Numbered;
+                    return Ok(step);
+                }
+            }
+            (What::Rest { call, repo }, Wait::Release) => {
+                let draft = v
+                    .get("draft")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| unread("whether the release is a draft"))?;
+                if draft && call.body.get("draft") == Some(&Value::Bool(false)) {
+                    self.forge.authorize(&repo.name, perm("release:publish")?)?;
+                    let tag = text("/tag_name").to_string();
+                    call.body.insert("tag_name".into(), tag.clone().into());
+                    self.wait = Wait::Tag;
+                    return tag_request(repo, &tag);
+                }
+            }
+            (What::Rest { call, .. }, Wait::Tag) => {
+                let tag = call.text("tag_name").unwrap_or_default();
+                if text("/ref").strip_prefix("refs/tags/") != Some(tag) {
+                    return Err(no_tag());
+                }
+            }
+            (
+                What::Graph {
+                    repo: Some(repo),
+                    variables,
+                    ..
+                },
+                Wait::Content(board),
+            ) => {
+                let needs = if is_pull { "pr:read" } else { "issue:read" };
+                self.forge.authorize(&repo.name, perm(needs)?)?;
+                variables.insert(
+                    "content".into(),
+                    node_id(v).ok_or_else(|| unread("the id of the issue"))?,
+                );
+                self.wait = Wait::BoardId;
+                return Ok(resolve(&board));
+            }
+            (What::Graph { variables, .. }, Wait::Pull) => {
+                variables.insert(
+                    "id".into(),
+                    node_id(v).ok_or_else(|| unread("the id of the pull request"))?,
+                );
+            }
+            (What::Graph { variables, .. }, Wait::BoardId) => {
+                let id = text("/data/owner/projectV2/id");
+                if id.is_empty() {
+                    let why = redactor.text(text("/errors/0/message"));
+                    return Err(Denied::new(
+                        "board_not_found",
+                        format!(
+                            "the forge does not show this board to the person's sign-in: {}",
+                            plain(&why)
+                        ),
+                    ));
+                }
+                variables.insert("project".into(), id.into());
+            }
+            _ => return Err(unread("anything that was asked")),
+        }
+        Ok(Step::Send(match &self.what {
+            What::Rest { call, .. } => main(call),
+            What::Graph { op, variables, .. } => graph(op.query, Value::Object(variables.clone())),
+        }))
+    }
+
+    fn answer(&self, r: Reply<'_>, redactor: &Redactor<'_>) -> Result<Answer, Denied> {
+        let mut out = Answer {
+            status: r.status,
+            content_type: "application/json",
+            body: Vec::new(),
+            next: None,
+        };
+        if r.body.is_empty() {
+            return Ok(out);
+        }
+        let Ok(mut v) = serde_json::from_slice::<Value>(r.body) else {
+            out.content_type = "text/plain; charset=utf-8";
+            out.body = redactor.text(&String::from_utf8_lossy(r.body)).into_bytes();
+            return Ok(out);
+        };
+        match &self.what {
+            What::Rest { call, repo } if (200..300).contains(&r.status) => {
+                if call.op.extra == Extra::IssueList
+                    && self.forge.authorize(&repo.name, perm("pr:read")?).is_err()
+                {
+                    let list = v.as_array_mut().ok_or_else(|| {
+                        Denied::new("forge_reply", "the forge's reply is no list")
+                    })?;
+                    list.retain(|i| i.get("pull_request").is_none_or(Value::is_null));
+                }
+                out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
+            }
+            // GraphQL says 200 to everything
+            What::Graph { .. }
+                if r.status == 200
+                    && v.get("errors")
+                        .and_then(Value::as_array)
+                        .is_some_and(|e| !e.is_empty()) =>
+            {
+                out.status = 422;
+            }
+            _ => {}
+        }
+        redactor.json(&mut v);
+        out.body = v.to_string().into_bytes();
+        Ok(out)
+    }
+
+    fn fetch(
+        &mut self,
+        location: Option<&str>,
+        from: Option<&Fetch>,
+        hops: u8,
+    ) -> Result<Step, Denied> {
+        let f = elsewhere(location.unwrap_or_default(), from).ok_or_else(|| {
+            Denied::new(
+                "redirect",
+                "the forge sends this request on to an address the gateway does not fetch",
+            )
+        })?;
+        self.wait = Wait::Fetched(f.clone(), hops);
+        Ok(Step::Fetch(f))
+    }
+
+    fn fetched(
+        &mut self,
+        r: Reply<'_>,
+        redactor: &Redactor<'_>,
+        from: &Fetch,
+        hops: u8,
+    ) -> Result<Step, Denied> {
+        match r.status {
+            300..=399 if hops < MAX_HOPS => self.fetch(r.location, Some(from), hops + 1),
+            300..=399 => Err(Denied::new("redirect", "the forge's answer is behind too many redirects")),
+            200..=299 => Ok(Step::Answer(Answer {
+                status: 200,
+                content_type: "text/plain; charset=utf-8",
+                body: redactor.text(&String::from_utf8_lossy(r.body)).into_bytes(),
+                next: None,
+            })),
+            s => Ok(Step::Answer(Answer {
+                status: if s == 404 || s == 410 { s } else { 502 },
+                content_type: "application/json",
+                body: json!({"message": format!("the host that keeps the answer ({}) says {s}", from.host)}).to_string().into_bytes(),
+                next: None,
+            })),
+        }
+    }
+}
+
+fn get(target: String) -> Step {
+    Step::Send(Request {
+        method: "GET",
+        target,
+        body: None,
+    })
+}
+
+fn graph(query: &str, variables: Value) -> Request {
+    Request {
+        method: "POST",
+        target: "/graphql".into(),
+        body: Some(graphql::body(query, variables)),
+    }
+}
+
+fn resolve(b: &Board) -> Step {
+    let q = if b.org {
+        graphql::RESOLVE_ORG
+    } else {
+        graphql::RESOLVE_USER
+    };
+    Step::Send(graph(q, json!({"login": b.owner, "number": b.number})))
+}
+
+fn main(call: &Call) -> Request {
+    let mut body = call.body.clone();
+    if call.op.extra == Extra::EditRelease {
+        // only kept for the check of the tag
+        body.remove("tag_name");
+    }
+    let body = (!call.op.body.is_empty()).then_some(Value::Object(body));
+    Request {
+        method: call.op.method,
+        target: call.target(),
+        body,
+    }
+}
+
+fn node_id(v: &Value) -> Option<Value> {
+    v.get("node_id")
+        .filter(|n| n.as_str().is_some_and(|s| !s.is_empty()))
+        .cloned()
+}
+
+fn no_tag() -> Denied {
+    Denied::new(
+        "no_tag",
+        "the forge does not have this tag, and would make it with the release: push the tag first",
+    )
+}
+
+fn tag_request(repo: &Repo, tag: &str) -> Result<Step, Denied> {
+    crate::push::check_ref(&format!("refs/tags/{tag}"))
+        .map_err(|e| bad(format!("{}: {e}", plain(tag))))?;
+    let path: Vec<String> = tag.split('/').map(escape).collect();
+    Ok(get(format!(
+        "/repos/{}/git/ref/tags/{}",
+        repo.name,
+        path.join("/")
+    )))
+}
+
+fn check_base(repo: &Repo, base: &str) -> Result<(), Denied> {
+    if repo.allows_base(base) {
+        return Ok(());
+    }
+    Err(Denied::new(
+        "base_not_allowed",
+        format!(
+            "{}: the approved rules let a pull request go only into {}",
+            plain(base),
+            repo.bases.join(", ")
+        ),
+    ))
+}
+
+fn check_merge(repo: &Repo, pull: &Value, number: &str) -> Result<(), Denied> {
+    let text = |p: &str| pull.pointer(p).and_then(Value::as_str).unwrap_or_default();
+    if pull
+        .get("number")
+        .and_then(Value::as_u64)
+        .map(|n| n.to_string())
+        .as_deref()
+        != Some(number)
+        || text("/base/ref").is_empty()
+    {
+        return Err(Denied::new(
+            "forge_reply",
+            "the forge's reply does not say what the pull request is",
+        ));
+    }
+    check_base(repo, text("/base/ref"))?;
+    // a deleted fork has no name, and no name is not this repository's
+    let own = text("/head/repo/full_name").eq_ignore_ascii_case(&repo.name)
+        && repo.allows_push(text("/head/ref"));
+    if own || repo.merge_any_head {
+        return Ok(());
+    }
+    Err(Denied::new(
+        "head_not_allowed",
+        format!(
+            "the pull request comes from {}, not from a branch of {} a push may write ({}); the approved rules let nobody merge others (merge_any_head)",
+            plain(text("/head/label")),
+            repo.name,
+            repo.push.join(", ")
+        ),
+    ))
+}
+
+/// All of these on one repository.
+fn all(forge: &Forge, repo: &str, needs: &[String]) -> Result<Arc<Repo>, Denied> {
+    let mut found: Option<Authorized> = None;
+    for n in needs {
+        found = Some(forge.authorize(repo, perm(n)?)?);
+    }
+    found
+        .map(|a| a.repo().clone())
+        .ok_or_else(|| bad("there is nothing to change"))
+}
+
+/// `issue:<action>` and `pr:<action>`: refused when neither is permitted, sure when both are.
+fn either(forge: &Forge, repo: &str, action: &str) -> Result<(Arc<Repo>, bool), Denied> {
+    both(
+        all(forge, repo, &[format!("issue:{action}")]),
+        all(forge, repo, &[format!("pr:{action}")]),
+    )
+}
+
+fn both(
+    issue: Result<Arc<Repo>, Denied>,
+    pull: Result<Arc<Repo>, Denied>,
+) -> Result<(Arc<Repo>, bool), Denied> {
+    match (issue, pull) {
+        (Ok(r), Ok(_)) => Ok((r, true)),
+        (Ok(r), Err(_)) | (Err(_), Ok(r)) => Ok((r, false)),
+        (Err(e), Err(_)) => Err(e),
+    }
+}
+
+/// What a call on an issue path needs once it is known what the number is.
+fn numbered_needs(call: &Call, pull: bool) -> Vec<String> {
+    let kind = if pull { "pr" } else { "issue" };
+    let mut out: Vec<String> = match call.op.needs {
+        Needs::Numbered(action) => vec![format!("{kind}:{action}")],
+        _ => call
+            .body
+            .keys()
+            .map(|k| {
+                format!(
+                    "{kind}:{}",
+                    match k.as_str() {
+                        "state" | "state_reason" => "close",
+                        "labels" => "label",
+                        "assignees" => "assign",
+                        "milestone" => "milestone",
+                        // who may open a pull request may word it; an issue's text is somebody's order
+                        _ if pull => "create",
+                        _ => "update",
+                    }
+                )
+            })
+            .collect(),
+    };
+    out.dedup();
+    out
+}
+
+/// Whether the rules permit a call, and whether that is certain before asking what a number is.
+fn permit(forge: &Forge, call: &Call) -> Result<(Arc<Repo>, bool), Denied> {
+    let needs = |list: Vec<&str>| {
+        all(
+            forge,
+            &call.repo,
+            &list.into_iter().map(str::to_string).collect::<Vec<_>>(),
+        )
+    };
+    let sure = |r: Arc<Repo>| (r, true);
+    match call.op.needs {
+        Needs::Any(list) => {
+            let mut last = None;
+            for n in list {
+                match needs(vec![n]) {
+                    Ok(r) => return Ok(sure(r)),
+                    Err(e) => last = last.or(Some(e)),
+                }
+            }
+            Err(last.unwrap_or_else(|| Denied::new("not_permitted", "nothing permits this")))
+        }
+        Needs::NewIssue => {
+            let more = [
+                ("labels", "issue:label"),
+                ("assignees", "issue:assign"),
+                ("milestone", "issue:milestone"),
+            ];
+            let more = more
+                .iter()
+                .filter(|(f, _)| call.body.contains_key(*f))
+                .map(|(_, p)| *p);
+            needs(std::iter::once("issue:create").chain(more).collect()).map(sure)
+        }
+        Needs::PrFields => {
+            let repo = needs(
+                call.body
+                    .keys()
+                    .map(|k| {
+                        if k == "state" {
+                            "pr:close"
+                        } else {
+                            "pr:create"
+                        }
+                    })
+                    .collect(),
+            )?;
+            if let Some(base) = call.text("base") {
+                check_base(&repo, base)?;
+            }
+            Ok(sure(repo))
+        }
+        Needs::Numbered(_) | Needs::IssueFields => both(
+            all(forge, &call.repo, &numbered_needs(call, false)),
+            all(forge, &call.repo, &numbered_needs(call, true)),
+        ),
+    }
+}
+
+/// What asks for the page after this one, from a `Link` header: `page` or `after`.
+///
+/// Only that is taken: the forge writes its links with other paths than it was asked with.
+/// A next page this cannot find its way to is an error, never the end of the list.
+fn next_page(link: Option<&str>) -> Result<Option<(&'static str, String)>, Denied> {
+    // by the brackets: an address may have commas in it
+    let links = link
+        .into_iter()
+        .flat_map(|l| l.split('<').skip(1))
+        .filter_map(|l| l.split_once('>'));
+    let Some((url, _)) = links
+        .into_iter()
+        .find(|(_, rel)| rel.contains("rel=\"next\""))
+    else {
+        return Ok(None);
+    };
+    let query = url.split_once('?').map_or("", |q| q.1);
+    let value = |name: &str| {
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+    };
+    // a mark says more than a number where there are both
+    let after = value("after")
+        .and_then(|a| unescape(a, true))
+        .filter(|a| !a.is_empty())
+        .map(|a| ("after", a));
+    let page = value("page")
+        .filter(|p| p.parse::<u64>().is_ok())
+        .map(|p| ("page", p.to_string()));
+    after.or(page).map(Some).ok_or_else(|| {
+        Denied::new(
+            "forge_reply",
+            "the forge has more of this list, and does not say where in a way the gateway reads",
+        )
+    })
+}
+
+/// Where a redirect goes, if that is an ordinary HTTPS address of a named host.
+fn elsewhere(location: &str, from: Option<&Fetch>) -> Option<Fetch> {
+    if location.len() > 16 * 1024 || !location.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
+        return None;
+    }
+    let location = location.split('#').next()?;
+    if location.starts_with('/') && !location.starts_with("//") {
+        return Some(Fetch {
+            host: from?.host.clone(),
+            target: location.into(),
+        });
+    }
+    let rest = location.strip_prefix("https://")?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (host, target) = rest.split_at(end);
+    let host = host
+        .strip_suffix(":443")
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    let label =
+        |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    // the last label of a name has a letter first; an address has none, however it is written
+    let named = host
+        .rsplit_once('.')
+        .is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_alphabetic()));
+    let ok = host.split('.').all(label) && named && host.len() <= 253;
+    let target = if target.starts_with('/') {
+        target.into()
+    } else {
+        format!("/{target}")
+    };
+    ok.then_some(Fetch { host, target })
+}
+
+/// The request that answers a push judge's [`Question`].
+pub fn ancestor_request(auth: &GitAuthorized, q: &Question) -> Request {
+    let target = format!(
+        "/repos/{}/compare/{}...{}?per_page=1",
+        auth.repo().name,
+        q.ancestor,
+        q.descendant
+    );
+    Request {
+        method: "GET",
+        target,
+        body: None,
+    }
+}
+
+/// And its answer. A commit the forge does not know is in no history it has.
+pub fn ancestor_answer(r: Reply<'_>) -> Result<bool, String> {
+    match r.status {
+        200 => {
+            let v: Value = serde_json::from_slice(r.body)
+                .map_err(|_| "its reply cannot be read".to_string())?;
+            match v.get("status").and_then(Value::as_str) {
+                Some("ahead" | "identical") => Ok(true),
+                Some("behind" | "diverged") => Ok(false),
+                _ => Err("its reply has no status".into()),
+            }
+        }
+        404 | 422 => Ok(false),
+        s => Err(format!("it answers {s}")),
+    }
+}
+
+/// The request for the kinds a push judge asks for ([`crate::push::Verdict::AskKinds`]).
+pub fn kinds_request(auth: &GitAuthorized, names: &[Oid]) -> Request {
+    // names are hex digits, so they are safe in the query
+    let each: String = names
+        .iter()
+        .enumerate()
+        .map(|(i, o)| format!(" o{i}: object(oid:\"{o}\"){{ __typename }}"))
+        .collect();
+    let query = format!(
+        "query($owner:String!,$name:String!){{ repository(owner:$owner,name:$name){{{each} }} }}"
+    );
+    let (owner, name) = auth.repo().name.split_once('/').unwrap_or_default();
+    graph(&query, json!({"owner": owner, "name": name}))
+}
+
+/// And its answer, for [`crate::push::PushJudge::answer_kinds`]: one for each of the `n` names.
+pub fn kinds_answer(r: Reply<'_>, n: usize) -> Result<Vec<Option<Kind>>, String> {
+    if r.status != 200 {
+        return Err(format!("it answers {}", r.status));
+    }
+    let v: Value =
+        serde_json::from_slice(r.body).map_err(|_| "its reply cannot be read".to_string())?;
+    let repo = v
+        .pointer("/data/repository")
+        .and_then(Value::as_object)
+        .ok_or("it does not show the repository")?;
+    let kind = |i| match repo.get(&format!("o{i}")) {
+        Some(Value::Null) => Ok(None),
+        Some(o) => match o.get("__typename").and_then(Value::as_str) {
+            Some("Commit") => Ok(Some(Kind::Commit)),
+            Some("Tree") => Ok(Some(Kind::Tree)),
+            Some("Blob") => Ok(Some(Kind::Blob)),
+            Some("Tag") => Ok(Some(Kind::Tag)),
+            _ => Err("it names a kind of object there is not".to_string()),
+        },
+        None => Err("its reply leaves out an object".to_string()),
+    };
+    (0..n).map(kind).collect()
+}
