@@ -374,6 +374,19 @@ def upstream_saw(name):
     return open(OUT + "/servers.log").read().count("http host=%s\n" % name)
 
 
+# a question of which the upstream's answer comes only after the rules changed
+apply("a", TWO[:-1] + ", late.example]")
+late = []
+asking = threading.Thread(target=lambda: late.append(probe("a", "dns", GW["a"], "late.example", "--timeout", "3")))
+asking.start()
+time.sleep(0.6)
+apply("a", TWO)
+asking.join()
+c("late, no longer allowed", late, [NX])
+apply("a", TWO[:-1] + ", late.example]")
+c("late, allowed again", dns("a", "late.example"), YES)
+apply("a", TWO)
+
 saw = [upstream_saw(n) for n in ("allowed.example", "later.example")]
 half = halves("allowed.example"), halves("later.example")
 time.sleep(0.3)
@@ -389,7 +402,7 @@ c("ends", ends, lambda g: g[0] == ECHO and refused(g[1]))
 c("closed at once", closed_line, 1)
 c("new", (dns("a", "x.wild.example"), dns("a", "later.example")), (YES, NX))
 c("no restart", api("GET", "/v1/status")[1]["started_unix"], pid0)
-c.done("still allowed: '%s'; no longer allowed: '%s', closed when the rules were applied; a request begun before and finished after: reaches the upstream only for the name still allowed; no restart" % ends)
+c.done("still allowed: '%s'; no longer allowed: '%s', closed when the rules were applied; a request begun before and finished after: reaches the upstream only for the name still allowed; a question answered upstream after its name was dropped: NXDOMAIN; no restart" % ends)
 
 # --- documents that are refused change nothing
 c = Checks("api.rules.invalid")
@@ -463,6 +476,13 @@ r = api("PUT", "/v1/tenants/b", wire("b"))
 c("start", (r[0], r[1].get("rules")), (201, False))
 c("closed again", (dns("b", "allowed.example"), tls("b", "allowed.example")), lambda g: g[0] == NX and refused(g[1]))
 c("rules", (apply("b", "allow_domains: [allowed.example]")[0], dns("b", "allowed.example")), (200, YES))
+# a start that fails (its interface has another MAC) leaves it stopped, and it can start later
+api("POST", "/v1/tenants/b/stop")
+subprocess.run(["ip", "-n", "gwt-b", "link", "set", "lan0", "address", "02:00:5e:10:02:99"], check=True)
+c("failed start", api("PUT", "/v1/tenants/b", wire("b"))[0], 500)
+c("still stopped", (tenants()["b"]["state"], ns_exists("b"), apply("b", OPEN)[0]), ("stopped", False, 409))
+subprocess.run(["ip", "-n", "gw-parked", "link", "set", "gx02005e100299", "address", "02:00:5e:10:02:01"], check=True)
+c("start after that", (api("PUT", "/v1/tenants/b", wire("b"))[0], dns("b", "allowed.example")), (201, NX))
 # at once, with questions in flight: the upstream never answers slow.example
 flood = subprocess.Popen(["ip", "netns", "exec", "zone-b", "python3", "-c",
                           "import socket,time\ns=socket.socket(2,2)\nq=bytes.fromhex('5a5a01000001000000000000')+b'\\x04slow\\x07example\\0\\0\\1\\0\\1'\n"
@@ -475,7 +495,7 @@ for _ in range(4):
 flood.kill()
 c("stop and start under load", codes, [200, 201] * 4)
 c("closed after that", dns("b", "allowed.example"), NX)
-c.done("b stopped: its connection '%s', DNS and TLS answer nothing, rules are refused (409); a's connection '%s'. Created again: closed until rules are applied" % (ends[1], ends[0]))
+c.done("b stopped: its connection '%s', DNS and TLS answer nothing, rules are refused (409); a's connection '%s'. Created again: closed until rules are applied; a start that fails leaves it stopped" % (ends[1], ends[0]))
 
 # --- delete, alone and against an apply
 c = Checks("api.tenant.delete")

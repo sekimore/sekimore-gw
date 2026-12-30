@@ -153,11 +153,25 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
         ts.insert(name.to_string(), TenantState::Starting(t.clone()));
         before
     };
-    let up = match state.refresh_shared() {
-        Ok(()) => serve::bring_up(state, &t).await,
-        Err(e) => Err(e),
+    let restore = || {
+        let mut ts = state.lock_tenants();
+        match &before {
+            Some(b) => ts.insert(name.to_string(), b.clone()),
+            None => ts.remove(name),
+        };
     };
-    match up {
+    // it runs `ip`
+    let st = state.clone();
+    let fresh = tokio::task::spawn_blocking(move || st.refresh_shared())
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    if let Err(e) = fresh {
+        // nothing was touched yet
+        restore();
+        warning!("tenant {name} not created: {e}");
+        return refuse(500, format!("tenant {name}: {e}"));
+    }
+    match serve::bring_up(state, &t).await {
         Ok(rt) => {
             state
                 .lock_tenants()
@@ -170,11 +184,7 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
             if let Err(e) = serve::tear_down(t).await {
                 why = format!("{why}; cleaning up: {e}");
             }
-            let mut ts = state.lock_tenants();
-            match before {
-                Some(b) => ts.insert(name.to_string(), b),
-                None => ts.remove(name),
-            };
+            restore();
             warning!("tenant {name} not created: {why}");
             refuse(500, format!("tenant {name}: {why}"))
         }
