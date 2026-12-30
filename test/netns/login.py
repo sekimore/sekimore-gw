@@ -148,10 +148,10 @@ l = Login([pending, {"access_token": TOKEN, "scope": "repo,project"}])
 first = l.line()
 c("the page", (l.code, first), (200, {"event": "device", "name": "github", "host": "read.example", "client_id": "test-id", "scopes": ["repo", "project", "security_events"],
                                       "url": "https://read.example/login/device", "code": "ABCD-1234", "expires_secs": 900}))
-c("a second one for the name", api("POST", "/v1/logins", {"name": "github", "host": "read.example", "client_id": "x", "scopes": ["repo"]})[0], 409)
 last = l.line()
 c("the token", (base64.b64decode(last.pop("value_base64", "")).decode(), last),
-  (TOKEN, {"event": "value", "name": "github", "host": "read.example", "login": "me", "note": None, "scopes": ["repo", "project"], "missing_scopes": []}))
+  (TOKEN, {"event": "value", "name": "github", "host": "read.example", "scopes": ["repo", "project"], "missing_scopes": [], "extra_scopes": []}))
+c("whose it is", l.line(), {"event": "who", "login": "me", "note": None})
 c("then nothing", l.line(), None)
 at = [t for t, path, *_ in saw() if path == "/login/oauth/access_token"]
 c("asked every 5 s", [round(b - a) for a, b in zip([saw()[0][0]] + at, at)], [5, 5])
@@ -160,7 +160,7 @@ try:
     c("nothing on the stream of events", events.recv(65536), b"")
 except TimeoutError:
     pass
-c.done("the page and the code, then the token with whose it is and its scopes, on the connection that asked; asked every 5 seconds though the forge said 1; a second sign-in for the name: 409; nothing of it on the stream of events")
+c.done("the page and the code, then the token with its scopes, then whose it is, on the connection that asked; asked every 5 seconds though the forge said 1; nothing of it on the stream of events")
 
 # --- login.fails
 c = Checks("login.fails")
@@ -174,14 +174,15 @@ for what, polls, over, why in [
     line = l.line()
     c(what, (line["event"], why in line["why"], l.line()), ("failed", True, None))
     got.append(what)
-for what, polls, why in [("refused", [{"error": "access_denied"}], "you refused it"), ("too late", [{"error": "expired_token"}], "not typed in time")]:
+for what, polls, why in [("refused", [{"error": "access_denied"}], "you refused it"), ("too late", [{"error": "expired_token"}], "not typed in time"),
+                         ("the answer with the token was lost", [{"error": "incorrect_device_code"}], "An unused token may be left"), ("a GitHub App", [{"access_token": TOKEN, "expires_in": 28800}], "one of a GitHub App")]:
     l = Login(polls)
     l.line()
     line = l.line()
     c(what, (line["event"], why in line["why"]), ("failed", True))
 r = api("POST", "/v1/logins", {"name": "github", "host": "ghes.example", "client_id": "", "scopes": ["repo"]})
 c("a server without a client ID", (r[0], "an administrator of that server registers an OAuth app" in r[1]["error"]), (422, True))
-c.done("unknown app, device flow off, a page of another host, no such host, refused, too late: one line with the reason; without a client ID: 422 and what an administrator has to do")
+c.done("unknown app, device flow off, a page of another host, no such host, refused, too late, a token that was lost, one that ends after hours: one line with the reason; without a client ID: 422 and what an administrator has to do")
 
 # --- login.gone: the person stops it
 c = Checks("login.gone")
@@ -195,12 +196,23 @@ l = Login([{"error": "access_denied"}])
 c("the name is free", (l.code, l.line()["event"]), (200, "device"))
 l.close()
 time.sleep(0.5)
+old = Login([pending])  # its client says nothing any more, and nobody notices
+old.line()
+new = Login([pending])
+c("started again", (new.code, new.line()["event"]), (200, "device"))
+said = old.line()
+c("the old one ends", (said["event"], "another sign-in for github" in said["why"], old.line()), ("failed", True, None))
+t = time.time()
+said = [new.line(), new.line()]
+c("a sign of life", (said, 28 < time.time() - t < 33), ([{"event": "alive"}] * 2, True))
+new.close()
+time.sleep(0.5)
 many = [Login(name="n%d" % i) for i in range(9)]
 c("nine at once", [m.code for m in many], [200] * 8 + [429])
 c("the API meanwhile", api("GET", "/v1/status")[0], 200)
 for m in many:
     m.close()
-c.done("the connection closed before the code was typed: the forge is not asked again, and the name is free; a ninth sign-in at once: 429")
+c.done("the connection closed before the code was typed: the forge is not asked again; started again under the same name: the old one ends at once, the new one goes on; a line every 15 seconds; a ninth sign-in at once: 429")
 
 # --- login.secret
 c = Checks("login.secret")

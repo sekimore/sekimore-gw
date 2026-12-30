@@ -460,12 +460,15 @@ POST /v1/logins
 {"name": "github", "host": "github.com", "client_id": "…", "scopes": ["repo", "project", "security_events"]}
 
 {"event":"device","url":"https://github.com/login/device","code":"ABCD-1234","scopes":[…],"expires_secs":900,…}
-{"event":"value","value_base64":"…","login":"octocat","scopes":[…],"missing_scopes":[],"note":null,…}
+{"event":"alive"}
+{"event":"value","value_base64":"…","scopes":[…],"missing_scopes":[],"extra_scopes":[],…}
+{"event":"who","login":"octocat","note":null}
 ```
 
 - The answer is on this connection only. Close it to stop: then the token, if there was one, is gone.
-- Instead of `value`: `{"event":"failed","why":"…"}`. One sign-in at a time for each `name` (409), and
-  8 in all (429).
+- Instead of `value`: `{"event":"failed","why":"…"}`. `alive` comes every 15 seconds; skip events you do not know.
+- One sign-in at a time for each `name`: a new one ends the old one. 8 in all (429).
+- Make sure that a token can be stored before you start: nobody else has it once it is issued.
 - Show the person `scopes` and `client_id` before they open the page. They come from the person's own
   settings; a project's `config.yml` cannot set them.
 - Tell them too what the token can do by itself: with these scopes it reaches every repository and project

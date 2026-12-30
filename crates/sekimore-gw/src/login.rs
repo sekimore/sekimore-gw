@@ -2,7 +2,7 @@
 //!
 //! A person starts it on the host (`POST /v1/logins`), and the answer goes on that connection, one
 //! JSON object per line: `device` with the page to open and the code to type there, and then
-//! `value` or `failed`. So only who started it sees the code and gets the token. Nothing a zone
+//! `value` and `who`, or `failed`; `alive` in between. So only who started it sees the code and gets the token. Nothing a zone
 //! sends starts one or shows in one. When the connection ends the flow does, and the token, if
 //! there was one already, is gone. The gateway keeps none: it asks for it by name like for any
 //! other secret (`events`).
@@ -10,10 +10,11 @@
 //! Which app signs in and what it asks for comes with the request, from the settings of the person
 //! on the host. It is not in the rules of a project.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use zeroize::Zeroizing;
 
@@ -54,6 +56,8 @@ const MAX_ANSWER: usize = 1 << 20;
 /// Sign-ins under way at once. They are not among the clients the API counts.
 const MAX_LOGINS: usize = 8;
 const WRITE_TIME: Duration = Duration::from_secs(10);
+/// A client that went away unnoticed is noticed when something is written.
+const ALIVE: Duration = Duration::from_secs(15);
 
 /// The body of the request.
 #[derive(Debug, Deserialize)]
@@ -67,20 +71,27 @@ pub struct Login {
     scopes: Vec<String>,
 }
 
-/// The names being signed in for.
+/// The names being signed in for. What is sent there ends that sign-in; it is also what tells it
+/// from the next one of its name.
 #[derive(Default)]
-pub struct Logins(Mutex<BTreeSet<String>>);
+pub struct Logins(Mutex<BTreeMap<String, oneshot::Sender<()>>>);
 
 /// One at a time for each name.
 pub struct Turn {
     all: Arc<Logins>,
-    pub login: Login,
+    login: Login,
+    /// Another one for the name was started
+    replaced: oneshot::Receiver<()>,
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut g = self.all.0.lock().unwrap_or_else(|p| p.into_inner());
-        g.remove(&self.login.name);
+        // closed: its receiver is another turn's, or gone
+        self.replaced.close();
+        if g.get(&self.login.name).is_some_and(|t| t.is_closed()) {
+            g.remove(&self.login.name);
+        }
     }
 }
 
@@ -121,17 +132,19 @@ impl Logins {
             return refuse(422, "scopes: 1 to 16 names of scopes".into());
         }
         let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if g.contains(&l.name) {
-            return refuse(409, format!("a sign-in for {} is under way", l.name));
-        }
-        if g.len() >= MAX_LOGINS {
+        if !g.contains_key(&l.name) && g.len() >= MAX_LOGINS {
             return refuse(429, format!("{MAX_LOGINS} sign-ins are under way"));
         }
-        g.insert(l.name.clone());
+        let (tell, replaced) = oneshot::channel();
+        // the person started again: the client of the old one may be gone without a sign
+        if let Some(old) = g.insert(l.name.clone(), tell) {
+            let _ = old.send(());
+        }
         drop(g);
         Ok(Turn {
             all: self.clone(),
             login: l,
+            replaced,
         })
     }
 }
@@ -223,6 +236,7 @@ struct Said {
     device_code: Zeroizing<String>,
     user_code: String,
     verification_uri: String,
+    /// Of the code; with a token, of that
     expires_in: u64,
     interval: u64,
     access_token: Option<Zeroizing<String>>,
@@ -268,15 +282,18 @@ fn check_page(l: &Login, said: &Said) -> Result<(), String> {
     Ok(())
 }
 
-/// The scopes asked for that the token does not have. The forge leaves out what another one has in
-/// it.
-fn missing(asked: &[String], granted: &[String]) -> Vec<String> {
+/// What of `these` is not in `those`. A forge leaves out a scope that is a part of another one.
+fn not_in(these: &[String], those: &[String]) -> Vec<String> {
     let has = |s: &String| {
-        granted.contains(s)
-            || (s == "security_events" || s.starts_with("repo:") || s == "public_repo")
-                && granted.iter().any(|g| g == "repo")
+        let whole = match s.as_str() {
+            "repo:status" | "repo_deployment" | "public_repo" | "repo:invite"
+            | "security_events" => "repo",
+            "read:project" => "project",
+            _ => s,
+        };
+        those.iter().any(|t| t == s || t == whole)
     };
-    asked.iter().filter(|s| !has(s)).cloned().collect()
+    these.iter().filter(|s| !has(s)).cloned().collect()
 }
 
 fn refused(l: &Login, status: u16, error: &str) -> String {
@@ -291,6 +308,10 @@ fn refused(l: &Login, status: u16, error: &str) -> String {
         ),
         ("access_denied", _) => "you refused it on the page, or the server did".into(),
         ("expired_token", _) => "the code was not typed in time: sign in again".into(),
+        // also when the answer with the token was lost on its way
+        ("incorrect_device_code", _) => format!(
+            "{host} does not know this code any more: sign in again. An unused token may be left: see the applications in your settings on {host}"
+        ),
         ("", _) => format!("{host} answered {status}, and nothing that belongs to a sign-in"),
         (e, _) if is(e, 64, b"_") => format!("{host} said {e}"),
         _ => format!("{host} answered with an error"),
@@ -377,6 +398,12 @@ async fn sign_in(
         };
         failed = 0;
         match (said.error.as_str(), said.access_token) {
+            ("", Some(_)) if said.expires_in > 0 => {
+                return Err(format!(
+                    "the client ID {} on {} is one of a GitHub App, whose tokens end after some hours: use that of an OAuth app",
+                    l.client_id, l.host
+                ));
+            }
             ("", Some(mut t)) => {
                 let value = Secret::new(std::mem::take(&mut *t).into_bytes());
                 let value =
@@ -419,70 +446,24 @@ async fn who(forge: &dyn Forge, l: &Login, value: &Secret) -> Result<String, Str
     }
 }
 
+/// How far a sign-in came.
+const NO_TOKEN: u8 = 0;
+const TOKEN: u8 = 1;
+const HANDED_OVER: u8 = 2;
+
 /// Signs in and tells the client, until that is done or the client is gone.
-pub async fn run(turn: Turn, shared: &Shared, records: &Records, s: impl AsyncRead + AsyncWrite) {
-    let (mut r, w) = tokio::io::split(s);
+pub async fn run(
+    mut turn: Turn,
+    shared: &Shared,
+    records: &Records,
+    s: impl AsyncRead + AsyncWrite,
+) {
+    let done = tell(&mut turn, shared, s).await;
     let l = &turn.login;
-    let w = tokio::sync::Mutex::new(w);
-    let say = async |text: Zeroizing<String>| -> Result<(), String> {
-        let mut w = w.lock().await;
-        let gone = "who asked is gone".to_string();
-        match timeout(WRITE_TIME, w.write_all(text.as_bytes())).await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(gone),
-        }
-    };
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-    let flow = async {
-        say(Zeroizing::new(head.into())).await?;
-        let show = async |v: Value| say(Zeroizing::new(format!("{v}\n"))).await;
-        let (value, granted) = match sign_in(shared, l, show).await {
-            Ok(v) => v,
-            Err(why) => {
-                say(Zeroizing::new(format!(
-                    "{}\n",
-                    json!({"event": "failed", "why": why})
-                )))
-                .await?;
-                return Err(why);
-            }
-        };
-        let (login, note) = match who(shared, l, &value).await {
-            Ok(l) => (Some(l), None),
-            Err(why) => (None, Some(why)),
-        };
-        // the value is not in a `Value`, whose parts are nobody's to overwrite
-        let rest = json!({
-            "name": l.name,
-            "host": l.host,
-            "login": login,
-            "note": note,
-            "scopes": granted,
-            "missing_scopes": missing(&l.scopes, &granted),
-        });
-        let encoded = Zeroizing::new(STANDARD.encode(value.bytes()));
-        let rest = rest.to_string();
-        let line = format!(
-            "{{\"event\":\"value\",\"value_base64\":\"{}\",{}\n",
-            encoded.as_str(),
-            rest.get(1..).unwrap_or_default()
-        );
-        say(Zeroizing::new(line)).await?;
-        Ok(login)
-    };
-    let gone = async {
-        let mut sink = [0u8; 256];
-        while matches!(r.read(&mut sink).await, Ok(n) if n > 0) {}
-    };
-    let done = tokio::select! {
-        d = flow => d,
-        () = gone => Err("who asked is gone".into()),
-    };
     let (what, detail) = match &done {
-        Ok(login) => ("signed in", login.clone()),
-        Err(why) => ("not signed in", Some(why.clone())),
+        Ok(login) => ("signed in", login.clone().unwrap_or_default()),
+        Err(why) => ("not signed in", why.clone()),
     };
-    let detail = detail.unwrap_or_default();
     info!("login name={} host={}: {what} {detail}", l.name, l.host);
     let kind = if done.is_ok() {
         Kind::Done
@@ -492,7 +473,100 @@ pub async fn run(turn: Turn, shared: &Shared, records: &Records, s: impl AsyncRe
     records.manage().push(kind, "login", || {
         json!({"name": l.name, "host": l.host, "client_id": l.client_id, "scopes": l.scopes, "result": what, "detail": detail})
     });
+}
+
+/// Whose token the client got, if that is known; or why it got none.
+async fn tell(
+    turn: &mut Turn,
+    forge: &dyn Forge,
+    s: impl AsyncRead + AsyncWrite,
+) -> Result<Option<String>, String> {
+    let (mut r, w) = tokio::io::split(s);
+    let l = &turn.login;
+    let w = tokio::sync::Mutex::new(w);
+    let say = async |text: Zeroizing<String>| -> Result<(), String> {
+        let mut w = w.lock().await;
+        match timeout(WRITE_TIME, w.write_all(text.as_bytes())).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err("who asked is gone".into()),
+        }
+    };
+    let line = async |v: Value| say(Zeroizing::new(format!("{v}\n"))).await;
+    let at = AtomicU8::new(NO_TOKEN);
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    let flow = async {
+        say(Zeroizing::new(head.into())).await?;
+        let show = async |v: Value| say(Zeroizing::new(format!("{v}\n"))).await;
+        let (value, granted) = match sign_in(forge, l, show).await {
+            Ok(v) => v,
+            Err(why) => {
+                line(json!({"event": "failed", "why": why})).await?;
+                return Err(why);
+            }
+        };
+        at.store(TOKEN, Ordering::Relaxed);
+        let rest = json!({
+            "name": l.name,
+            "host": l.host,
+            "scopes": granted,
+            "missing_scopes": not_in(&l.scopes, &granted),
+            "extra_scopes": not_in(&granted, &l.scopes),
+        });
+        // the value is not in a `Value`, whose parts are nobody's to overwrite
+        let encoded = Zeroizing::new(STANDARD.encode(value.bytes()));
+        let rest = rest.to_string();
+        let text = format!(
+            "{{\"event\":\"value\",\"value_base64\":\"{}\",{}\n",
+            encoded.as_str(),
+            rest.get(1..).unwrap_or_default()
+        );
+        // before anything else is asked: nobody else has it
+        say(Zeroizing::new(text)).await?;
+        at.store(HANDED_OVER, Ordering::Relaxed);
+        let (login, note) = match who(forge, l, &value).await {
+            Ok(l) => (Some(l), None),
+            Err(why) => (None, Some(why)),
+        };
+        let _ = line(json!({"event": "who", "login": login, "note": note})).await;
+        Ok(login)
+    };
+    let gone = async {
+        let mut sink = [0u8; 256];
+        while matches!(r.read(&mut sink).await, Ok(n) if n > 0) {}
+    };
+    let alive = async {
+        loop {
+            sleep(ALIVE).await;
+            if let Err(gone) = line(json!({"event": "alive"})).await {
+                return gone;
+            }
+        }
+    };
+    let done = tokio::select! {
+        d = flow => d,
+        () = gone => Err("who asked is gone".into()),
+        why = alive => Err(why),
+        _ = &mut turn.replaced => {
+            let why = format!("another sign-in for {} was started", l.name);
+            Err(why)
+        }
+    };
+    let done = match (done, at.into_inner()) {
+        // only whose it is was not said any more
+        (Err(_), HANDED_OVER) => Ok(None),
+        (Err(why), TOKEN) => Err(format!(
+            "{why}; {} had issued a token, which could not be handed over: revoke it there",
+            l.host
+        )),
+        (d, _) => d,
+    };
+    if let Err(why) = &done
+        && turn.replaced.is_terminated()
+    {
+        let _ = line(json!({"event": "failed", "why": why})).await;
+    }
     let _ = w.into_inner().shutdown().await;
+    done
 }
 
 #[cfg(test)]
@@ -500,6 +574,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::collections::VecDeque;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     /// Answers in order; keeps when it was asked what.
     struct Fake {
@@ -645,6 +720,22 @@ mod tests {
                 0,
             ),
             (vec![Err("connect: refused".into())], "connect: refused", 0),
+            (
+                vec![Ok((200, device())), err("incorrect_device_code")],
+                "An unused token may be left",
+                1,
+            ),
+            (
+                vec![
+                    Ok((200, device())),
+                    Ok((
+                        200,
+                        json!({"access_token": "ghu_0123456789", "expires_in": 28800}),
+                    )),
+                ],
+                "one of a GitHub App",
+                1,
+            ),
         ] {
             let (r, s) = run_with(&Fake::new(answers)).await;
             let e = r.unwrap_err();
@@ -739,23 +830,79 @@ mod tests {
         ] {
             assert_eq!(code(&body(k, v.clone())), want, "{k} {v}");
         }
-        let first = all
-            .begin(&body("name", json!("github")))
-            .unwrap_or_else(|_| panic!());
-        assert_eq!(code(&body("name", json!("github"))), 409);
-        assert_eq!(code(&body("name", json!("other"))), 200);
+        let begin = |name: &str| {
+            let t = all.begin(&body("name", json!(name)));
+            t.unwrap_or_else(|_| panic!())
+        };
+        let mut first = begin("github");
+        assert!(first.replaced.try_recv().is_err());
+        let mut second = begin("github");
+        assert!(first.replaced.try_recv().is_ok());
+        // the end of the old one is not that of the new one
         drop(first);
-        assert_eq!(code(&body("name", json!("github"))), 200);
+        assert!(second.replaced.try_recv().is_err());
+        assert_eq!(all.0.lock().unwrap().len(), 1);
+        let others: Vec<_> = (1..MAX_LOGINS).map(|i| begin(&format!("n{i}"))).collect();
+        assert_eq!(code(&body("name", json!("other"))), 429);
+        drop(begin("github"));
+        drop(second);
+        assert_eq!(code(&body("name", json!("other"))), 200);
+        drop(others);
+        assert!(all.0.lock().unwrap().is_empty());
+    }
+
+    /// Lines until the end; the client goes away after `leave` of them.
+    async fn told(f: &Fake, leave: usize) -> (Result<Option<String>, String>, Vec<Value>) {
+        let body = json!({"name": "github", "host": "forge.example", "client_id": "test-id", "scopes": ["repo"]});
+        let all = Arc::new(Logins::default());
+        let mut turn = all
+            .begin(body.to_string().as_bytes())
+            .unwrap_or_else(|_| panic!());
+        let (mine, theirs) = tokio::io::duplex(1 << 16);
+        let client = async {
+            let mut lines = BufReader::new(mine).lines();
+            let mut got = Vec::new();
+            while got.len() < leave
+                && let Ok(Some(l)) = lines.next_line().await
+            {
+                got.extend(serde_json::from_str::<Value>(&l).ok());
+            }
+            got
+        };
+        tokio::join!(tell(&mut turn, f, theirs), client)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_token_comes_before_whose_it_is() {
+        let token = json!({"access_token": "gho_0123456789", "scope": "repo,gist"});
+        let flow = || {
+            let mut a = vec![Ok((200, device()))];
+            a.extend((0..3).map(|_| err("authorization_pending")));
+            a.push(Ok((200, token.clone())));
+            a
+        };
+        let mut a = flow();
+        a.push(Err("api: timed out".into()));
+        let (done, lines) = told(&Fake::new(a), 99).await;
+        assert_eq!(done, Ok(None));
+        let events: Vec<_> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
+        assert_eq!(events, ["device", "alive", "value", "who"]);
+        assert_eq!(lines[2]["extra_scopes"], json!(["gist"]));
+        assert_eq!(lines[3]["note"], "api: timed out");
+        // gone while the person looks at the page
+        let (done, _) = told(&Fake::new(flow()), 1).await;
+        assert_eq!(done.unwrap_err(), "who asked is gone");
     }
 
     #[test]
-    fn missing_scopes_are_those_nothing_has() {
+    fn scopes_that_are_a_part_of_others() {
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let asked = s(&["repo", "project", "security_events"]);
-        assert!(missing(&asked, &s(&["repo", "project"])).is_empty());
+        let asked = s(&["repo", "project", "security_events", "repo_deployment"]);
+        assert!(not_in(&asked, &s(&["repo", "project"])).is_empty());
         assert_eq!(
-            missing(&asked, &s(&["project"])),
-            ["repo", "security_events"]
+            not_in(&asked, &s(&["project"])),
+            ["repo", "security_events", "repo_deployment"]
         );
+        assert_eq!(not_in(&s(&["repo", "gist"]), &asked), ["gist"]);
     }
 }
