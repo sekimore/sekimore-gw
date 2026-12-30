@@ -421,7 +421,11 @@ mod tests {
             f
         };
         let found = || find("ssh-keygen", own.as_os_str(), &layer);
-        assert_eq!(found(), Path::new("ssh-keygen"), "neither: what is missing has this name");
+        assert_eq!(
+            found(),
+            Path::new("ssh-keygen"),
+            "neither: what is missing has this name"
+        );
         let brought = make(&layer, 0o755);
         assert_eq!(found(), brought);
         make(&own, 0o644);
