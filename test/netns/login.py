@@ -136,6 +136,14 @@ log0 = os.path.getsize(LOG)
 config("managed")
 gw = start()
 
+
+def manage():
+    """What the list of streams says of gateway/manage."""
+    return next(s for s in api("GET", "/v1/records")[1]["streams"] if s["source"] == "gateway" and s["stream"] == "manage")
+
+
+seq0 = manage()["newest"]
+
 # --- login.flow
 c = Checks("login.flow")
 events = socket.socket(socket.AF_UNIX)
@@ -217,15 +225,23 @@ c.done("the connection closed before the code was typed: the forge is not asked 
 # --- login.secret
 c = Checks("login.secret")
 
+
 def recorded():
-    rows = api("GET", "/v1/records/gateway/manage?limit=1000")[1]["records"]
-    return len([r for r in rows if "login" in json.dumps(r)])
+    """The records of sign-ins since the start above: the rows before this file leave more than one page."""
+    out, after = [], seq0
+    while after is not None:
+        p = api("GET", "/v1/records/gateway/manage?limit=1000&after=%d" % after)[1]
+        out += [r for r in p["records"] if r["event"] == "login"]
+        after = p["next"]
+    return len(out)
 
 
 end = time.time() + 15
 while recorded() < 8 and time.time() < end:
     time.sleep(0.2)
-c("recorded", recorded(), lambda n: n >= 8)
+recorded_n = recorded()
+c("recorded", recorded_n, lambda n: n >= 8)
+c("none lost", manage()["lost"], 0)
 gw.send_signal(signal.SIGTERM)
 gw.wait(15)
 hits = sh("grep", "-rlF", "-e", TOKEN, "-e", b64(TOKEN), "-e", "ABCD-1234", "-e", "dc-1", "/var/lib/sekimore-gw", "/run/sekimore-gw").stdout.split()
@@ -240,6 +256,6 @@ gw = start()
 c("mode standalone", api("POST", "/v1/logins", {"name": "github", "host": "read.example", "client_id": "x", "scopes": ["repo"]})[0], 409)
 gw.kill()
 gw.wait()
-c.done("log and records say that and as whom, never the token or the code; mode standalone: 409")
+c.done("log and records (%d of sign-ins, after number %d) say that and as whom, never the token or the code; mode standalone: 409" % (recorded_n, seq0))
 web.kill()
 done()
