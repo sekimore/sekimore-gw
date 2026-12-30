@@ -546,6 +546,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "ring",
  "sekimore-gw-approval",
  "sekimore-gw-config",
  "sekimore-gw-core",
@@ -554,6 +555,7 @@ dependencies = [
  "sekimore-gw-handler",
  "sekimore-gw-net",
  "sekimore-gw-records",
+ "sekimore-gw-signing",
  "serde",
  "serde_json",
  "tokio",
@@ -576,6 +578,7 @@ dependencies = [
  "sekimore-gw-approval",
  "sekimore-gw-core",
  "sekimore-gw-forge",
+ "sekimore-gw-signing",
  "serde",
  "serde_yaml_ng",
 ]
@@ -668,6 +671,23 @@ version = "0.5.0-dev"
 dependencies = [
  "base64",
  "ring",
+]
+
+[[package]]
+name = "sekimore-gw-zone-client"
+version = "0.5.0-dev"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "sekimore-gw-dns",
+ "sekimore-gw-egress",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

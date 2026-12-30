@@ -8,12 +8,10 @@ use http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, LINK, LOCATION, RETRY
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use sekimore_gw_forge::Denied;
 use sekimore_gw_forge::api::{self as forge, Exchange, Redactor, Reply, Step, size};
-use sekimore_gw_forge::permission::Permission;
-use sekimore_gw_forge::relay::Relay;
-use sekimore_gw_forge::rules::{Mode, Signing};
 use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
+use crate::describe::{self, PROTOCOL, PROTOCOL_HEADER, Path};
 use crate::stream::kept;
 use crate::{Ask, Unread, collect, request, response, sign_in, status, status_of};
 
@@ -32,7 +30,6 @@ const START: usize = 2 << 20;
 const MAX_REQUEST: usize = 24 << 20;
 /// For all steps of one call.
 const MAX_TIME: Duration = Duration::from_secs(120);
-const OWN: &str = "/sekimore/v1/operations";
 const JSON: &str = "application/json";
 
 /// The body tells a program what was wrong as the forge's own errors do.
@@ -110,26 +107,50 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
     held.grow(base).map_err(denied)?;
     let (method, path) = (head.method.as_str(), head.uri.path());
     let rules = &ask.relay.forge;
-    let started = if path == OWN && head.method == Method::GET {
-        // the same for everybody, and small
-        let all: Vec<Value> = forge::operations().iter().map(describe).collect();
-        let body = json!({"operations": all, "rules": rules_of(&ask.relay)}).to_string();
-        return Ok(answer("operations", StatusCode::OK, JSON, body.into()));
-    } else if let Some(name) = path.strip_prefix(OWN).and_then(|p| p.strip_prefix('/')) {
-        if head.method != Method::POST {
-            return Err(no(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "bad_request",
-                "an operation is a POST",
-            ));
+    let own = Path::read(path);
+    if own.is_some() {
+        let named = head.headers.get_all(PROTOCOL_HEADER).iter().next();
+        let named = named.map(|v| v.to_str().unwrap_or_default());
+        if !describe::speaks(named) {
+            // what the zone wrote is shown only where it is a list of versions
+            let is_list = |n: &&str| {
+                (1..=40).contains(&n.len())
+                    && n.bytes().all(|b| b.is_ascii_digit() || b", ".contains(&b))
+            };
+            let named = match named.filter(is_list) {
+                Some(n) => format!("version {n}"),
+                None => "another one".into(),
+            };
+            let why = format!(
+                "the gateway speaks version {PROTOCOL} of its protocol with the zone, and this container {named}. Its files are from another version of the gateway: sending this again does not help. Ask the person to start the container anew, or to update the gateway"
+            );
+            return Err(no(StatusCode::BAD_REQUEST, "protocol", &why));
         }
-        let (rules, name) = (rules.clone(), name.to_string());
-        let read = move || {
-            let fields: Map<String, Value> = serde_json::from_slice(&body).ok()?;
-            Some(Exchange::named(&rules, &name, &fields))
+        let (want, what) = match own {
+            Some(Path::Call(_)) => (Method::POST, "an operation is a POST"),
+            _ => (Method::GET, "a list is read with GET"),
         };
+        if head.method != want {
+            let s = StatusCode::METHOD_NOT_ALLOWED;
+            return Err(no(s, "bad_request", what));
+        }
+    }
+    let started = if let Some(own) = own {
+        let name = match own {
+            Path::Call(name) => name.to_string(),
+            Path::Services => {
+                let all = describe::services().to_string();
+                return Ok(answer("services", StatusCode::OK, JSON, all.into()));
+            }
+            Path::Operations => {
+                let all = describe::operations(&ask.relay).to_string();
+                return Ok(answer("operations", StatusCode::OK, JSON, all.into()));
+            }
+        };
+        let rules = rules.clone();
+        let read = move || Ok(Exchange::named(&rules, &name, &describe::args(&body)?));
         let read = room.work(0, read).await.map_err(denied)?;
-        read.ok_or_else(|| bad("it is not a JSON object".into()))?
+        read.map_err(bad)?
     } else {
         let target = head.uri.path_and_query().map_or("/", |p| p.as_str());
         let (rules, method, target) = (rules.clone(), method.to_string(), target.to_string());
@@ -182,7 +203,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
                     let link = HeaderValue::from_str(&link).map_err(|_| {
                         no(
                             StatusCode::BAD_GATEWAY,
-                            "forge_reply",
+                            "upstream_reply",
                             "the next page has no address",
                         )
                     })?;
@@ -206,7 +227,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
             let why = format!(
                 "the forge's reply cannot be read: {why}. A list can be had in parts (per_page, first)"
             );
-            lost(writing, no(StatusCode::BAD_GATEWAY, "forge_reply", &why))
+            lost(writing, no(StatusCode::BAD_GATEWAY, "upstream_reply", &why))
         })?;
         let cost = match is_log {
             true => COPIES * body.len(),
@@ -244,47 +265,6 @@ fn retry_after<'a>(header: &impl Fn(HeaderName) -> Option<&'a str>) -> Option<u6
     let at = number(HeaderName::from_static("x-ratelimit-reset"))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     Some(at.saturating_sub(now.as_secs()))
-}
-
-/// What the zone may do, as refusals would tell it one by one. No key and no secret's name.
-fn rules_of(relay: &Relay) -> Value {
-    let names =
-        |p: &mut dyn Iterator<Item = Permission>| -> Vec<&str> { p.map(|p| p.as_str()).collect() };
-    let repos: Vec<Value> = relay
-        .forge
-        .repos()
-        .iter()
-        .map(|r| {
-            json!({
-                "name": r.name,
-                "mode": if r.mode == Mode::ReadWrite { "read-write" } else { "read-only" },
-                "push": r.push, "tags": r.tags, "bases": r.bases,
-                "delete": r.delete, "force_push": r.force_push, "merge_any_head": r.merge_any_head, "delete_merged_branch": r.delete_merged_branch,
-                "signed_tags": r.signed_tags,
-                "signing": if r.signing == Signing::Required { "required" } else { "optional" },
-                "permissions": names(&mut r.allowed()),
-            })
-        })
-        .collect();
-    let boards: Vec<Value> = relay
-        .forge
-        .boards()
-        .iter()
-        .map(|b| json!({"name": b.name, "permissions": names(&mut b.allowed())}))
-        .collect();
-    json!({"host": relay.host, "api": relay.api, "repos": repos, "boards": boards})
-}
-
-fn describe(o: &forge::Described) -> Value {
-    let field = |f: &forge::Field| {
-        let mut v = json!({"name": f.name, "kind": f.kind, "required": f.required});
-        if !f.values.is_empty() {
-            v["values"] = json!(f.values);
-        }
-        v
-    };
-    let fields: Vec<Value> = o.fields.iter().map(field).collect();
-    json!({"name": o.name, "permission": o.permission, "fields": fields})
 }
 
 fn answer(operation: &'static str, status: StatusCode, kind: &str, body: Bytes) -> Verdict {

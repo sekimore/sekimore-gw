@@ -22,6 +22,7 @@ use sekimore_gw_config::{
 };
 use sekimore_gw_core::RuleSet;
 use sekimore_gw_net::netns;
+use sekimore_gw_signing::Fingerprint;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -510,6 +511,7 @@ fn check_signature(
 /// What a signed request asks for.
 struct Signed {
     set: RuleSet,
+    git_signing: Option<Fingerprint>,
     /// Whether the settings have a section for that project
     own_section: bool,
     key: Key,
@@ -533,8 +535,11 @@ fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refu
         .or_else(|e| refuse(422, format!("settings: {e}; nothing applied")))?;
     let set = rules::effective(&p, &s, &r.project, r.trusted)
         .or_else(|e| refuse(422, format!("{e}; nothing applied")))?;
+    let git_signing = rules::git_signing(&p, &s, r.trusted)
+        .or_else(|e| refuse(422, format!("{e}; nothing applied")))?;
     Ok(Signed {
         set,
+        git_signing,
         own_section: s.projects.contains_key(&r.project),
         key,
     })
@@ -576,6 +581,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     .await?;
     let Signed {
         set,
+        git_signing,
         own_section,
         key,
     } = read?;
@@ -593,6 +599,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
         set,
         // the rule documents have no handlers yet
         handlers: BTreeMap::new(),
+        git_signing,
         applied: Some(applied.clone()),
     };
     // reading takes a while: the key can have been taken out of the file since

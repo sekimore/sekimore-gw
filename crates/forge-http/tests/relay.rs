@@ -641,11 +641,16 @@ async fn only_git_on_the_git_host_and_only_operations_on_the_other() {
             "/repos/org/app/pulls?per_page=1000",
             400,
         ),
-        ("api.example", "GET", "/sekimore/v1/operations/pr.list", 405),
+        (
+            "api.example",
+            "GET",
+            "/sekimore/v1/github/operations/pr.list",
+            405,
+        ),
         (
             "api.example",
             "POST",
-            "/sekimore/v1/operations/pr.list",
+            "/sekimore/v1/github/operations/pr.list",
             400,
         ),
         ("api.example", "POST", "/repos/org/app/issues", 403),
@@ -745,26 +750,20 @@ async fn calls_of_the_api() {
         "{text}"
     );
     assert_eq!(w.forge.log().len(), 1);
-    let own = "/sekimore/v1/operations/project.list";
+    let own = "/sekimore/v1/github/operations/project.list";
     let (r, _) = w
         .call(
             "api.example",
             "POST",
             own,
-            "{\"board\":\"orgs/org/projects/3\"}",
+            "{\"args\":{\"board\":\"orgs/org/projects/3\"}}",
         )
         .await;
     assert!(r.body().starts_with(b"{\"data\"") && w.forge.log().len() == 2);
     let (r, _) = w
-        .call("api.example", "GET", "/sekimore/v1/operations", "")
+        .call("api.example", "GET", "/sekimore/v1/github/operations", "")
         .await;
     let v: Value = serde_json::from_slice(r.body()).unwrap();
-    assert!(v["operations"].as_array().unwrap().contains(
-        &json!({"name": "pr.ready", "permission": "pr:create", "fields": [
-            {"name": "repo", "kind": "text", "required": true},
-            {"name": "number", "kind": "int", "required": true},
-        ]})
-    ));
     let rules = &v["rules"];
     assert_eq!(
         (&rules["host"], &rules["api"]),
@@ -792,38 +791,164 @@ async fn calls_of_the_api() {
         json!([{"name": "orgs/org/projects/3", "permissions": ["project:read"]}])
     );
     assert!(!rules.to_string().contains("secret"));
-    let table: String = v["operations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|o| {
-            let fields: Vec<String> = o["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|f| {
-                    let star = if f["required"] == true { "*" } else { "" };
-                    let mut kind = match f["kind"].as_str().unwrap() {
-                        "text" => String::new(),
-                        k => format!(" ({k})"),
-                    };
-                    if let Some(v) = f["values"].as_array() {
-                        let v: Vec<&str> = v.iter().map(|v| v.as_str().unwrap()).collect();
-                        kind = format!(" ({})", v.join("/"));
-                    }
-                    format!("{}{star}{kind}", f["name"].as_str().unwrap())
-                })
-                .collect();
-            format!(
-                "| `{}` | {} | {} |\n",
-                o["name"].as_str().unwrap(),
-                o["permission"].as_str().unwrap(),
-                fields.join(", ")
-            )
-        })
-        .collect();
+    let table: String = v["commands"].as_array().unwrap().iter().map(row).collect();
     let doc = include_str!("../API.md");
     assert!(doc.contains(&table), "the table in API.md is not:\n{table}");
+}
+
+/// A line of the table in API.md.
+fn row(c: &Value) -> String {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let args: Vec<String> = list(&c["args"])
+        .iter()
+        .map(|a| {
+            let star = if a["required"] == true { "*" } else { "" };
+            let or_null = if a["nullable"] == true {
+                " or null"
+            } else {
+                ""
+            };
+            let values: Vec<String> = list(&a["values"]).iter().map(text).collect();
+            let kind = match (text(&a["kind"]).as_str(), &values[..]) {
+                ("string", []) => String::new(),
+                ("string", v) => format!(" ({})", v.join("/")),
+                (k, _) => format!(" ({k}{or_null})"),
+            };
+            format!("{}{star}{kind}", text(&a["name"]))
+        })
+        .collect();
+    let mut permission = vec![text(&c["permission"])];
+    permission.extend(list(&c["or_permissions"]).iter().map(text));
+    let mut permission = permission.join(" or ");
+    if let Some(note) = c["permission_note"].as_str() {
+        permission = format!("{permission}; {note}");
+    }
+    format!(
+        "| `{}` | {} | {permission} | {} |\n",
+        text(&c["name"]).replace(' ', "."),
+        text(&c["about"]),
+        args.join(", ")
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_client_is_told_of_the_service() {
+    let w = World::new(nothing).await;
+    let get = async |path: &str| {
+        let (r, _) = w.call("api.example", "GET", path, "").await;
+        assert_eq!(r.status(), 200, "{path}");
+        serde_json::from_slice::<Value>(r.body()).unwrap()
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        get("/sekimore/v1/services").await,
+        json!({"protocol": 1, "services": [
+            {"name": "github", "source": "gateway", "version": version, "state": "ready"}]})
+    );
+    let v = get("/sekimore/v1/github/operations").await;
+    assert_eq!(
+        (&v["protocol"], &v["name"], &v["source"], &v["version"]),
+        (
+            &json!(1),
+            &json!("github"),
+            &json!("gateway"),
+            &json!(version)
+        )
+    );
+    let resources = ["ci", "issue", "pr", "project", "release", "repo"];
+    assert_eq!(v["resources"], json!(resources));
+    assert!(v["guide"].as_str().unwrap().contains("pr.create"));
+    let all = v["commands"].as_array().unwrap();
+    let of = |name: &str| all.iter().find(|c| c["name"] == name).unwrap();
+    let repo = json!({"name": "repo", "kind": "string", "required": true, "aliases": [],
+        "help": "The repository in full: org/app"});
+    let number = json!({"name": "number", "kind": "int", "required": true, "aliases": [],
+        "help": "The number of the pull request"});
+    assert_eq!(
+        *of("pr ready"),
+        json!({"name": "pr ready", "about": "Mark a draft as ready for review",
+            "permission": "pr:create", "requires": [], "reply": "json",
+            "args": [repo, number], "allowed": true})
+    );
+    for (name, allowed, requires, reply) in [
+        ("ci log", true, json!([]), "text"),
+        ("issue view", true, json!([]), "json"),
+        ("project list", true, json!([]), "json"),
+        ("project update_item", false, json!(["json"]), "json"),
+        ("ci dispatch", false, json!(["map"]), "json"),
+        ("pr review", false, json!(["json"]), "json"),
+        ("issue sub_issue_add", false, json!([]), "json"),
+    ] {
+        let c = of(name);
+        let got = (&c["allowed"], &c["requires"], &c["reply"]);
+        assert_eq!(got, (&json!(allowed), &requires, &json!(reply)), "{name}");
+        assert_eq!(c["why"].is_string(), !allowed, "{name}");
+    }
+    let board = "the approved rules permit project:update_item on no board";
+    assert_eq!(of("project update_item")["why"], board);
+    let arg = |c: &str, a: &str| {
+        let args = of(c)["args"].as_array().unwrap();
+        args.iter().find(|x| x["name"] == a).unwrap().clone()
+    };
+    assert_eq!(arg("issue update", "milestone")["nullable"], true);
+    assert_eq!(
+        arg("pr list", "state")["values"],
+        json!(["open", "closed", "all"])
+    );
+    assert_eq!(arg("issue check", "checked")["required"], false);
+
+    for (body, says) in [
+        ("", "it is not a JSON object"),
+        ("[]", "it is not a JSON object"),
+        ("{}", "it is not a JSON object"),
+        (r#"{"args": 1}"#, "it is not a JSON object"),
+        (r#"{"repo": "org/app"}"#, "something unknown"),
+        (
+            r#"{"args": {"repo": "org/app"}, "x": 1}"#,
+            "something unknown",
+        ),
+        (
+            r#"{"args": {"repo": "org/app"}, "target": "a"}"#,
+            "no targets",
+        ),
+        (r#"{"args": {}}"#, "needs repo"),
+    ] {
+        let call = "/sekimore/v1/github/operations/pr.list";
+        let (r, _) = w.call("api.example", "POST", call, body).await;
+        let v: Value = serde_json::from_slice(r.body()).unwrap();
+        assert_eq!(
+            (r.status().as_u16(), &v["kind"]),
+            (400, &json!("bad_request")),
+            "{body}"
+        );
+        assert!(v["message"].as_str().unwrap().contains(says), "{body}: {v}");
+    }
+    for (version, status) in [("1", 200), ("3, 1", 200), ("2", 400), ("two", 400)] {
+        let r = Request::builder()
+            .uri("/sekimore/v1/services")
+            .header("host", "api.example")
+            .header("sekimore-protocol", version);
+        let r = r.body(full(Bytes::new())).unwrap();
+        let up = Arc::new(Up(w.forge.clone()));
+        let (r, why) = done(w.handler.judge(r, up).await);
+        assert_eq!(r.status(), status, "{version}");
+        assert_eq!(why.is_some_and(|w| w == "protocol"), status == 400);
+        if status == 400 {
+            // both versions, and what to do
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let says = v["message"].as_str().unwrap();
+            let theirs = match version {
+                "2" => "this container version 2.",
+                _ => "this container another one.",
+            };
+            for part in ["speaks version 1", theirs, "start the container anew"] {
+                assert!(says.contains(part), "{says}");
+            }
+        }
+    }
+    assert_eq!(w.forge.log(), Vec::<String>::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -861,7 +986,7 @@ async fn how_long_to_wait_is_said() {
         .call("api.example", "GET", "/repos/org/app/pulls", "")
         .await;
     let v: Value = serde_json::from_slice(r.body()).unwrap();
-    assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!("forge")));
+    assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!("upstream")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -877,7 +1002,7 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
                 if reply == "LOST" {
                     "failed"
                 } else {
-                    "forge_reply"
+                    "upstream_reply"
                 },
             ),
         ] {
@@ -900,7 +1025,7 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
     // without a credential nothing went out, and only the person can go on
     for (status, reply, kind) in [
         (200, "NO SECRET", "no_credential"),
-        (401, "{}", "forge_sign_in"),
+        (401, "{}", "upstream_sign_in"),
     ] {
         let w = World::new(move |_, _| (status, vec![], reply.into())).await;
         let (r, _) = w

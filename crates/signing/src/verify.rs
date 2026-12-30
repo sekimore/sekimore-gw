@@ -1,10 +1,7 @@
 //! Whether what the agent signed is the request, with the permitted key.
 //!
-//! | Key | Read to its end | Verified |
-//! |---|---|---|
-//! | Ed25519, ECDSA P-256 and P-384, and the two kinds of a security key | yes | yes |
-//! | RSA of 2048 to 8192 bits | yes | yes |
-//! | RSA of another length, ECDSA P-521 | yes | no: `ring` has neither |
+//! Ed25519, ECDSA P-256 and P-384, the two kinds of a security key, and RSA of 2048 to 8192 bits.
+//! `ring` has no ECDSA P-521 and no RSA of another length, so those keys are refused before.
 
 use ring::digest::{SHA256, digest};
 use ring::signature::{
@@ -51,11 +48,6 @@ fn check(key: &[u8], algorithm: &str, data: &[u8], signature: &[u8]) -> Option<b
             let (_curve, point) = (k.string()?, k.string()?);
             verify(&ECDSA_P384_SHA384_FIXED, point, data, &pair(value, 48)?)
         }
-        b"ecdsa-sha2-nistp521" => {
-            let (_curve, _point) = (k.string()?, k.string()?);
-            pair(value, 66)?;
-            true
-        }
         b"ssh-rsa" => {
             let (e, n) = (k.mpint()?, k.mpint()?);
             let hash = match algorithm {
@@ -64,14 +56,20 @@ fn check(key: &[u8], algorithm: &str, data: &[u8], signature: &[u8]) -> Option<b
                 _ => return None,
             };
             value.len() == n.len()
-                && (!(256..=1024).contains(&n.len())
-                    || RsaPublicKeyComponents { n, e }
-                        .verify(hash, data, value)
-                        .is_ok())
+                && RsaPublicKeyComponents { n, e }
+                    .verify(hash, data, value)
+                    .is_ok()
         }
         _ => return None,
     };
     Some(ok && k.is_empty() && s.is_empty())
+}
+
+/// Whether signatures of an RSA key can be verified, by the length of its modulus.
+pub(crate) fn rsa_size_fits(key: &[u8]) -> bool {
+    let mut k = Reader(key);
+    let n = k.string().and_then(|_| k.mpint()).and_then(|_| k.mpint());
+    n.is_some_and(|n| (256..=1024).contains(&n.len()))
 }
 
 fn verify(how: &'static dyn VerificationAlgorithm, key: &[u8], data: &[u8], value: &[u8]) -> bool {

@@ -142,6 +142,18 @@ fn a_request_takes_no_more_than_is_counted() {
             let counted = size::request(body.as_bytes());
             assert!(took <= counted, "{what}: {took} of {counted}");
         }
+        // by the name of the operation; a null makes the gateway copy what is given
+        let args = format!(
+            "{{\"repo\":\"org/app\",\"number\":5,\"event\":\"COMMENT\",\"body\":null,\"comments\":{text}}}"
+        );
+        let took = most(|| {
+            let args: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&args).unwrap();
+            let done = Exchange::named(&f, "pr.review", &args);
+            (args, done)
+        });
+        let counted = size::request(args.as_bytes());
+        assert!(took <= counted, "{what}, by name: {took} of {counted}");
     }
 }
 
@@ -182,6 +194,8 @@ fn a_log_takes_no_more_than_is_counted() {
             "{what}: {:.1} times its length",
             took as f64 / text.len() as f64
         );
+        // COPIES in crates/forge-http/src/api.rs
+        assert!(took <= 8 * text.len(), "{what}: {took}");
     }
 }
 

@@ -441,7 +441,7 @@ async fn an_answer_that_is_too_long_is_refused() {
         says(format!("[\"{}\"]", "x".repeat(8 << 20)))
     });
     let (status, why, body) = call(&z, &up, "api.example", PULLS, None).await;
-    assert_eq!((status, why.as_deref()), (502, Some("forge_reply")));
+    assert_eq!((status, why.as_deref()), (502, Some("upstream_reply")));
     let body = body.unwrap();
     assert!(
         body.contains("8 MiB") && body.contains("per_page"),
@@ -513,8 +513,8 @@ async fn every_request_says_what_it_is_about() {
     let logs = "/repos/ORG/App/actions/jobs/1/logs";
     let _ = call(&z, &up, "api.example", logs, None).await;
     let _ = call(&z, &up, "git.example", REFS, None).await;
-    let item = r#"{"board":"orgs/Org/projects/3","repo":"org/app","number":5}"#;
-    let add = "/sekimore/v1/operations/project.add_item";
+    let item = r#"{"args":{"board":"orgs/Org/projects/3","repo":"org/app","number":5}}"#;
+    let add = "/sekimore/v1/github/operations/project.add_item";
     let _ = call(&z, &up, "api.example", add, Some(full(item.into()))).await;
     let board = "project.add_item api.example orgs/org/projects/3 org";
     assert_eq!(
