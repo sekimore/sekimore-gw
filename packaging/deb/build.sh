@@ -57,13 +57,20 @@ install -D -m 0755 "$ZONE_BIN" "$d/usr/lib/sekimore-gw/$version/zone/sekimore"
 # it goes to other machines without this package, so the licences go with it: this project's and
 # those of what is linked in, which are the crates, Rust's library and the C library
 std=$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html
-glibc_notices=/usr/share/doc/libc6-dev/copyright
-notices=(packaging/deb/copyright LICENSE /usr/share/common-licenses/LGPL-2.1 "$glibc_notices" THIRD-PARTY.md "$std")
-for f in "${notices[@]}"; do
+# Debian's own rustc has them in the package of the library
+case $std in /usr/share/*) [ -e "$std" ] || std=/usr/share/doc/libstd-rust-dev/copyright ;; esac
+notices=(
+  "This program" packaging/deb/copyright
+  "Apache License 2.0" LICENSE
+  "GNU Lesser General Public License 2.1" /usr/share/common-licenses/LGPL-2.1
+  "GNU C Library" /usr/share/doc/libc6-dev/copyright
+  "Rust crates" THIRD-PARTY.md
+  "Rust standard library" "$std"
+)
+for ((i = 0; i < ${#notices[@]}; i += 2)); do
+  f=${notices[i + 1]}
   [ -s "$f" ] || { echo "build.sh: the licence file $f is missing" >&2; exit 1; }
-done
-for f in "${notices[@]}"; do
-  printf '\n===== %s =====\n\n' "$(basename "$(dirname "$f")")/$(basename "$f")"
+  printf '\n===== %s =====\n\n' "${notices[i]}"
   cat "$f"
 done > "$stage/licenses"
 install -D -m 0644 "$stage/licenses" "$d/usr/lib/sekimore-gw/$version/zone/sekimore.licenses.txt"
@@ -73,7 +80,7 @@ install -D -m 0644 packaging/systemd/sekimore-gw.service "$d/usr/lib/systemd/sys
 install -D -m 0644 packaging/gateway.yml "$d/etc/sekimore-gw/gateway.yml"
 install -D -m 0644 packaging/deb/copyright "$d/usr/share/doc/sekimore-gw/copyright"
 install -D -m 0644 THIRD-PARTY.md "$d/usr/share/doc/sekimore-gw/THIRD-PARTY.md"
-install -D -m 0644 "$std" "$d/usr/share/doc/sekimore-gw/rust-library.html"
+install -D -m 0644 "$std" "$d/usr/share/doc/sekimore-gw/rust-library.copyright"
 install -D -m 0644 LICENSE "$d/usr/share/doc/sekimore-gw/LICENSE"
 for f in packaging/examples/*; do
   install -D -m 0644 "$f" "$d/usr/share/doc/sekimore-gw/examples/$(basename "$f")"

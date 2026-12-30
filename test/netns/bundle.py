@@ -9,6 +9,7 @@ server is that of terminate.py. Run by run.sh after terminate.py. Standard libra
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -172,7 +173,9 @@ files = {k: v.decode() for k, v in files.items()}
 c("keys", {k: v for k, v in ba.items() if k not in ("files", "program")}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
 c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "sekimore": "0555", "sekimore.licenses.txt": "0444"})
 c("the program", ba["program"], {"path": "sekimore", "arch": sh("dpkg", "--print-architecture").stdout.strip(), "version": sh("sekimore-gw", "--version").stdout.split()[-1]})
-c("its licences", [t in licenses.decode() for t in ("Apache License", "GNU LESSER GENERAL PUBLIC LICENSE", "rustls", "Copyright notices for The Rust Standard Library", "Carnegie Mellon University")], [True] * 5)
+parts = re.split(r"\n===== (.*) =====\n", licenses.decode())
+c("its licences", {k: len(v) > 2000 for k, v in zip(parts[1::2], parts[2::2])},
+  {k: True for k in ("This program", "Apache License 2.0", "GNU Lesser General Public License 2.1", "GNU C Library", "Rust crates", "Rust standard library")})
 c("nothing of who built it", [p for p in (b"/home/", b"/root/.cargo", b"/.cargo/") if p in program or p in open(os.path.realpath("/usr/bin/sekimore-gw"), "rb").read()], [])
 c("the CA", files["ca.crt"], sh("sekimore-gw", "ca", "a").stdout)
 c("no private key", "PRIVATE" in json.dumps(files), False)
