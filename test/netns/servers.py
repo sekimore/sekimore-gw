@@ -70,10 +70,11 @@ def dns_udp():
     while True:
         q, peer = s.recvfrom(4096)
         try:
+            r = dns_reply(q)
             if b"\x04late\x07example" in q:
-                threading.Timer(1, s.sendto, (dns_reply(q), peer)).start()
+                threading.Timer(1, s.sendto, (r, peer)).start()
             elif b"\x04slow\x07example" not in q:
-                s.sendto(dns_reply(q), peer)
+                s.sendto(r, peer)
         except Exception:  # noqa: BLE001 - a malformed query gets no answer
             pass
 

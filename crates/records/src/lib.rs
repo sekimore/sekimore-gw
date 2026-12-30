@@ -108,6 +108,12 @@ impl Limits {
         self.first() + self.fair() * TENANT_STREAMS.len() as u64
     }
 
+    /// Of each stream with `n` tenants, whatever there is of deleted ones.
+    fn sure(&self, n: u64) -> u64 {
+        let each = (self.for_tenants() / 2 / n.max(1)).saturating_sub(self.first());
+        (each / TENANT_STREAMS.len() as u64).clamp(self.fair(), self.stream)
+    }
+
     /// Of each stream of `live` tenants when deleted ones have `deleted` bytes.
     fn share(&self, live: u64, deleted: u64) -> u64 {
         let streams = live.max(1) * TENANT_STREAMS.len() as u64;
@@ -134,8 +140,11 @@ mod tests {
                 ..Limits::default()
             };
             for live in [1, 2, 20, 64] {
-                for deleted in [0, l.for_tenants() - live * l.tenant()] {
-                    let used = live * (l.first() + 3 * l.share(live, deleted));
+                let sure = live * (l.first() + 3 * l.sure(live));
+                for deleted in [0, l.for_tenants() - sure] {
+                    let share = l.share(live, deleted);
+                    assert!(share >= l.sure(live), "{total} {live}");
+                    let used = live * (l.first() + 3 * share);
                     assert!(l.manage() + used + deleted <= total, "{total} {live}");
                 }
             }
@@ -150,6 +159,19 @@ mod tests {
                 rules: 1949
             }
         );
-        assert_eq!((l.first(), l.share(2, 0)), (4 << 20, 64 << 20));
+        assert_eq!(l.first(), 4 << 20);
+        // what the README says
+        let mib = |b: u64| b >> 20;
+        let of = [1, 2, 4, 8, 64].map(|n| (n, mib(l.share(n, 0)), mib(l.sure(n))));
+        assert_eq!(
+            of,
+            [
+                (1, 64, 64),
+                (2, 64, 36),
+                (4, 36, 17),
+                (8, 17, 8),
+                (64, 1, 1)
+            ]
+        );
     }
 }

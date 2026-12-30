@@ -13,14 +13,17 @@ pub enum Kind {
     Refused,
 }
 
-const UNIT: usize = 256;
+const UNIT: f64 = 256.0;
+/// The number and the end of the line, which are added later
+const AROUND: usize = 24;
 
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_BYTES_REFUSED: usize = MAX_BYTES / 2;
 
 /// So many at once, then so many a second, each of up to `UNIT` bytes; a longer record counts for
-/// several. This bounds what a tenant makes the disk do, and how soon a flood reaches the oldest
-/// records of its own stream: together 30 KB a second, whatever is in the records.
+/// its length. This bounds what a tenant makes the disk do, and how soon a flood reaches the
+/// oldest records of its own stream: together 120 times 256 bytes a second, or 34 seconds for
+/// each MiB, whatever is in the records.
 const DONE: (f64, f64) = (2000.0, 100.0);
 const REFUSED: (f64, f64) = (1000.0, 20.0);
 
@@ -121,7 +124,7 @@ impl Queue {
         };
         if self.bytes < max && rate.ready(now) {
             let l = line();
-            rate.tokens -= l.len().div_ceil(UNIT).max(1) as f64;
+            rate.tokens -= ((l.len() + AROUND) as f64 / UNIT).max(1.0);
             self.bytes += l.len();
             self.lines.push_back(l);
             return self.lines.len() == 1;
@@ -217,8 +220,8 @@ mod tests {
     }
 
     #[test]
-    fn a_long_record_counts_for_several() {
-        for (len, n) in [(1, 1000), (256, 1000), (257, 500), (1140, 200)] {
+    fn a_long_record_counts_for_its_length() {
+        for (len, n) in [(1, 1000), (232, 1000), (360, 667), (1000, 250)] {
             let t0 = Instant::now();
             let mut q = Queue::new(t0);
             for _ in 0..2000 {

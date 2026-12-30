@@ -228,6 +228,37 @@ c("beyond it", page("tenant/a/dns", after=n + 1), lambda p: p[0] == 409 and "bey
 c("cli over pages", [int(x.split()[0]) for x in cli("records", "tenant/a/dns")[1].splitlines()], list(range(1, n + 1)))
 c.done("%d records: one page of exactly %d has no `next`; of %d has one, and the page after it has the last record" % (n, n, n - 1))
 
+# --- the CLI stays with the tenant it began with, whoever has the name by then
+c = Checks("records.cli-source")
+FAKE = OUT + "/fake.sock"
+paths = []
+
+
+def fake():
+    for i in range(2):
+        k, _ = srv.accept()
+        paths.append(k.recv(4096).split()[1].decode())
+        b = json.dumps({"source": "tenant/a.1", "stream": "dns", "newest": 2, "damaged": 0, "records": [{"seq": i + 1, "at_unix_ms": 0, "event": "x"}],
+                        "next": 1 if i == 0 else None}).encode()
+        k.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(b) + b)
+        k.close()
+
+
+srv = socket.socket(socket.AF_UNIX)
+if os.path.exists(FAKE):
+    os.remove(FAKE)
+srv.bind(FAKE)
+srv.listen()
+srv.settimeout(10)
+f = threading.Thread(target=fake, daemon=True)
+f.start()
+got = cli("records", "tenant/a/dns", "--socket", FAKE)
+f.join()
+srv.close()
+c("asked", paths, ["/v1/records/tenant/a/dns?after=0&limit=1000", "/v1/records/tenant/a.1/dns?after=1&limit=1000"])
+c("shown", (got[0], [l.split()[0] for l in got[1].splitlines()]), (0, ["1", "2"]))
+c.done("asked for tenant/a, it reads the second page from the source the first one named")
+
 # --- killed in the middle of a line. a's dns gets four segments of old lines: more than a page
 # for the CLI, and what the flood below pushes out
 c = Checks("records.restart")
@@ -338,7 +369,18 @@ got.sort(key=lambda r: r["name"])
 c("connections", [pick(r, "event", "kind", "name", "to") for r in got],
   [("fail", "tls", "gone.wild.example", None), ("fail", "tls", "range.example", "203.0.113.10:443")])
 c("why", [r["reason"] for r in got], lambda w: "does not resolve" in w[0] and w[1].startswith("connect 203.0.113.10:443: "))
-c.done("39 questions for made-up names under a wildcard, answered NXDOMAIN, among 6000 refused ones: all 39 recorded; a connection that is never answered and one whose name has no address are recorded with their name")
+q = threading.Thread(target=dns, args=("a", "slow.example"))
+apply("a", "allow_domains: [slow.example]")
+before = saw("slow.example")
+q.start()
+until(lambda: saw("slow.example") > before)
+stop("a")
+c("a question under way when it is stopped", until(lambda: [pick(r, "rcode", "forwarded", "reason") for r in every("tenant/a/dns")[-3:] if r.get("name") == "slow.example"]),
+  [(None, True, "cut off: the tenant was stopped")])
+q.join()
+create("a")
+apply("a", "allow_domains: [allowed.example, '*.wild.example', range.example]")
+c.done("39 questions for made-up names under a wildcard, answered NXDOMAIN, among 6000 refused ones: all 39 recorded; a connection that is never answered and one whose name has no address are recorded with their name, as is a question that waits for the upstream when the tenant is stopped")
 
 # --- where a tenant went, once each: refusals do not use it up, and what is over says which rule
 c = Checks("records.first")

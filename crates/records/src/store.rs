@@ -565,14 +565,20 @@ impl Inner {
             let too_many = gone.len() > self.limits.deleted;
             let over = deleted + live * self.limits.tenant() > self.limits.for_tenants();
             // where a tenant went is kept longer than the rest of what it did
-            let victim = match (too_many, over) {
-                (true, _) => gone.first().map(|g| (g, true)),
-                (_, true) => gone
-                    .iter()
-                    .find(|g| g.2 > 0)
-                    .map(|g| (g, false))
-                    .or_else(|| gone.first().map(|g| (g, true))),
-                _ => None,
+            let rest = gone.iter().find(|g| g.2 > 0).map(|g| (g, false));
+            let whole = gone.first().map(|g| (g, true));
+            let waiting = gone.iter().filter(|g| matches!(g.0, Gone::Waiting(_)));
+            // after a restart they come one by one: as if all were there
+            let sure = self.limits.sure(live + waiting.count() as u64);
+            let sure = live * (self.limits.first() + sure * TENANT_STREAMS.len() as u64);
+            let victim = if too_many {
+                whole
+            } else if over {
+                rest.or(whole)
+            } else if deleted + sure > self.limits.for_tenants() {
+                rest
+            } else {
+                None
             };
             let Some(((_, name, ..), whole)) = victim else {
                 let share = self.limits.share(live, deleted);
@@ -1384,6 +1390,74 @@ mod tests {
         assert!(r.finish(Duration::from_secs(10)));
         let p = page(&r, "tenant/a", "first", 0, 10);
         assert_eq!(names(&p), ["x.example", "y.example"]);
+    }
+
+    #[test]
+    fn what_earlier_ones_left_does_not_shorten_what_is_kept_of_one_that_is_there() {
+        let d = Dir::new();
+        let limits = Limits {
+            stream: 128 << 10,
+            total: 1408 << 10,
+            tenants: 4,
+            ..Limits::default()
+        };
+        assert_eq!((limits.fair(), limits.sure(1)), (40 << 10, 128 << 10));
+        let r = open_with(&d, limits, Arc::new(|| 0));
+        let mut sources = Vec::new();
+        for _ in 0..5 {
+            let t = r.tenant("a");
+            sources.push(source(&r, "tenant/a"));
+            t.first.see(name("x.example"), None);
+            for s in [t.dns, t.conn, t.guard] {
+                for _ in 0..5 {
+                    (0..60).for_each(|_| s.push(Kind::Done, "x", || json!({"t": "y".repeat(400)})));
+                    until("written", || lock(&s.queue).bytes == 0);
+                }
+            }
+            assert_eq!(listed(&r, "tenant/a", "dns").limit, 128 << 10);
+            r.deleted("a");
+        }
+        r.tenant("a");
+        until("shared out", || {
+            listed(&r, "tenant/a", "dns").limit == 128 << 10
+                && r.list().iter().map(|l| l.bytes).sum::<u64>() <= limits.total - (584 << 10)
+        });
+        let bytes = |i: usize| page(&r, &sources[i], "dns", 0, 1).records.len();
+        assert_eq!((bytes(0), bytes(4)), (0, 1));
+        for s in &sources {
+            assert_eq!(names(&page(&r, s, "first", 0, 10)), ["x.example"]);
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_escaped_or_cut_is_known_after_a_restart() {
+        let d = Dir::new();
+        let long = "\"\\".repeat(200);
+        let odd = ["a\"b", "ab\\c", "a\\u{5c}\\u{202e}", &long, "x' <&>"];
+        for round in 0..3 {
+            let r = open(&d);
+            let t = r.tenant("a");
+            if round == 2 {
+                until("loaded", || t.first.is_loaded());
+            }
+            for n in odd {
+                t.first.see(refused(n), None);
+                let address = Some(std::net::Ipv4Addr::LOCALHOST);
+                let port = Some(n.len() as u16);
+                t.first.see(
+                    Target {
+                        name: None,
+                        kind: None,
+                        address,
+                        port,
+                        ..refused(n)
+                    },
+                    None,
+                );
+            }
+            assert!(r.finish(Duration::from_secs(10)));
+            assert_eq!(listed(&r, "tenant/a", "first").newest, 10, "{round}");
+        }
     }
 
     #[test]
