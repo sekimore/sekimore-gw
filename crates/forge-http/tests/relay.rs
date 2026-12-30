@@ -33,6 +33,9 @@ boards: [{ name: orgs/org/projects/3 }]
 
 type Canned = Box<dyn Fn(&str, &Value) -> (u16, Vec<(&'static str, String)>, String) + Send + Sync>;
 
+/// As a status: the gateway has no credential for the forge.
+const NO_SECRET: u32 = 1;
+
 struct Forge {
     root: PathBuf,
     api: Canned,
@@ -49,6 +52,9 @@ impl Forge {
 
     async fn git(&self, r: Request<Body>) -> Result<Response<Body>, SendError> {
         let s = self.git_status.load(Ordering::Relaxed);
+        if s == NO_SECRET {
+            return Err(SendError::NoCredential("nobody has signed in".into()));
+        }
         if s != 0 {
             let r = Response::builder().status(s as u16);
             return Ok(r.body(full(Bytes::from("no"))).unwrap());
@@ -161,6 +167,9 @@ impl Upstream for Up {
                 return Ok(Response::new(full(v.to_string().into())));
             }
             let (status, headers, text) = (self.0.api)(&target, &body);
+            if text == "NO SECRET" {
+                return Err(SendError::NoCredential("nobody has signed in".into()));
+            }
             if text == "LOST" {
                 return Err(SendError::Failed("the connection broke".into()));
             }
@@ -418,6 +427,7 @@ async fn a_refused_push_says_why_and_changes_nothing() {
 async fn what_the_forge_refuses_is_told_and_asks_for_no_password() {
     let w = World::new(nothing).await;
     for (status, says) in [
+        (NO_SECRET, "the person has to sign in to git.example first"),
         (401, "sign in again"),
         (403, "does not let"),
         (404, "does not show"),
@@ -432,6 +442,11 @@ async fn what_the_forge_refuses_is_told_and_asks_for_no_password() {
         assert!(
             !o.status.success() && err.contains(says) && !err.contains("Username"),
             "{status}: {err}"
+        );
+        assert_eq!(
+            err.contains("Sending this again does not help"),
+            matches!(status, NO_SECRET | 401),
+            "{err}"
         );
     }
 }
@@ -675,6 +690,23 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
                 "{text}"
             );
         }
+    }
+    // without a credential nothing went out, and only the person can go on
+    for (status, reply, kind) in [
+        (200, "NO SECRET", "no_credential"),
+        (401, "{}", "forge_sign_in"),
+    ] {
+        let w = World::new(move |_, _| (status, vec![], reply.into())).await;
+        let (r, _) = w
+            .call("api.example", "POST", "/repos/org/app/pulls", create)
+            .await;
+        let v: Value = serde_json::from_slice(r.body()).unwrap();
+        assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!(kind)));
+        let text = v["message"].as_str().unwrap();
+        assert!(
+            text.contains("the person has to sign in") && text.contains("again does not help"),
+            "{text}"
+        );
     }
     // nothing went out yet that changes anything
     let w = World::new(|_, _| (200, vec![], "LOST".into())).await;

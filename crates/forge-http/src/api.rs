@@ -14,7 +14,7 @@ use sekimore_gw_forge::rules::{Mode, Signing};
 use sekimore_gw_handler::{Answer, Auth, Body, Refusal, SendError, Verdict, full};
 use serde_json::{Map, Value, json};
 
-use crate::{Ask, collect, request, response, status, status_of};
+use crate::{Ask, collect, request, response, sign_in, status, status_of};
 
 /// What the zone sends in one call.
 const MAX_BODY: usize = 1 << 20;
@@ -40,12 +40,11 @@ fn denied(d: Denied) -> Refusal {
     no(status(&d), d.kind, &d.message)
 }
 
-fn failed(e: SendError) -> Refusal {
-    let kind = match e {
-        SendError::NoCredential(_) => "no_credential",
-        SendError::Failed(_) => "failed",
-    };
-    no(status_of(&e), kind, &e.to_string())
+fn failed(ask: &Ask, e: &SendError) -> Refusal {
+    match e {
+        SendError::NoCredential(_) => no(status_of(e), "no_credential", &sign_in(&ask.relay)),
+        SendError::Failed(why) => no(status_of(e), "failed", why),
+    }
 }
 
 pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
@@ -151,8 +150,8 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
         };
         let (head, body) = reply
             .map_err(|e| match e {
-                SendError::NoCredential(_) => failed(e),
-                e => lost(writing, failed(e)),
+                SendError::NoCredential(_) => failed(ask, &e),
+                e => lost(writing, failed(ask, &e)),
             })?
             .into_parts();
         let body = collect(body, MAX_REPLY).await.map_err(|why| {
