@@ -414,6 +414,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
                     secrets: Default::default(),
+                    forges: t.forges.clone(),
                     git_signing: t.git_signing,
                     applied: None,
                 });
@@ -591,6 +592,7 @@ async fn reload(state: &Arc<State>) {
                     let now = rt.rules();
                     if now.set != t.rule_set()
                         || now.handlers != t.domain_handlers
+                        || now.forges != t.forges
                         || now.git_signing != t.git_signing
                     {
                         file_op(state, "rules", name, None);
@@ -599,6 +601,7 @@ async fn reload(state: &Arc<State>) {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
                         secrets: Default::default(),
+                        forges: t.forges.clone(),
                         git_signing: t.git_signing,
                         applied: None,
                     });

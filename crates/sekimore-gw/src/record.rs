@@ -6,6 +6,7 @@
 
 use std::net::SocketAddrV4;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use sekimore_gw_config::is_tenant_name;
@@ -391,6 +392,32 @@ impl Requests {
         });
     }
 
+    /// A request of the handler's own, for one of the zone's.
+    pub fn sending(&self, operation: &str, host: &str, subject: Option<&str>) -> Sending {
+        let mut fields = self.fields.clone();
+        fields.insert("operation".into(), text(operation).into());
+        fields.insert("host".into(), text(host).into());
+        fields.insert("subject".into(), subject.map(text).into());
+        Sending {
+            streams: self.streams.clone(),
+            fields,
+            operation: text(operation),
+            t0: Instant::now(),
+            left: AtomicBool::new(false),
+        }
+    }
+
+    /// The handler wrote the answer to the zone itself.
+    pub fn answered(&self, operation: &str, status: u16, down: u64) {
+        self.streams.conn.push(Kind::Done, "request answered", || {
+            let mut m = self.fields.clone();
+            m.insert("operation".into(), text(operation).into());
+            m.insert("status".into(), status.into());
+            m.insert("down".into(), down.into());
+            m.into()
+        });
+    }
+
     /// Not permitted. If the handler said so in the middle of the body, a part of it has left:
     /// then a `request` is before this.
     pub fn refuse(&self, why: &str) {
@@ -400,6 +427,58 @@ impl Requests {
     /// Permitted, and there is no response.
     pub fn fail(&self, why: &str) {
         self.push(Kind::Done, "request failed", "reason", why);
+    }
+}
+
+/// A request of a handler's own. Never its path, a header or a part of a body.
+pub struct Sending {
+    streams: Tenant,
+    fields: Map<String, Value>,
+    operation: String,
+    t0: Instant,
+    /// Whether something of it may have left
+    left: AtomicBool,
+}
+
+impl Sending {
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    /// The name of the secret it gets.
+    pub fn secret(&mut self, name: Option<&str>) {
+        if let Some(name) = name {
+            self.fields.insert("secret".into(), name.into());
+        }
+    }
+
+    /// Before the first packet.
+    pub fn connecting(&self, to: SocketAddrV4, rule: &str) {
+        self.left.store(true, Ordering::Relaxed);
+        self.streams.first.add(rule, 0, 1, 0, 0);
+        self.streams.conn.push(Kind::Done, "send", || {
+            let mut m = self.fields.clone();
+            m.insert("to".into(), to.to_string().into());
+            m.into()
+        });
+    }
+
+    /// `why` it did not come to its end, if so.
+    pub fn end(&self, status: Option<u16>, up: u64, down: u64, why: Option<&str>) {
+        let kind = match self.left.load(Ordering::Relaxed) {
+            true => Kind::Done,
+            false => Kind::Refused,
+        };
+        self.streams.conn.push(kind, "sent", || {
+            let ms = u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let mut m = self.fields.clone();
+            m.insert("status".into(), status.into());
+            m.insert("up".into(), up.into());
+            m.insert("down".into(), down.into());
+            m.insert("ms".into(), ms.into());
+            m.insert("reason".into(), why.map(text).into());
+            m.into()
+        });
     }
 }
 

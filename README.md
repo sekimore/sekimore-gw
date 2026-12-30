@@ -83,9 +83,9 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
   segment (also before a `;`), a backslash, or a `/`, `\` or `%` written with `%`. So an API that takes `feature%2Fx` in its path does not work through a handler yet.
 - `Authorization` and other headers the client sends go on as they are. They are not recorded. Dropped are
   those about the connection, trailers, and `X-HTTP-Method`, `X-HTTP-Method-Override`,
-  `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL`.
+  `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL`, also with `_` for `-`.
 - The log has at most 20 lines a second for a tenant's requests (100 at once), and as many for refused
-  ones. The next line says how many were left out.
+  ones. The next line says how many were left out, or one of its own when it has been quiet for a second.
 - The handler for git and the API of a forge is not wired in yet. Its rules are the key `forges`, in a
   tenant of the file or in a project's `config.yml`; both are read and checked, and then refused, as
   nothing would keep them. What a client sends it is in
@@ -415,6 +415,10 @@ secrets:
     to: [registry.npmjs.org]     # whole names in lower case, each allowed for that zone
     as: bearer                   # or basic:USER, or header:NAME
     zone: sandbox                # or trusted, or both
+  github:
+    to: [github.com, api.github.com]
+    as: forge                    # both are the git and API hosts of an entry in `forges`
+    zone: both
 ```
 
 - **A host with a secret gets the handler `read-only`**: the zone can read everything there that the
@@ -422,9 +426,12 @@ secrets:
   the tenant's CA for it (see above). **This does not mean that it cannot get something to write with**: some
   registries give a token for pushing in the answer to a GET (`/token?scope=…push`). Give it a secret that
   can only read.
-- The hosts of GitHub are refused here: a token there reads every private repository of its owner, and
-  this version has no handler that judges the repository. A forge at a name of its own is not
-  recognized: do not put a token for one here.
+- **A forge's token needs `as: forge`.** By itself it reaches every repository and project its owner can
+  reach, not only those in `forges`. It is the gateway that holds the zone to the rules: it adds the token
+  only to what the handler of that forge sends for a permitted operation. The line a person approves says so. It goes to the git and API hosts in
+  `forges`, never to `log_hosts` or a name below them, and redirects are not followed. The hosts of GitHub
+  are refused in any other way. Another forge that is not in `forges` is not recognized: do not put a
+  token for one here. (`forges` is refused in this version until its handler is wired in.)
 - What the zone sends as `Authorization`, or in the header the secret goes into, is dropped. So are `Range` and
   `Accept-Encoding`.
 - **The response is searched for the value**, headers as well: as it is, in base64 and in hexadecimal, also
@@ -568,7 +575,7 @@ What each tenant did, and what was done to the tenants, as numbered JSON lines u
 | Stream | |
 |---|---|
 | `tenant/<name>/dns` | names asked for, the answer and why; `forwarded` if an upstream was asked |
-| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. `signature` for each one asked for (above) |
+| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed`. When the handler asks the forge itself: `send` before the first packet and `sent` at the end, with the operation, the host, what in `forges` it is about, the name of the secret, the status, the bytes and what went wrong; and `request answered` with the status and bytes the zone got. `signature` for each one asked for (above) |
 | `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
 | `tenant/<name>/first` | where it went and what it was refused, each once (below) |
 | `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and stops of the service |
