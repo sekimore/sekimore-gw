@@ -25,6 +25,8 @@ use tokio_rustls::TlsConnector;
 const MAX_ANSWER: usize = 65 << 20;
 /// A little more than the gateway gives the forge.
 const MAX_TIME: Duration = Duration::from_secs(130);
+/// And with a command that says that it takes longer. A service does not decide how long an AI waits.
+const LONGEST: Duration = Duration::from_secs(15 * 60);
 const CONNECT_TIME: Duration = Duration::from_secs(20);
 
 /// Exit codes, as those of the 0.3 gateway's command.
@@ -42,6 +44,8 @@ pub struct Fail {
     pub refused: bool,
     /// The forge failed at it: a change can have been made all the same
     pub unsure: bool,
+    /// The two are of different versions
+    pub other_version: bool,
 }
 
 pub fn fail<T>(code: i32, why: impl Into<String>) -> Result<T, Fail> {
@@ -146,7 +150,7 @@ enum Broken {
 }
 
 pub async fn describe(place: &Place, service: &Service) -> Result<Value, Fail> {
-    match send(place, service, Method::GET, "/operations", None).await {
+    match send(place, service, Method::GET, "/operations", None, MAX_TIME).await {
         Ok((status, body, _)) => judge(status, body, None)?.json(),
         Err(Broken::NotSent(e) | Broken::Sent(e)) => fail(FAILED, e),
     }
@@ -154,12 +158,26 @@ pub async fn describe(place: &Place, service: &Service) -> Result<Value, Fail> {
 
 pub const MAYBE_DONE: &str = ". It may have been carried out: look before you send it again";
 
+/// How a command is called.
+#[derive(Clone, Copy)]
+pub struct Way {
+    /// It changes something, so an answer that is lost is no "failed"
+    pub writes: bool,
+    /// Seconds it can take, as the service says
+    pub takes: Option<u64>,
+}
+
+fn patience(takes: Option<u64>) -> Duration {
+    let takes = Duration::from_secs(takes.unwrap_or(0).saturating_add(10));
+    takes.clamp(MAX_TIME, LONGEST)
+}
+
 /// Does an operation. `writes`: it changes something, so an answer that is lost is no "failed".
 pub async fn call(
     place: &Place,
     service: &Service,
     operation: &str,
-    writes: bool,
+    way: Way,
     args: &Map<String, Value>,
     target: Option<&str>,
 ) -> Result<Answer, Fail> {
@@ -168,7 +186,18 @@ pub async fn call(
         body["target"] = t.into();
     }
     let path = format!("/operations/{operation}");
-    match send(place, service, Method::POST, &path, Some(body.to_string())).await {
+    let writes = way.writes;
+    let body = Some(body.to_string());
+    match send(
+        place,
+        service,
+        Method::POST,
+        &path,
+        body,
+        patience(way.takes),
+    )
+    .await
+    {
         Ok((status, body, next)) => match judge(status, body, next) {
             Ok(a) => Ok(Answer { writes, ..a }),
             Err(mut e) => {
@@ -201,6 +230,9 @@ const REFUSALS: [&str; 14] = [
     "masked_value",
 ];
 
+/// The kind of what the forge itself said.
+const UPSTREAM: &str = "upstream";
+
 fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Answer, Fail> {
     if (200..300).contains(&status) {
         return Ok(Answer {
@@ -211,9 +243,9 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
     }
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let message = v["message"].as_str().or(v["errors"][0]["message"].as_str());
-    // what the forge said has the kind `forge`, or none from an older service
+    // what the forge said has the kind `upstream`, or none from an older service
     let kind = v["kind"].as_str();
-    let mut why = match (message, kind.filter(|k| *k != "forge")) {
+    let mut why = match (message, kind.filter(|k| *k != UPSTREAM)) {
         (Some(m), Some(_)) => m.to_string(),
         (Some(m), None) => {
             let mut why = format!("HTTP {status}: {m}");
@@ -242,7 +274,8 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
         why,
         status,
         refused: status == 403 && kind.is_some_and(|k| REFUSALS.contains(&k)),
-        unsure: status >= 500 && kind.is_none_or(|k| k == "forge"),
+        unsure: status >= 500 && kind.is_none_or(|k| k == UPSTREAM),
+        other_version: matches!(kind, Some("no_operation" | "protocol")),
     })
 }
 
@@ -252,8 +285,9 @@ async fn send(
     method: Method,
     path: &str,
     body: Option<String>,
+    time: Duration,
 ) -> Result<(u16, Bytes, Option<(String, String)>), Broken> {
-    let late = |_| Broken::Sent(format!("no answer within {} s", MAX_TIME.as_secs()));
+    let late = |_| Broken::Sent(format!("no answer within {} s", time.as_secs()));
     let stream = tokio::time::timeout(CONNECT_TIME, connect(place, &service.host))
         .await
         .unwrap_or_else(|_| Err(format!("{}: no connection in time", service.host)))
@@ -280,9 +314,7 @@ async fn send(
         let body = body.map_err(|e| lost(e.to_string()))?.to_bytes();
         Ok((head.status.as_u16(), body, next))
     };
-    tokio::time::timeout(MAX_TIME, exchange)
-        .await
-        .map_err(late)?
+    tokio::time::timeout(time, exchange).await.map_err(late)?
 }
 
 async fn connect(
@@ -438,7 +470,7 @@ mod tests {
         );
         assert_eq!(j(502, ""), "HTTP 502: ");
         assert_eq!(
-            j(302, r#"{"message": "x", "kind": "forge"}"#),
+            j(302, r#"{"message": "x", "kind": "upstream"}"#),
             "HTTP 302: x"
         );
         assert_eq!(
@@ -451,12 +483,24 @@ mod tests {
     }
 
     #[test]
+    fn how_long_an_answer_may_take() {
+        for (takes, want) in [
+            (None, 130),
+            (Some(5), 130),
+            (Some(300), 310),
+            (Some(u64::MAX), 900),
+        ] {
+            assert_eq!(patience(takes).as_secs(), want, "{takes:?}");
+        }
+    }
+
+    #[test]
     fn only_a_rule_refuses() {
         for (status, kind, want) in [
             (403, "not_permitted", true),
             (403, "not_own_comment", true),
             (403, "", false),
-            (403, "forge", false),
+            (403, "upstream", false),
             (403, "no_credential", false),
             (403, "of_a_newer_gateway", false),
             (404, "no_ref", false),

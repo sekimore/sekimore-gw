@@ -159,8 +159,8 @@ impl Go<'_, '_> {
     }
 
     pub async fn call(&self, name: &str, fields: &Map<String, Value>) -> Result<Answer, Fail> {
-        let writes = !self.op(name)?.reads;
-        api::call(self.place, self.service, name, writes, fields, None).await
+        let way = self.op(name)?.way();
+        api::call(self.place, self.service, name, way, fields, None).await
     }
 
     /// With the repository of the command line, where the operation takes one and none is named.
