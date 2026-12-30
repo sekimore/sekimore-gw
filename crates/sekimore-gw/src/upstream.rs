@@ -53,7 +53,7 @@ struct Under {
 impl Under {
     fn holds(&self, r: &TenantRules) -> bool {
         r.set.allows_name(&self.name)
-            && r.handlers.get(&self.name) == Some(&self.handler)
+            && r.handler(&self.name) == Some(self.handler)
             && r.forge(&self.name) == Some(&self.relay)
             && self
                 .secret
@@ -693,6 +693,47 @@ mod tests {
     async fn text(r: Response<Body>) -> String {
         let b = r.into_body().collect().await.unwrap().to_bytes();
         String::from_utf8(b.to_vec()).unwrap()
+    }
+
+    /// Whoever makes the rules, and whatever is missing in them, no request to a forge passes by
+    /// its handler and no token goes elsewhere.
+    #[tokio::test]
+    async fn a_forge_has_its_handler_or_nothing_passes() {
+        let s = stage("handler", RULES, &[Some(TOKEN)]).await;
+        let hosts = ["git.example", "api.git.example"];
+        for other in [
+            None,
+            Some(HandlerKind::Forward),
+            Some(HandlerKind::ReadOnly),
+        ] {
+            let mut r = rules(RULES);
+            r.handlers.clear();
+            r.handlers
+                .extend(other.map(|k| ("git.example".to_string(), k)));
+            for h in hosts {
+                assert_eq!(
+                    r.judged_by(h),
+                    Ok(Some(HandlerKind::Forge)),
+                    "{h} {other:?}"
+                );
+            }
+            // without the forge its token stays here
+            r.forges.clear();
+            assert!(r.judged_by("git.example").is_err(), "{other:?}");
+            assert!(r.judged_by("api.git.example").is_err(), "{other:?}");
+            // and a request on a connection from before is not sent
+            let own = s.own();
+            assert!(s.rt.set_rules(r));
+            for (host, auth) in [("git.example", GIT), ("api.git.example", Auth::Bearer)] {
+                assert!(own.send(out(host, auth, "/x", empty())).await.is_err());
+            }
+            assert!(s.rt.set_rules(rules(RULES)));
+        }
+        assert_eq!(*s.saw.lock().unwrap(), Vec::<String>::new());
+        // the control: with the handler it goes out
+        let own = s.own();
+        let r = own.send(out("api.git.example", Auth::Bearer, "/x", empty()));
+        assert_eq!(r.await.unwrap().status(), 200);
     }
 
     #[tokio::test]
