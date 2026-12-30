@@ -111,7 +111,7 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
            {"path": "sekimore", "mode": "0555", "content_base64": "..."},
            {"path": "sekimore.licenses.txt", "mode": "0444", "content_base64": "..."}],
  "program": {"path": "sekimore", "arch": "arm64", "version": "0.5.0"},
- "env": [{"name": "GIT_CONFIG_COUNT", "value": "1"}, ...]}
+ "env": [{"name": "GIT_CONFIG_PARAMETERS", "value": "'include.path=/opt/sekimore/gateway/gitconfig-signing'"}]}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
@@ -123,8 +123,9 @@ another processor it does not run; the other files are of use there too.
 
 No private key and no secret is in it, and nothing in it runs by itself. `env` is
 for the container's environment, for every program and shell in it. It is the same for all rules. Its
-three variables have git read `gitconfig-signing` after all other settings (below); a container that sets
-`GIT_CONFIG_COUNT` itself has to add them to its own.
+one variable has git read `gitconfig-signing` after all other settings (below), also after those of a
+`GIT_CONFIG_COUNT`. It is the one that `git -c` uses; in a container that has it already, add this value
+after a space.
 
 The container gets the files at exactly `folder`, in place of all that was there, read-only, before its
 first program runs. Then, as root (Debian and Ubuntu, with the package `ca-certificates`):
@@ -422,7 +423,8 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
   of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian;
   without it, one in `/opt/sekimore/libexec` is used)
   and git 2.34 or later; 2.34 itself (Ubuntu 22.04) signs with Ed25519 and RSA keys only. A repository or a
-  user can turn it off with `commit.gpgSign = false`.
+  user can turn it off with `commit.gpgSign = false`, and for one commit
+  `git -c commit.gpgSign=false commit` does.
 - **A `.gitconfig` that came from the host is no obstacle.** `user.signingKey` often names what the
   container does not have: a `.pub` file, a GPG key, a key as text. The gateway's key signs then. A key
   the container does have is used instead: a private key in a file, or one in an agent at
@@ -430,15 +432,19 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
   fingerprint. The gateway's is the one in the person's gateway settings.
 - Without the bundle's `env` three settings of a person still win and make commits fail: take
   `gpg.format`, `gpg.ssh.program` (1Password sets it) and `gpg.ssh.defaultKeyCommand` out of the
-  container's `~/.gitconfig` then. With `env` a GPG key of the container's own needs
-  `git -c gpg.format=openpgp`.
+  container's `~/.gitconfig` then.
+- **A repository that is signed with GPG on purpose gets the gateway's key instead**, without a word:
+  `gpg.format = openpgp` does not count here. `git log --show-signature` shows it: `Good "git" signature`
+  is from here, `gpg:` from GPG. With a GPG key in the container, keep GPG for one commit with
+  `git -c gpg.format=openpgp commit`; for a repository set `gpg.format = openpgp` in it and work in a shell
+  without the variable (`unset GIT_CONFIG_PARAMETERS`).
 - **When it cannot be signed, `git commit` fails** and says why. Git may add that `user.signingKey` is
-  missing: do not set it.
+  missing: do not set it. After a refusal of the person, ask them before you try again.
 - `git log --show-signature` says whose key it is, and "No principal matched": neither git nor the gateway
-  knows the person. For `git verify-commit` to succeed, make a list:
+  knows the person. For `git verify-commit` to succeed, add the key to a list of your own:
 
   ```
-  echo "me@example.com $(/opt/sekimore/gateway/sekimore -Y key | sed 's/^key:://')" > ~/.allowed_signers
+  echo "me@example.com $(/opt/sekimore/gateway/sekimore -Y key | sed 's/^key:://')" >> ~/.allowed_signers
   git config --global gpg.ssh.allowedSignersFile ~/.allowed_signers
   ```
 

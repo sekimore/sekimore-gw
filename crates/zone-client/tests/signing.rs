@@ -193,11 +193,10 @@ fn a_persons_own_settings_are_no_obstacle() {
         "[gpg]\nformat = ssh\n[gpg \"ssh\"]\nprogram = {program}\ndefaultKeyCommand = {program} -Y key\n"
     );
     fs::write(z.dir.join("last"), last).unwrap();
-    // as the bundle's variables do
+    // as the bundle's variable does
     let last_one = |mut c: Command| {
-        c.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "include.path")
-            .env("GIT_CONFIG_VALUE_0", at("last"));
+        let include = format!("'include.path={}'", at("last"));
+        c.env("GIT_CONFIG_PARAMETERS", include);
         c
     };
     for own in [

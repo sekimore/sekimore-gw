@@ -20,7 +20,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ const LIST: Duration = Duration::from_secs(100);
 /// For a signature: those of other zones may be before it, 40 seconds each at most, or a person at a
 /// dialog. Without a limit a gateway that hangs would hold git for good.
 const SIGN: Duration = Duration::from_secs(300);
+/// For an agent in the container to list its keys.
+const OWN_AGENT: Duration = Duration::from_secs(3);
 /// To learn whether the gateway is there at all.
 const DNS: u16 = 53;
 const LAYER: &str = "/opt/sekimore/libexec";
@@ -146,12 +148,28 @@ fn in_own_agent(key: &[u8]) -> bool {
     if std::env::var_os("SSH_AUTH_SOCK").is_none() {
         return false;
     }
-    let all = Command::new(openssh("ssh-add")).arg("-L").output();
-    all.is_ok_and(|o| {
-        String::from_utf8_lossy(&o.stdout)
+    let mut c = Command::new(openssh("ssh-add"));
+    c.arg("-L").stdin(Stdio::null()).stderr(Stdio::null());
+    output(&mut c, OWN_AGENT).is_some_and(|o| {
+        String::from_utf8_lossy(&o)
             .lines()
             .any(|l| of_line(l).is_some_and(|k| k == key))
     })
+}
+
+/// What `c` prints, if it ends within `limit`: a socket may be there and nobody behind it.
+fn output(c: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    let mut p = c.stdout(Stdio::piped()).spawn().ok()?;
+    let mut out = p.stdout.take()?;
+    let (all, read) = channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = all.send(out.read_to_end(&mut b).map(|_| b));
+    });
+    let b = read.recv_timeout(limit);
+    let _ = p.kill();
+    let _ = p.wait();
+    b.ok()?.ok()
 }
 
 /// The gateway's address, from the bundle this program is in.
@@ -172,7 +190,7 @@ fn connect(to: SocketAddrV4) -> Result<TcpStream, String> {
         if e.kind() != io::ErrorKind::ConnectionRefused {
             format!("the gateway at {} does not answer: {e}", to.ip())
         } else if TcpStream::connect_timeout(&there.into(), CONNECT).is_ok() {
-            "commits are not signed in this zone (any more): git_signing is not in its approved rules, or the person's gateway settings name no key. If that is meant, get the zone's bundle again, or set commit.gpgSign=false".into()
+            "commits are not signed in this zone (any more): git_signing is not in its approved rules, or the person's gateway settings name no key. If that is meant, get the zone's bundle again; until then `git -c commit.gpgSign=false commit`".into()
         } else {
             format!("the gateway at {} does not run now: try again when it does", to.ip())
         }
@@ -353,6 +371,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
     use super::*;
 
@@ -432,5 +451,15 @@ mod tests {
         assert_eq!(found(), brought, "not a program");
         make(&own, 0o755);
         assert_eq!(found(), Path::new("ssh-keygen"));
+    }
+
+    #[test]
+    fn an_agent_in_the_container_that_says_nothing_is_given_up() {
+        let sh = |s: &str, limit| output(Command::new("sh").args(["-c", s]), limit);
+        let long = Duration::from_secs(20);
+        assert_eq!(sh("echo key", long).unwrap(), b"key\n");
+        let t = Instant::now();
+        assert!(sh("echo key; exec sleep 20", SHORT).is_none());
+        assert!(t.elapsed() < Duration::from_secs(10));
     }
 }

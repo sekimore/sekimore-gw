@@ -93,12 +93,10 @@ pub fn of(
         // for who puts it into a container: with another processor it does not run there
         "program": {"path": PROGRAM, "arch": arch(&program.code), "version": crate::VERSION},
         // The same for all rules, as the environment of a container stays what it was at its start.
-        // Git reads this file after all others. One that is not there or empty changes nothing
-        "env": [
-            {"name": "GIT_CONFIG_COUNT", "value": "1"},
-            {"name": "GIT_CONFIG_KEY_0", "value": "include.path"},
-            {"name": "GIT_CONFIG_VALUE_0", "value": format!("{FOLDER}/{SIGNING}")},
-        ],
+        // Git reads this file after all others; one that is not there or empty changes nothing. It is
+        // the variable of `git -c`, in its oldest form, which every git reads. GIT_CONFIG_COUNT takes
+        // three, one with KEY in its name: tools that drop such variables leave a git that only fails
+        "env": [{"name": "GIT_CONFIG_PARAMETERS", "value": format!("'include.path={FOLDER}/{SIGNING}'")}],
     })
 }
 
