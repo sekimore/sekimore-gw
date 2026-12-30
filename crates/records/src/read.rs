@@ -18,7 +18,7 @@ pub struct Page {
     pub records: Vec<Value>,
     /// To go on after; None if these are the last ones
     pub next: Option<u64>,
-    /// Lines met on the way that are not records: a disk or a crash broke them
+    /// Lines among them that are not records: a disk or a crash broke them
     pub damaged: u64,
 }
 
@@ -31,6 +31,8 @@ pub fn page(dir: &Path, segs: &[Segment], after: u64, limit: usize) -> io::Resul
         .saturating_sub(1);
     let mut p = Page::default();
     let (mut last, mut bytes) = (after, 0);
+    // those after the last record of a page are for the page that follows
+    let mut damaged = 0;
     for s in segs.get(from..).unwrap_or_default() {
         let mut b = Vec::new();
         match File::open(path(dir, s.first)) {
@@ -40,7 +42,7 @@ pub fn page(dir: &Path, segs: &[Segment], after: u64, limit: usize) -> io::Resul
         let mut seen = s.first;
         for line in b.split_inclusive(|c| *c == b'\n') {
             let Some((seq, mut v)) = record(line, *s, seen) else {
-                p.damaged += 1;
+                damaged += u64::from(seen > after);
                 continue;
             };
             seen = seq + 1;
@@ -56,9 +58,11 @@ pub fn page(dir: &Path, segs: &[Segment], after: u64, limit: usize) -> io::Resul
             }
             p.records.push(v);
             last = seq;
+            p.damaged += std::mem::take(&mut damaged);
             bytes += size;
         }
     }
+    p.damaged += damaged;
     Ok(p)
 }
 

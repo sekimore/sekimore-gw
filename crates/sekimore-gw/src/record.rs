@@ -68,7 +68,8 @@ fn asked(raw: &str) -> Value {
     if raw.contains(more) {
         return Value::Null;
     }
-    Value::from(text(raw))
+    // so that an escape the client wrote does not look like one of ours
+    Value::from(text(&raw.replace('\\', "\\u{5c}")))
 }
 
 /// The streams of one tenant.
@@ -397,14 +398,19 @@ pub async fn get(r: &Records, rest: &str) -> Result<Value, Refused> {
 
 #[cfg(test)]
 pub fn test_streams() -> Streams {
-    let dir = std::env::temp_dir().join(format!("sekimore-gw-test-{}", std::process::id()));
-    let c = sekimore_gw_config::Records {
-        dir,
-        stream_mib: 8,
-        total_mib: 512,
-    };
+    static R: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
     #[allow(clippy::unwrap_used)]
-    Streams::of(&open(&c).unwrap(), "a")
+    let r = R.get_or_init(|| {
+        // no disk: nothing is written
+        let dir = "/dev/null/records".into();
+        open(&sekimore_gw_config::Records {
+            dir,
+            stream_mib: 8,
+            total_mib: 512,
+        })
+        .unwrap()
+    });
+    Streams::of(r, "a")
 }
 
 #[cfg(test)]
@@ -417,6 +423,7 @@ mod tests {
         assert_eq!(asked("PyPI.org"), "PyPI.org");
         assert_eq!(asked("a\u{1b}[2J\u{202e}\n"), Value::Null);
         assert_eq!(asked("a\u{1b}[2J\u{202e}"), "a\\u{1b}[2J\\u{202e}");
+        assert_eq!(asked("a\\u{202e}"), "a\\u{5c}u{202e}");
         for no in ["a/b", "a?token=x", "user:pw@a", "a b", "a#b", "token=1"] {
             assert_eq!(asked(no), Value::Null, "{no}");
         }
