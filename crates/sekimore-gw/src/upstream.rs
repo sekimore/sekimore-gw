@@ -616,6 +616,7 @@ mod tests {
             events: events.clone(),
             memory: Memory::for_test(),
             signer: Arc::default(),
+            logins: Arc::default(),
         };
         let rt = Runtime::new(t, None, None, Arc::new(shared), records.tenant("a"));
         let hosts = [
