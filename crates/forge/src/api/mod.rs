@@ -145,6 +145,8 @@ enum What {
         variables: Map<String, Value>,
         /// Of what is changed or read in the end
         owner: String,
+        /// That, by its name in the rules
+        subject: String,
     },
     Own(Own),
 }
@@ -360,7 +362,7 @@ impl Exchange {
         }
         let needs = perm(op.needs)?;
         let number = issue.as_ref().map_or(0, |i| i.1);
-        let ex = |owner: &str, repo, wait, variables| Exchange {
+        let ex = |subject: &str, owner: &str, repo, wait, variables| Exchange {
             forge: forge.clone(),
             what: What::Graph {
                 op,
@@ -368,6 +370,7 @@ impl Exchange {
                 number,
                 variables,
                 owner: owner.into(),
+                subject: subject.into(),
             },
             wait,
             delete: None,
@@ -376,8 +379,9 @@ impl Exchange {
             (Some(b), None) => {
                 let board = forge.authorize_board(&b, needs)?;
                 let step = resolve(&board);
+                let (name, owner) = (board.name.clone(), board.owner.clone());
                 (
-                    ex(&board.owner.clone(), None, Wait::BoardId(board), variables),
+                    ex(&name, &owner, None, Wait::BoardId(board), variables),
                     step,
                 )
             }
@@ -385,20 +389,16 @@ impl Exchange {
                 let board = forge.authorize_board(&b, needs)?;
                 let repo = either(forge, &repo, "read")?.0;
                 let step = ask(repo.owner(), format!("/repos/{}/issues/{n}", repo.name));
+                let (name, owner) = (board.name.clone(), board.owner.clone());
                 (
-                    ex(
-                        &board.owner.clone(),
-                        Some(repo),
-                        Wait::Content(board),
-                        variables,
-                    ),
+                    ex(&name, &owner, Some(repo), Wait::Content(board), variables),
                     step,
                 )
             }
             (None, issue) => {
                 let (repo, n) = issue.unwrap_or_default();
                 let repo = forge.authorize(&repo, needs)?.repo().clone();
-                let owner = repo.owner().to_string();
+                let (name, owner) = (repo.name.clone(), repo.owner().to_string());
                 match op.about {
                     About::PullByName => {
                         // the forge takes 31 bits here
@@ -419,7 +419,7 @@ impl Exchange {
                             op.query,
                             Value::Object(variables.clone()),
                         ));
-                        return Ok((ex(&owner, Some(repo), Wait::Main, variables), step));
+                        return Ok((ex(&name, &owner, Some(repo), Wait::Main, variables), step));
                     }
                     About::Thread => {
                         let step = Step::Send(graph(
@@ -427,12 +427,12 @@ impl Exchange {
                             graphql::THREAD_AT,
                             json!({"thread": variables.get("thread")}),
                         ));
-                        return Ok((ex(&owner, Some(repo), Wait::Thread, variables), step));
+                        return Ok((ex(&name, &owner, Some(repo), Wait::Thread, variables), step));
                     }
                     _ => {}
                 }
                 let step = ask(repo.owner(), format!("/repos/{}/pulls/{n}", repo.name));
-                (ex(&owner, Some(repo), Wait::Pull, variables), step)
+                (ex(&name, &owner, Some(repo), Wait::Pull, variables), step)
             }
         })
     }
@@ -565,6 +565,15 @@ impl Exchange {
             What::Rest { call, .. } => call.op.name,
             What::Graph { op, .. } => op.name,
             What::Own(own) => own.op.name,
+        }
+    }
+
+    /// The repository or board it is about, by its name in the rules. For the record.
+    pub fn subject(&self) -> &str {
+        match &self.what {
+            What::Rest { repo, .. } => &repo.name,
+            What::Graph { subject, .. } => subject,
+            What::Own(own) => &own.repo().name,
         }
     }
 
