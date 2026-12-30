@@ -9,6 +9,7 @@ use bytes::Bytes;
 use http_body::{Frame, SizeHint};
 use http_body_util::BodyExt;
 use sekimore_gw_handler::{Body, BoxError};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 
@@ -92,6 +93,41 @@ impl http_body::Body for Timed {
         }
         std::task::ready!(self.idle.as_mut().poll(cx));
         Poll::Ready(Some(Err("the forge sends nothing any more".into())))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// A body that has a place until it has ended or is dropped, which its connection does.
+struct Placed {
+    body: Body,
+    place: Option<OwnedSemaphorePermit>,
+}
+
+pub fn placed(body: Body, place: OwnedSemaphorePermit) -> Body {
+    let place = Some(place);
+    Placed { body, place }.boxed_unsync()
+}
+
+impl http_body::Body for Placed {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let f = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+        if !matches!(f, Some(Ok(_))) {
+            self.place = None;
+        }
+        Poll::Ready(f)
     }
 
     fn is_end_stream(&self) -> bool {

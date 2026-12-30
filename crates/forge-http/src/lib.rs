@@ -44,6 +44,9 @@ use room::{Held, ZoneRoom};
 const PUSHES: usize = 2;
 /// Lists of refs read at once for a push to come. Not among the pushes: those can take long.
 const REFS: usize = 2;
+/// Requests of git at once, from the first byte to the last that the zone takes. What passes is not
+/// kept, but the connections on both sides have buffers, which fill when the zone does not read.
+const GIT: usize = 64;
 /// Calls of the API at once.
 const CALLS: usize = 8;
 
@@ -60,6 +63,7 @@ pub struct Turns {
     pushes: Semaphore,
     refs: Semaphore,
     calls: Semaphore,
+    git: Arc<Semaphore>,
 }
 
 impl Turns {
@@ -71,6 +75,7 @@ impl Turns {
             refs: Semaphore::new(REFS),
             pushes: Semaphore::new(PUSHES),
             calls: Semaphore::new(CALLS),
+            git: Arc::new(Semaphore::new(GIT)),
         })
     }
 }
