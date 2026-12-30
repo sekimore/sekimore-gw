@@ -1430,6 +1430,45 @@ mod tests {
     }
 
     #[test]
+    fn where_deleted_ones_went_gives_way_when_a_fair_share_needs_it() {
+        let d = Dir::new();
+        let limits = Limits {
+            stream: 32 << 10,
+            total: 256 << 10,
+            tenants: 2,
+            ..Limits::default()
+        };
+        let r = open_with(&d, limits, Arc::new(|| 0));
+        let mut sources = Vec::new();
+        for _ in 0..6 {
+            let t = r.tenant("a");
+            sources.push(source(&r, "tenant/a"));
+            for i in 0..limits.caps().allowed {
+                t.first
+                    .see(name(&format!("{i:03}{}", "x".repeat(250))), None);
+                t.first
+                    .see(refused(&format!("{i:03}{}", "x".repeat(250))), None);
+            }
+            until("written", || {
+                lock(&t.dns.queue).is_empty() && r.waiting() == 0
+            });
+            r.deleted("a");
+        }
+        r.tenant("a");
+        let left = || limits.for_tenants() - limits.tenant();
+        let deleted = || {
+            r.list()
+                .iter()
+                .filter(|l| l.deleted)
+                .map(|l| l.bytes)
+                .sum::<u64>()
+        };
+        until("room", || deleted() <= left());
+        let there = |s: &String| r.read(s, FIRST, 0, 1).is_some();
+        assert!(!there(&sources[0]) && there(&sources[5]));
+    }
+
+    #[test]
     fn a_name_that_is_escaped_or_cut_is_known_after_a_restart() {
         let d = Dir::new();
         let long = "\"\\".repeat(200);
