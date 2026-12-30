@@ -1157,8 +1157,16 @@ async fn what_the_rules_do_not_permit_is_marked() {
         of(&every, "pr diff").unwrap().contains("not allowed"),
         of(&every, "pr files").unwrap().contains("not allowed")
     );
+    let label = &description("github")["commands"];
+    let label = label
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "issue label")
+        .unwrap();
+    let why = format!("[not allowed: {}]", label["why"].as_str().unwrap());
     assert!(
-        every.contains("[not allowed: the approved rules permit it on no repository]"),
+        of(&every, "issue label").unwrap().ends_with(&why),
         "{every}"
     );
 }
