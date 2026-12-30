@@ -19,7 +19,10 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri, Version, client, server};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sekimore_gw_core::HandlerKind;
-use sekimore_gw_handler::{self as handler, Body, BoxError, Forward, Refusal, Verdict, full};
+use sekimore_gw_forge_http::ForgeHandler;
+use sekimore_gw_handler::{
+    self as handler, Body, BoxError, Forward, Handler, Refusal, Verdict, full,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -213,7 +216,15 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         shared: &Arc<Shared>,
     ) -> Result<Response<Body>, Stop> {
         let name = self.to.name;
-        let handler = handler::of(self.to.handler);
+        // by the rules it was judged under; without its rules a forge has a handler that refuses
+        let forge = match (self.to.handler, self.to.rules.forge(name)) {
+            (HandlerKind::Forge, Some(f)) => Some(ForgeHandler::of(f.clone(), self.rt.turns())),
+            _ => None,
+        };
+        let handler: &dyn Handler = match &forge {
+            Some(f) => f,
+            None => handler::of(self.to.handler),
+        };
         let checked = handler::target::check(&r, name, handler.reads_escaped_slashes());
         end_to_end(r.headers_mut());
         let r = r.map(|body| {

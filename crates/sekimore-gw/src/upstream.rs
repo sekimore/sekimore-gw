@@ -484,7 +484,7 @@ mod tests {
         TenantRules {
             forges: sekimore_gw_config::rules::forges_of(&p, &set).unwrap(),
             set,
-            handlers: BTreeMap::from([("git.example".into(), HandlerKind::Forward)]),
+            handlers: BTreeMap::new(),
             secrets: Secrets::new(p.secrets(false).unwrap()),
             git_signing: None,
             applied: None,
@@ -591,6 +591,7 @@ mod tests {
         })
         .unwrap();
         let shared = tenant::Shared {
+            room: sekimore_gw_forge_http::Room::new(0),
             resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
             // only here: the forge of the test is at a loopback address
             filter: watch::Sender::new(Arc::new(AddressFilter::new(&[]))),
@@ -653,7 +654,7 @@ mod tests {
             let mut c = Conn::new(self.records.tenant("a"), 1);
             c.allowed("git.example", None);
             let (rules, rec) = (self.rt.rules(), c.requests());
-            let kind = HandlerKind::Forward;
+            let kind = HandlerKind::Forge;
             Own::new(self.rt.clone(), &rules, "git.example", self.port, kind, rec)
         }
 

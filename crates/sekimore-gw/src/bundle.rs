@@ -10,9 +10,12 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use sekimore_gw_forge::relay::Relay;
+use sekimore_gw_forge_http::service;
 use serde_json::{Value, json};
 
 use crate::tenant::TenantRules;
@@ -71,7 +74,7 @@ pub fn of(
     rules: &TenantRules,
 ) -> Value {
     let file = |path: &str, mode: &str, content: &[u8]| json!({"path": path, "mode": mode, "content_base64": BASE64_STANDARD.encode(content)});
-    let services = json!({"format": FORMAT, "gateway": gateway, "services": []});
+    let services = services(gateway, &rules.forges);
     json!({
         "format": FORMAT,
         "name": name,
@@ -90,6 +93,18 @@ pub fn of(
         // only what the approved rules name, and they have no key for that yet
         "env": [],
     })
+}
+
+/// The services the zone's command can call. With several forges it is the first one: they would all
+/// have the same name.
+fn services(gateway: Ipv4Addr, forges: &[Arc<Relay>]) -> Value {
+    let all: Vec<Value> = forges
+        .iter()
+        .take(1)
+        .map(|f| service(f))
+        .map(|(name, url)| json!({"name": name, "url": url}))
+        .collect();
+    json!({"format": FORMAT, "gateway": gateway, "services": all})
 }
 
 /// All settings git gets from the gateway, for `include.path` in the container's own file.
@@ -244,6 +259,17 @@ mod tests {
                 arch(b"#!/bin/sh and more text")
             ),
             (None, None, None)
+        );
+    fn the_command_is_told_where_the_forge_is() {
+        let relay = |y: &str| Arc::new(Relay::new(&serde_yaml_ng::from_str(y).unwrap()).unwrap());
+        let two = [
+            relay("{host: github.com}"),
+            relay("{host: git.example, api: api.git.example}"),
+        ];
+        let one = json!({"name": "github", "url": "https://api.github.com/sekimore/v1/github"});
+        assert_eq!(
+            services([10, 0, 0, 1].into(), &two),
+            json!({"format": 1, "gateway": "10.0.0.1", "services": [one]})
         );
     }
 

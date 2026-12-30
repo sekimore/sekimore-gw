@@ -12,6 +12,7 @@ pub fn of(kind: HandlerKind) -> &'static dyn Handler {
     match kind {
         HandlerKind::ReadOnly => &ReadOnly,
         HandlerKind::Forward => &All,
+        HandlerKind::Forge => &NoForge,
     }
 }
 
@@ -54,6 +55,16 @@ fn read_only(m: &Method, path: &str, query: Option<&str>) -> Result<&'static str
         Method::GET | Method::HEAD | Method::OPTIONS => Ok("read"),
         Method::POST if path.ends_with("/git-upload-pack") => Ok("git-fetch"),
         _ => Err("only reading is permitted here (read-only)"),
+    }
+}
+
+/// The handler of a forge is made from its rules. This is what there is without them.
+struct NoForge;
+
+impl Handler for NoForge {
+    fn judge<'a>(&'a self, _: Request<Body>, _: Arc<dyn Upstream>) -> Judging<'a> {
+        let why = "the approved rules have no forge at this name";
+        Box::pin(std::future::ready(Verdict::Refuse(Refusal::forbidden(why))))
     }
 }
 

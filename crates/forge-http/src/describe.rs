@@ -59,6 +59,11 @@ pub fn args(body: &[u8]) -> Result<Map<String, Value>, String> {
     args.ok_or_else(form)
 }
 
+/// What the zone's command is told of the service of a forge: its name and its address.
+pub fn service(relay: &Relay) -> (&'static str, String) {
+    (NAME, format!("https://{}{OWN}{NAME}", relay.api))
+}
+
 pub fn services() -> Value {
     json!({
         "protocol": PROTOCOL,
