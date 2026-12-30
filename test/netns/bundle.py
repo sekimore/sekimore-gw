@@ -169,8 +169,9 @@ ba, bb = bundle("a"), bundle("b")
 files = {f["path"]: base64.b64decode(f["content_base64"]) for f in ba["files"]}
 program, licenses = files.pop("sekimore", b""), files.pop("sekimore.licenses.txt", b"")
 files = {k: v.decode() for k, v in files.items()}
-c("keys", {k: v for k, v in ba.items() if k not in ("files", "program")}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER, "env": []})
-c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "services.json": "0444", "sekimore": "0555", "sekimore.licenses.txt": "0444"})
+c("keys", {k: v for k, v in ba.items() if k not in ("files", "program")}, {"format": 1, "name": "a", "instance": None, "folder": FOLDER,
+  "env": [{"name": n, "value": v} for n, v in (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "include.path"), ("GIT_CONFIG_VALUE_0", FOLDER + "/gitconfig-signing"))]})
+c("files", {f["path"]: f["mode"] for f in ba["files"]}, {"ca.crt": "0444", "gitconfig": "0444", "gitconfig-signing": "0444", "allowed_signers": "0444", "services.json": "0444", "sekimore": "0555", "sekimore.licenses.txt": "0444"})
 c("the program", ba["program"], {"path": "sekimore", "arch": sh("dpkg", "--print-architecture").stdout.strip(), "version": sh("sekimore-gw", "--version").stdout.split()[-1]})
 c("its licences", [t in licenses.decode() for t in ("Apache License", "GNU LESSER GENERAL PUBLIC LICENSE", "rustls")], [True] * 3)
 c("nothing of who built it", [p for p in (b"/home/", b"/root/.cargo", b"/.cargo/") if p in program or p in open(os.path.realpath("/usr/bin/sekimore-gw"), "rb").read()], [])
@@ -185,7 +186,7 @@ c("the CLI", (p.returncode, p.stdout, p.stderr, {n: open(D + "/out/" + n, "rb").
 p = sh("sekimore-gw", "bundle", "a", D + "/out")
 c("not over what is there", (p.returncode, p.stderr.count("\n")), (1, 1))
 c("the CLI, --json", json.loads(sh("sekimore-gw", "bundle", "a", "--json").stdout), ba)
-c.done("four files and no variable, the program for this processor with its version and licences; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
+c.done("the files and the variables, the same for each tenant; the program for this processor with its version and licences; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
 
 # --- bundle.clients
 c = Checks("bundle.clients")

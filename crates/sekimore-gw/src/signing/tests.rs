@@ -217,6 +217,29 @@ async fn a_new_stream_ends_the_request_on_the_one_before() {
     closed(&mut old).await;
 }
 
+/// Git with many jobs: more connections than are served at once wait, and none is hung up on.
+#[tokio::test]
+async fn more_connections_than_places_wait() {
+    let shared = Shared::for_tests();
+    let rt = tenant(&shared);
+    tokio::spawn(answers(host(&shared)));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = l.local_addr().unwrap();
+    tokio::spawn(rt.clone().accept(l, Fingerprint::of(&key())));
+    let mut all = vec![];
+    for _ in 0..CONNECTIONS * 2 {
+        let mut c = TcpStream::connect(to).await.unwrap();
+        c.write_all(&framed(&sign(1))).await.unwrap();
+        all.push(c);
+    }
+    for mut c in all {
+        assert_eq!(
+            receive(&mut c, MAX_REPLY).await.unwrap(),
+            signature(&sign(1))
+        );
+    }
+}
+
 /// Who hangs up while it waits for its turn gives its place back, and the host is not asked for it.
 #[tokio::test]
 async fn a_client_that_leaves_the_queue_is_not_asked_for() {
@@ -256,7 +279,10 @@ async fn a_pause_after_no_is_the_tenants_own() {
     });
     assert_eq!(ask(&a, &sign(1)).await.unwrap(), REFUSAL);
     let e = ask(&a, &sign(3)).await.unwrap_err();
-    assert!(e.contains("pause"), "{e}");
+    assert!(
+        e.contains("pause") && e.ends_with("try again in 2 seconds"),
+        "{e}"
+    );
     assert!(ask(&b, &sign(2)).await.is_ok());
     tokio::time::sleep(PAUSE).await;
     assert_eq!(ask(&a, &sign(3)).await.unwrap(), signature(&sign(3)));
