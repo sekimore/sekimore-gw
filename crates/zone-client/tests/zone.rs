@@ -1,0 +1,777 @@
+//! The client against a stand-in for the gateway, over TLS with a tenant's CA: what a user of the
+//! command sees. The stand-in refuses arguments that the description does not have, and pages as
+//! the service says it does. `github.json` is made from the service's document, and the answers of
+//! the forge are written from memory: both have to be compared with the real ones.
+#![allow(clippy::unwrap_used)]
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use sekimore_gw_egress::tls::Ca;
+use sekimore_gw_zone_client::api::Place;
+use sekimore_gw_zone_client::run::{Out, run};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct Reply {
+    status: u16,
+    link: Option<String>,
+    body: String,
+}
+
+fn ok(v: Value) -> Reply {
+    text(200, &v.to_string())
+}
+
+fn text(status: u16, body: &str) -> Reply {
+    Reply {
+        status,
+        link: None,
+        body: body.into(),
+    }
+}
+
+/// A page of a REST list, under a name of its own when `key` is not empty.
+fn page(args: &Value, key: &str, all: &[Value]) -> Reply {
+    let n = |k: &str, or: usize| args[k].as_u64().map_or(or, |n| n as usize);
+    let (per, page) = (n("per_page", 30), n("page", 1));
+    let items: Vec<Value> = all
+        .iter()
+        .skip((page - 1) * per)
+        .take(per)
+        .cloned()
+        .collect();
+    let mut r = ok(if key.is_empty() {
+        json!(items)
+    } else {
+        json!({"total_count": all.len(), key: items})
+    });
+    if page * per < all.len() {
+        r.link = Some(format!(
+            "<https://api.example/x?per_page={per}&page={}>; rel=\"next\"",
+            page + 1
+        ));
+    }
+    r
+}
+
+type Answers = dyn Fn(&str, &Value) -> Reply + Send + Sync;
+
+struct Zone {
+    place: Place,
+    asked: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn description(service: &str) -> Value {
+    match service {
+        "github" => serde_json::from_str(include_str!("github.json")).unwrap(),
+        _ => {
+            json!({"protocol": 1, "name": "notes", "source": "plugin", "about": "Short notes", "guide": "x", "commands": [
+            {"name": "note add", "about": "Add a note", "permission": "notes:write", "reply": "message", "args": [
+                {"name": "text", "required": true, "help": "The note"}, {"name": "tag", "kind": "list"}, {"name": "pin", "kind": "bool"}]},
+            {"name": "note list", "about": "List the notes", "permission": "notes:read", "reply": "message", "target": true},
+            {"name": "note draw", "about": "Draw", "permission": "notes:read", "requires": ["canvas"]},
+            {"name": "note burn", "about": "Burn", "permission": "notes:burn", "allowed": false, "why": "the rules do not have notes:burn"}]})
+        }
+    }
+}
+
+/// Only what the description has, as the gateway does it.
+fn mistake(service: &str, name: &str, body: &Value) -> Option<String> {
+    let d = description(service);
+    let words = name.replace('.', " ");
+    let Some(c) = d["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == words)
+    else {
+        return Some(format!("no operation {name}"));
+    };
+    let args = c["args"].as_array().cloned().unwrap_or_default();
+    let given = body["args"].as_object()?;
+    for (k, v) in given {
+        let Some(a) = args.iter().find(|a| a["name"] == *k) else {
+            return Some(format!("{name}: unknown {k}"));
+        };
+        let fits = match a["kind"].as_str().unwrap_or("string") {
+            "string" => v.is_string(),
+            "int" => v.is_i64() || v.is_null(),
+            "bool" => v.is_boolean(),
+            "list" => v.is_array(),
+            _ => true,
+        };
+        if !fits {
+            return Some(format!("{name}: {k} is of the wrong kind"));
+        }
+    }
+    let missing = args
+        .iter()
+        .find(|a| a["required"] == true && !given.contains_key(a["name"].as_str().unwrap()));
+    missing.map(|a| format!("{name}: {} is missing", a["name"]))
+}
+
+async fn zone(
+    shown_ca: Option<Ca>,
+    answers: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
+) -> Zone {
+    let ca = Ca::new("sandbox").unwrap();
+    static ZONES: AtomicUsize = AtomicUsize::new(0);
+    let n = ZONES.fetch_add(1, Ordering::Relaxed);
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("zone-{n}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("ca.crt"), ca.pem()).unwrap();
+    let service =
+        |n: &str| json!({"name": n, "url": format!("https://api.example/sekimore/v1/{n}")});
+    let services = json!({"format": 1, "services": [service("github"), service("notes")]});
+    std::fs::write(folder.join("services.json"), services.to_string()).unwrap();
+    let tls = shown_ca.unwrap_or(ca).server("api.example").unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(tls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let place = Place {
+        folder,
+        resolv_conf: "/nonexistent".into(),
+        address: Some(listener.local_addr().unwrap()),
+    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (log, answers): (_, Arc<Answers>) = (asked.clone(), Arc::new(answers));
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let Ok(mut s) = tls.accept(tcp).await else {
+                continue;
+            };
+            let mut got = Vec::new();
+            let (path, body) = loop {
+                let mut b = [0; 4096];
+                let n = s.read(&mut b).await.unwrap_or(0);
+                got.extend_from_slice(&b[..n]);
+                let t = String::from_utf8_lossy(&got).into_owned();
+                let Some((head, body)) = t.split_once("\r\n\r\n") else {
+                    assert!(n > 0);
+                    continue;
+                };
+                let head = head.to_lowercase();
+                assert!(
+                    head.contains("host: api.example") && head.contains("sekimore-protocol: 1"),
+                    "{head}"
+                );
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "));
+                if body.len() >= length.map_or(0, |l| l.parse().unwrap()) {
+                    break (
+                        head.split(' ').nth(1).unwrap().to_string(),
+                        body.to_string(),
+                    );
+                }
+            };
+            let path = path.strip_prefix("/sekimore/v1/").unwrap();
+            let (service, rest) = path.split_once("/operations").unwrap();
+            let r = match rest.strip_prefix('/') {
+                None => ok(description(service)),
+                Some(name) => {
+                    let body: Value = serde_json::from_str(&body).unwrap();
+                    log.lock()
+                        .unwrap()
+                        .push((name.to_string(), body["args"].clone()));
+                    match mistake(service, name, &body) {
+                        Some(m) => text(
+                            400,
+                            &json!({"message": m, "kind": "bad_request"}).to_string(),
+                        ),
+                        None => answers(name, &body["args"]),
+                    }
+                }
+            };
+            if r.status == 0 {
+                continue;
+            }
+            let link = r.link.map_or(String::new(), |l| format!("link: {l}\r\n"));
+            let head = format!(
+                "HTTP/1.1 {} x\r\ncontent-length: {}\r\n{link}connection: close\r\n\r\n",
+                r.status,
+                r.body.len()
+            );
+            let _ = s.write_all((head + &r.body).as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+    Zone { place, asked }
+}
+
+impl Zone {
+    /// Exit code, stdout, stderr.
+    async fn sh(&self, line: &str) -> (i32, String, String) {
+        let args: Vec<String> = line
+            .split_whitespace()
+            .map(|w| w.replace('_', " "))
+            .collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let o = Out {
+            out: &mut out,
+            err: &mut err,
+        };
+        let code = run(&args, &self.place, o).await;
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    async fn good(&self, line: &str) -> String {
+        let (code, out, err) = self.sh(line).await;
+        assert_eq!((code, err.as_str()), (0, ""), "{line}: {out}");
+        out
+    }
+
+    async fn bad(&self, line: &str) -> (i32, String) {
+        let (code, out, err) = self.sh(line).await;
+        assert_eq!(out, "", "{line}");
+        (code, err)
+    }
+}
+
+fn issue(n: u64, is_pull: bool) -> Value {
+    let mut v = json!({"number": n, "title": format!("t{n}"), "state": "open", "user": {"login": "ann"}, "comments": 2, "updated_at": "2026-12-30T00:00:00Z"});
+    if is_pull {
+        v["pull_request"] = json!({});
+    }
+    v
+}
+
+const R: &str = "--repo org/app";
+
+#[tokio::test]
+async fn an_issue_list_is_paged_and_says_when_there_is_more() {
+    // 5 issues among 2 pull requests
+    let z = zone(None, |op, a| {
+        assert_eq!(op, "issue.list");
+        let n = if a["state"] == "closed" { 0 } else { 7 };
+        page(
+            a,
+            "",
+            &(1..=n)
+                .map(|i| issue(i, i == 2 || i == 6))
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await;
+    let row = |n: u64| format!("#{n} [open] t{n} (ann, 2 comments)\n");
+    let more = |c: &str| {
+        format!("(more on GitHub: --after {c} for the next page, or --all for every page)\n")
+    };
+    assert_eq!(
+        z.good(&format!("github issue list --state closed {R}"))
+            .await,
+        "no closed issues\n"
+    );
+    assert_eq!(
+        z.good(&format!("github issue list {R}")).await,
+        [1, 3, 4, 5, 7].map(row).concat()
+    );
+    // exactly one page: nothing about more
+    assert_eq!(
+        z.good(&format!("github issue list --limit 5 {R}")).await,
+        [1, 3, 4, 5, 7].map(row).concat()
+    );
+    assert_eq!(
+        z.good(&format!("github issue list --limit 2 {R}")).await,
+        row(1) + &row(3) + &more("1.3.100")
+    );
+    assert_eq!(
+        z.good(&format!("github issue list --limit 2 --after 1.3.100 {R}"))
+            .await,
+        row(4) + &row(5) + &more("1.6.100")
+    );
+    assert_eq!(
+        z.good(&format!("github issue list --limit 2 --after 1.6.100 {R}"))
+            .await,
+        row(7)
+    );
+    // never more than a hundred at once
+    z.good(&format!("github issue list --limit 500 {R}")).await;
+    assert_eq!(z.asked.lock().unwrap().last().unwrap().1["per_page"], 100);
+    // over the forge's pages
+    assert_eq!(
+        z.good(&format!("github issue list --limit 2 --after 1.0.3 {R}"))
+            .await,
+        row(1) + &row(3) + &more("2.0.3")
+    );
+    assert_eq!(
+        z.good(&format!("github issue list --limit 9 --after 2.0.3 {R}"))
+            .await,
+        [4, 5, 7].map(row).concat()
+    );
+    let (code, out, err) = z
+        .sh(&format!("github issue list --json --limit 1 {R}"))
+        .await;
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (code, v[0]["number"].as_u64(), v[0]["author"].as_str()),
+        (0, Some(1), Some("ann"))
+    );
+    assert_eq!(
+        err,
+        "sgw-agent: (more on GitHub: --after 1.2.100 for the next page)\n"
+    );
+    let v: Value =
+        serde_json::from_str(&z.good(&format!("github issue list --json --all {R}")).await)
+            .unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 5);
+    let (code, err) = z.bad(&format!("github issue list --after 7 {R}")).await;
+    assert!(
+        code == 1 && err.contains("--after takes the cursor a previous page printed"),
+        "{err}"
+    );
+    assert_eq!(
+        z.bad(&format!("github issue list --all --after 2.0.3 {R}"))
+            .await
+            .0,
+        2
+    );
+}
+
+#[tokio::test]
+async fn pull_requests_are_narrowed_here_and_no_page_is_lost() {
+    let z = zone(None, |_, a| {
+        let one = |n: u64| {
+            json!({"number": n, "title": "t", "state": "open", "draft": n % 2 == 0, "user": {"login": if n > 240 { "Bob" } else { "ann" }},
+            "base": {"ref": "main"}, "head": {"ref": "b"}, "labels": [{"name": "Bug"}], "updated_at": "2026-12-30T00:00:00Z"})
+        };
+        page(a, "", &(1..=250).map(one).collect::<Vec<_>>())
+    })
+    .await;
+    let out = z
+        .good(&format!(
+            "github pr list --author bob --labels bug --no-draft --since 2026-12-01 --limit 4 {R}"
+        ))
+        .await;
+    assert_eq!(
+        out,
+        "#241 [open] t (Bob, main ← b, updated 2026-12-30)\n#243 [open] t (Bob, main ← b, updated 2026-12-30)\n#245 [open] t (Bob, main ← b, updated 2026-12-30)\n#247 [open] t (Bob, main ← b, updated 2026-12-30)\n(more on GitHub: --after 3.48.100 for the next page, or --all for every page)\n"
+    );
+    assert_eq!(
+        z.good(&format!("github pr list --all {R}"))
+            .await
+            .lines()
+            .count(),
+        250
+    );
+    assert_eq!(
+        z.good(&format!("github pr list --author eve {R}")).await,
+        "no open pull requests\n"
+    );
+    assert_eq!(
+        z.bad(&format!("github pr list --draft --no-draft {R}"))
+            .await
+            .0,
+        2
+    );
+}
+
+fn pull(n: u64) -> Value {
+    json!({"number": n, "title": "a\u{1b}[2J", "state": "open", "user": {"login": "ann"}, "base": {"ref": "main"}, "head": {"ref": "b", "sha": "c0ffee"},
+        "changed_files": 1, "additions": 2, "deletions": 1, "comments": 3, "review_comments": 4, "html_url": "https://git.example/org/app/pull/5",
+        "body": "one\r\ntwo\u{202e}", "merged": false, "mergeable": true})
+}
+
+#[tokio::test]
+async fn a_failed_or_pending_check_is_seen_also_on_the_last_page() {
+    let z = zone(None, |op, a| match op {
+        "pr.view" => ok(pull(a["number"].as_u64().unwrap())),
+        "ci.checks" => {
+            assert_eq!(a["ref"], "c0ffee");
+            let check = |n: u64| json!({"name": format!("c{n}"), "status": "completed", "conclusion": if n == 120 { "failure" } else { "success" }});
+            page(a, "check_runs", &(1..=120).map(check).collect::<Vec<_>>())
+        }
+        _ => page(a, "statuses", &[json!({"context": "ext", "state": "pending"})]),
+    })
+    .await;
+    let out = z.good(&format!("github pr status --number 5 {R}")).await;
+    assert!(
+        out.starts_with("PR #5 [open] checks: failure (121 total)\n  ✓ success      c1\n"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("  ✗ failure      c120\n  … pending      ext\n"),
+        "{out}"
+    );
+    let v: Value = serde_json::from_str(
+        &z.good(&format!("github pr status --number 5 --json {R}"))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            v["rollup"].as_str(),
+            v["head_sha"].as_str(),
+            v["mergeable"].as_bool()
+        ),
+        (Some("failure"), Some("c0ffee"), Some(true))
+    );
+    assert_eq!(
+        z.good(&format!("github pr view --number 5 {R}")).await,
+        "#5 a\\u{1b}[2J [open] main ← b by ann\n1 files +2 -1, 3 comments (4 on the diff)\nhttps://git.example/org/app/pull/5\n\none\ntwo\\u{202e}\n"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_lies_or_breaks_is_no_result() {
+    let z = zone(None, |op, a| match (op, a["number"].as_u64()) {
+        // another pull request than asked for
+        ("pr.view", Some(1)) => ok(pull(2)),
+        ("pr.view", _) => ok(pull(a["number"].as_u64().unwrap())),
+        // fewer than there are
+        ("ci.checks", _) => {
+            ok(json!({"total_count": 2, "check_runs": [{"name": "a", "conclusion": "success"}]}))
+        }
+        // the next page is this page
+        ("issue.list", _) if a["state"] == "all" => Reply {
+            link: Some("<https://api.example/x?page=1>; rel=\"next\"".into()),
+            ..page(a, "", &[issue(1, false)])
+        },
+        ("issue.list", _) if a["state"] == "closed" => text(200, "<html>"),
+        ("issue.list", _) => ok(json!({"a": [], "b": []})),
+        // no answer at all
+        ("issue.view", _) => text(0, ""),
+        _ => text(502, "\u{1b}]0;x\u{7}"),
+    })
+    .await;
+    for (line, why) in [
+        (
+            "pr view --number 1",
+            "the answer is not about pull request #1",
+        ),
+        ("pr status --number 3", "the forge gave only 1 of 2"),
+        ("issue list --state all", "names the same page again"),
+        ("issue list --state closed", "it is not JSON"),
+        ("issue list", "it is no list"),
+        ("issue view --number 1", "sgw-agent: "),
+        ("ci jobs --run-id 4", "denied: HTTP 502: \\u{1b}]0;x\\u{7}"),
+    ] {
+        let (code, err) = z.bad(&format!("github {line} {R}")).await;
+        assert!(code == 1 && err.contains(why), "{line}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_is_said_in_the_gateways_words() {
+    let z = zone(None, |_, _| text(403, &json!({"message": "sekimore-gw: org/x: not in the rules", "kind": "repo_not_in_rules"}).to_string())).await;
+    let (code, err) = z.bad("github pr view --number 1 --repo org/x").await;
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "sgw-agent: sekimore-gw: org/x: not in the rules\n")
+    );
+    let (code, err) = z.bad("github ci runs --ref main --repo org/x").await;
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            1,
+            "sgw-agent: denied: sekimore-gw: org/x: not in the rules\n"
+        )
+    );
+    // mistakes of the command line, before anything is sent
+    z.asked.lock().unwrap().clear();
+    for line in [
+        "github pr view",
+        "github pr view --number x",
+        "github pr view --number 1 --jsn",
+        "github pr",
+        "github nothing",
+        "pr view --number 1",
+        "jira x",
+        "",
+    ] {
+        assert_eq!(z.bad(&format!("{line} {R}")).await.0, 2, "{line}");
+    }
+    assert!(z.asked.lock().unwrap().is_empty());
+    let (code, err) = z.bad("pr list").await;
+    assert!(code == 2 && err.contains("sgw-agent github pr"), "{err}");
+    let (code, err) = z.bad("github search x").await;
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "sgw-agent: this gateway has no `github search x`\n")
+    );
+}
+
+#[tokio::test]
+async fn a_gateway_with_the_ca_of_another_tenant_gets_nothing() {
+    let z = zone(Some(Ca::new("other").unwrap()), |_, _| unreachable!()).await;
+    let (code, err) = z.bad(&format!("github pr view --number 1 {R}")).await;
+    assert!(
+        code == 1
+            && err.contains("does not show the certificate of this container's gateway files"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_long_log_is_read_from_its_end() {
+    let z = zone(None, |op, a| match op {
+        "ci.jobs" => page(
+            a,
+            "jobs",
+            &[
+                json!({"id": 1, "name": "ok", "conclusion": "success"}),
+                json!({"id": 2, "name": "bad", "conclusion": "failure"}),
+                json!({"id": 3, "name": "z", "conclusion": "success"}),
+            ],
+        ),
+        _ => text(
+            200,
+            &(0..1000)
+                .map(|n| format!("\u{1b}[31mline {n}\u{1b}[0m\u{7}\n"))
+                .collect::<String>(),
+        ),
+    })
+    .await;
+    let (code, out, err) = z
+        .sh(&format!("github ci log --run-id 9 --window 2 {R}"))
+        .await;
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "line 998\\u{7}\nline 999\\u{7}\n")
+    );
+    assert_eq!(
+        err,
+        "== bad [failure] lines 998..1000 / 1000\n-- more above. next: sgw-agent github ci log --job-id 2 --before 998 --window <n>\n"
+    );
+    let (_, out, err) = z
+        .sh(&format!("github ci log --job-id 2 --before 1 {R}"))
+        .await;
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        ("line 0\\u{7}\n", "== job 2 lines 0..1 / 1000\n")
+    );
+}
+
+#[tokio::test]
+async fn comments_are_read_by_a_window_and_have_their_conversation() {
+    let z = zone(None, |op, a| {
+        let one = |n: u64| json!({"id": n, "user": {"login": "ann"}, "created_at": format!("2026-12-01T00:00:{n:02}Z"), "body": format!("b{n}")});
+        match op {
+            "issue.comments" => page(a, "", &(1..=3).map(one).collect::<Vec<_>>()),
+            "pr.reviews" => page(a, "", &[]),
+            "pr.review_comments" => {
+                let mut v = one(9);
+                v["path"] = "a.rs".into();
+                v["line"] = 3.into();
+                page(a, "", &[v])
+            }
+            _ => ok(json!({"data": {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [{"id": "PRRT_1", "isResolved": false, "comments": {"nodes": [{"databaseId": 9}]}}]}}}})),
+        }
+    })
+    .await;
+    let out = z
+        .good(&format!("github pr comments --number 5 --limit 2 {R}"))
+        .await;
+    assert_eq!(
+        out,
+        "2026-12-01 ann    [comment]\n  b1\n\n2026-12-01 ann    [comment]\n  b2\n\n2026-12-01 ann    a.rs:3  #9  thread PRRT_1\n  b9\n\n(more on GitHub: this is the oldest 2 of each kind; read further with --limit, up to 1000)\n(the next 2 of each kind: --offset 2)\n"
+    );
+    assert_eq!(
+        z.good(&format!(
+            "github issue comments --number 5 --limit 2 --offset 2 {R}"
+        ))
+        .await,
+        "2026-12-01 ann    [comment]\n  b3\n"
+    );
+    assert_eq!(
+        z.good(&format!("github issue comments --number 5 --limit 3 {R}"))
+            .await
+            .matches("more on")
+            .count(),
+        0
+    );
+    assert!(
+        z.good(&format!("github issue comments --number 5 --last 1 {R}"))
+            .await
+            .starts_with(
+                "2026-12-01 ann    [comment]\n  b3\n\n(more on GitHub: this is the newest 1"
+            )
+    );
+    assert_eq!(
+        z.bad(&format!(
+            "github issue comments --number 5 --last 1 --limit 2 {R}"
+        ))
+        .await
+        .0,
+        2
+    );
+}
+
+#[tokio::test]
+async fn files_and_a_diff() {
+    let z = zone(None, |_, a| match a["number"].as_u64() {
+        Some(1) => page(a, "", &[]),
+        _ => page(a, "", &[json!({"filename": "a b.rs", "status": "modified", "additions": 2, "deletions": 0, "patch": "@@ -1 +4,2 @@\n+x\n+y"}), json!({"filename": "c.png", "status": "added", "additions": 0, "deletions": 0})]),
+    })
+    .await;
+    assert_eq!(
+        z.good(&format!("github pr files --number 1 {R}")).await,
+        "PR #1 touches no files\n"
+    );
+    assert_eq!(
+        z.good(&format!("github pr files --number 2 {R}")).await,
+        "modified   +2     -0     a b.rs\nadded      +0     -0     c.png  (no patch: binary, or too large for GitHub to diff)\n2 files, +2 -0. sgw-agent github pr diff --number 2 --path <path>\n"
+    );
+    let (code, out, err) = z
+        .sh(&format!("github pr diff --number 2 --window 2 {R}"))
+        .await;
+    assert_eq!((code, out.as_str()), (0, "@@ -1 +4,2 @@\n    4 + add  x\n"));
+    assert_eq!(
+        err,
+        "== a b.rs  modified  +2 -0  (file 1/2)\n-- more of a b.rs. next: sgw-agent github pr diff --number 2 --path 'a b.rs' --before 2\n"
+    );
+    let (_, out, err) = z
+        .sh(&format!(
+            "github pr diff --number 2 --path a_b.rs --before 2 {R}"
+        ))
+        .await;
+    assert_eq!(
+        (out.as_str(), err.lines().last()),
+        (
+            "    5 + add  y\n",
+            Some("-- next file: sgw-agent github pr diff --number 2 --path c.png")
+        )
+    );
+    assert!(
+        z.bad(&format!("github pr diff --number 2 --path nope {R}"))
+            .await
+            .1
+            .contains("#2 does not touch nope")
+    );
+}
+
+#[tokio::test]
+async fn sub_issues_tasks_and_runs() {
+    let z = zone(None, |op, a| match op {
+        "issue.sub_issues" if a["number"] == 1 => page(a, "", &[]),
+        "issue.sub_issues" => page(
+            a,
+            "",
+            &[
+                json!({"number": 7, "title": "x", "state": "closed", "repository_url": "https://api.example/repos/org/app"}),
+                json!({"number": 8, "title": "y", "state": "open", "repository_url": "https://api.example/repos/org/lib"}),
+                json!({"hidden": true}),
+            ],
+        ),
+        "issue.tasks" => ok(json!({"tasks": [{"id": "dc1883", "checked": true, "text": "do it", "heading": "Plan", "parent": ""}]})),
+        "ci.runs" => {
+            assert_eq!(a["ref"], "v1");
+            page(a, "workflow_runs", &[json!({"id": 1, "name": "ci", "event": "push", "status": "queued", "conclusion": null, "created_at": "2026-12-30T00:00:00Z"})])
+        }
+        _ => unreachable!(),
+    })
+    .await;
+    assert_eq!(
+        z.good(&format!("github issue sub list --number 1 {R}"))
+            .await,
+        "#1 has no sub-issues\n"
+    );
+    assert_eq!(
+        z.good(&format!("github issue sub list --number 2 {R}"))
+            .await,
+        "#7 [closed] x\norg/lib#8 [open] y\n1 more in repositories this project cannot read, not shown\n"
+    );
+    assert_eq!(
+        z.good(&format!("github issue tasks --number 2 {R}")).await,
+        "dc1883 [x] do it   (Plan)\n"
+    );
+    assert_eq!(
+        z.good(&format!("github ci runs --ref v1 {R}")).await,
+        "ci [queued] event=push run_id=1 2026-12-30T00:00:00Z\n"
+    );
+}
+
+/// A service nobody knew of when this program was built.
+#[tokio::test]
+async fn a_new_service_has_its_commands_without_a_new_client() {
+    let z = zone(None, |op, a| match op {
+        "note.add" if a["text"] == "lost" => text(0, ""),
+        "note.add" => {
+            assert_eq!(*a, json!({"text": "hi", "tag": ["a", "b"], "pin": true}));
+            ok(json!({"message": "added note 1", "data": {"id": 1}}))
+        }
+        _ => ok(json!({"data": [{"id": 1}]})),
+    })
+    .await;
+    assert_eq!(
+        z.good("notes note add --text hi --tag a --tag b --pin")
+            .await,
+        "added note 1\n"
+    );
+    assert_eq!(
+        z.good("notes note list --target ops").await,
+        "[\n  {\n    \"id\": 1\n  }\n]\n"
+    );
+    let help = z.good("notes --help").await;
+    assert!(
+        help.starts_with("Short notes (plugin)\n")
+            && help.contains("  notes note add  Add a note\n"),
+        "{help}"
+    );
+    assert!(!help.contains("draw") && !help.contains("burn"), "{help}");
+    let help = z.good("notes --help --show-unavailable").await;
+    assert!(
+        help.contains("note draw  Draw [not available: needs canvas")
+            && help.contains("note burn  Burn [not allowed: the rules do not have notes:burn]"),
+        "{help}"
+    );
+    assert!(
+        z.good("notes note add --help")
+            .await
+            .contains("--text <TEXT>")
+    );
+    // a write whose answer is lost is not said to have failed
+    let (code, err) = z.bad("notes note add --text lost").await;
+    assert!(
+        code == 1 && err.contains("It may have been carried out: look before you send it again"),
+        "{err}"
+    );
+    let (code, err) = z.bad("notes note draw").await;
+    assert!(code == 1 && err.contains("needs canvas"), "{err}");
+}
+
+#[tokio::test]
+async fn a_command_that_0_3_did_not_have_is_made_of_the_description() {
+    let z = zone(None, |op, a| {
+        assert_eq!((op, a), ("repo.view", &json!({"repo": "org/app"})));
+        ok(json!({"full_name": "org/app"}))
+    })
+    .await;
+    assert_eq!(
+        z.good(&format!("github repo view {R}")).await,
+        "{\n  \"full_name\": \"org/app\"\n}\n"
+    );
+    let who = z.good("whoami").await;
+    assert!(
+        who.contains("org/app (read-write)")
+            && who.ends_with("notes: Short notes (plugin) (sgw-agent notes --help)\n"),
+        "{who}"
+    );
+}
+
+#[tokio::test]
+async fn without_the_gateways_files_it_says_what_is_missing() {
+    let place = Place {
+        folder: "/nonexistent".into(),
+        ..Place::default()
+    };
+    let z = Zone {
+        place,
+        asked: Arc::default(),
+    };
+    let (code, err) = z.bad("github pr list").await;
+    assert!(
+        code == 1
+            && err.contains("/nonexistent/services.json")
+            && err.contains("A person has to look at it"),
+        "{err}"
+    );
+}
