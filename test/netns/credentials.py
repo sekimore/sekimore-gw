@@ -171,6 +171,10 @@ def secrets(what, z="a", more=""):
     return apply(z, "allow_domains: [%s]\nsecrets: {%s}\n%s" % (", ".join(NAMES), what, more))
 
 
+def secret_of(record):
+    return record.get("data", record).get("secret")
+
+
 def forget(name):
     return api("POST", "/v1/secrets/%s/forget" % name)
 
@@ -232,8 +236,11 @@ n = len(saw())
 r = curl("a", "-X", "POST", "-d", "x", "https://read.example/x")
 c("a write", (r[0], len(saw()) - n), ("403", 0))
 c("the row", (kept(), tenants()["a"]["domain_handlers"]), ({"npm": True, "key": True}, {"read.example": "read-only", "all.example": "read-only"}))
-records = api("GET", "/v1/records/tenant/a/conn?limit=1000")[1]["records"]
-c("recorded by name", [x["data"].get("secret") for x in records if x["event"] == "request"] if records and "data" in records[0] else [x.get("secret") for x in records if x["event"] == "request"], ["npm", "npm", "key"])
+page, records = 0, []
+while page is not None:  # those of the rows before are there as well
+    r = api("GET", "/v1/records/tenant/a/conn?limit=1000&after=%d" % page)[1]
+    page, records = r["next"], records + r["records"]
+c("recorded by name", [secret_of(r) for r in records if r["event"] == "request"][-3:], ["npm", "npm", "key"])
 c.done("asked for at the first request and once; the server gets it as the rules say, and none of the zone's own headers for it; a write is refused and not sent; the records name the secret")
 
 # --- secrets.echo
