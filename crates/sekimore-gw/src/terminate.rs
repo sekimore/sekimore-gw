@@ -274,8 +274,11 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         };
         let mut request = upstream_request(name, request, shared).map_err(Stop::Failed)?;
         let rules = self.rt.rules();
-        // a secret only for what the handler these rules have for the name let through
-        if rules.handler(name) != Some(self.to.handler) {
+        // a secret only for what the handler these rules have for the name let through, and that of a
+        // forge by the same rules of the forge
+        if rules.handler(name) != Some(self.to.handler)
+            || rules.forge(name) != self.to.rules.forge(name)
+        {
             return Err(Stop::Failed(format!("{name} is no longer allowed")));
         }
         let secret = match rules.secrets.for_host(name) {
