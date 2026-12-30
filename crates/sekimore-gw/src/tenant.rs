@@ -226,6 +226,8 @@ struct LogBudget {
     tokens: f64,
     at: Instant,
     suppressed: u64,
+    /// Somebody waits for the end of the flood.
+    watched: bool,
 }
 
 impl LogBudget {
@@ -234,6 +236,7 @@ impl LogBudget {
             tokens: LOG_BURST,
             at: Instant::now(),
             suppressed: 0,
+            watched: false,
         }))
     }
 
@@ -242,23 +245,34 @@ impl LogBudget {
     }
 
     fn say(this: &Arc<Mutex<LogBudget>>, what: &'static str, line: std::fmt::Arguments<'_>) {
-        let (budget, first) = {
+        let (budget, watch) = {
             let mut b = LogBudget::lock(this);
-            (b.take(Instant::now()), b.suppressed == 1)
+            let budget = b.take(Instant::now());
+            // one for a flood, however often it lets a line through
+            let watch = budget.is_none() && !b.watched;
+            b.watched |= watch;
+            (budget, watch)
         };
         // so that the number is said also if no other line follows
-        if budget.is_none() && first {
+        if watch {
             let this = this.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(LOG_QUIET).await;
                     let mut b = LogBudget::lock(&this);
-                    if b.suppressed == 0 {
-                        return;
+                    let n = match b.suppressed {
+                        0 => None,
+                        _ => match b.quiet(Instant::now()) {
+                            None => continue,
+                            n => n,
+                        },
+                    };
+                    b.watched = false;
+                    drop(b);
+                    if let Some(n) = n {
+                        info!("{what} lines suppressed: {n}");
                     }
-                    if let Some(n) = b.quiet(Instant::now()) {
-                        return info!("{what} lines suppressed: {n}");
-                    }
+                    return;
                 }
             });
         }
@@ -1102,6 +1116,7 @@ pub(crate) mod tests {
             tokens: 2.0,
             at: t0,
             suppressed: 0,
+            watched: false,
         };
         assert_eq!(b.take(t0), Some(0));
         assert_eq!(b.take(t0), Some(0));
@@ -1119,12 +1134,40 @@ pub(crate) mod tests {
             tokens: 0.0,
             at: t0,
             suppressed: 0,
+            watched: false,
         };
         let at = |ms| t0 + Duration::from_millis(ms);
         assert_eq!((b.take(at(1)), b.take(at(2))), (None, None));
         assert_eq!(b.quiet(at(900)), None);
         assert_eq!(b.quiet(at(1002)), Some(2));
         assert_eq!(b.suppressed, 0);
+    }
+
+    #[tokio::test]
+    async fn one_waits_for_the_end_of_a_flood_however_long_it_is() {
+        let b = LogBudget::new();
+        // each that waits has one of these
+        let waiting = || Arc::strong_count(&b) - 1;
+        for _ in 0..100 {
+            for tokens in [1.0, 0.0, 0.0] {
+                LogBudget::lock(&b).tokens = tokens;
+                LogBudget::say(&b, "dns", format_args!("a line"));
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(waiting(), 1);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while waiting() > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(LogBudget::lock(&b).suppressed, 0);
+        // and one for the next flood
+        LogBudget::lock(&b).tokens = 0.0;
+        LogBudget::say(&b, "dns", format_args!("a line"));
+        assert_eq!(waiting(), 1);
     }
 
     /// A connected pair of loopback sockets.
