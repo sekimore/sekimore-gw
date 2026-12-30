@@ -47,6 +47,7 @@ again.
 | `GET /v1/version`, `/v1/status`, `/v1/tenants` | also with `mode: standalone` |
 | `PUT /v1/tenants/{name}` | create a tenant, or start a stopped one. Closed until it has rules |
 | `PUT /v1/tenants/{name}/rules` | put approved rules in force, as a whole |
+| `POST /v1/requests:check` | what a requested `config.yml` would change (also with `mode: standalone`) |
 | `POST /v1/tenants/{name}/stop` | drop its rules, close its connections, take its interface down |
 | `DELETE /v1/tenants/{name}` | the same, and delete its namespace; the interface is parked |
 
@@ -90,6 +91,26 @@ projects:
   the others are closed.
 - A stopped tenant takes no rules until it is created again. A tenant whose interface was
   replaced must be stopped or deleted first.
+
+Before a person approves a changed `config.yml`:
+
+```
+POST /v1/requests:check
+{"config_base64": "...", "approved_base64": "...", "settings_base64": "...", "caller_keys": ["ports"]}
+
+{"ok": true, "errors": [], "others_keys": ["ports"],
+ "changes": {"added": [{"key": "allow_domains", "entry": ".example.com"}], "removed": []},
+ "over_ceiling": [{"key": "allow_domains", "entry": ".example.com", "whole": false,
+                   "by": ["gist.example.com"], "by_count": 1}],
+ "approved_error": null}
+```
+
+- It reads with the reader that applies: `ok` is whether the document would be applied, `errors`
+  why not. `changes` and `over_ceiling` are `null` when there is nothing to compare.
+- `others_keys` are the top-level keys that are not the gateway's, as written. Neutralize them
+  before showing them; in `errors` control and invisible characters are already escaped.
+- `approved_base64` is left out before the first approval. An approved copy that does not read
+  any more is reported in `approved_error`, and every entry then counts as new.
 
 ## Limits
 

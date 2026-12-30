@@ -10,6 +10,7 @@
 //! | `POST /v1/tenants/{t}/stop` | close it, keep its namespace |
 //! | `DELETE /v1/tenants/{t}` | close it, delete its namespace |
 //! | `PUT /v1/tenants/{t}/rules` | put approved rules in force |
+//! | `POST /v1/requests:check` | what a requested `config.yml` would change; changes nothing |
 //!
 //! The writes are for `mode: managed` only. A refusal is `{"error": "<one line>"}`.
 
@@ -133,9 +134,13 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
                 }),
             ))
         }
+        ("POST", ["v1", "requests:check"]) => Ok((200, manage::check(&r.body)?)),
         (
             _,
-            ["v1", "version" | "status" | "health" | "tenants"]
+            [
+                "v1",
+                "version" | "status" | "health" | "tenants" | "requests:check",
+            ]
             | ["v1", "tenants", _]
             | ["v1", "tenants", _, "stop" | "rules"],
         ) => refuse(405, "method not allowed"),

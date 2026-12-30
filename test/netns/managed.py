@@ -101,6 +101,14 @@ def apply(z, *a, **k):
     return api("PUT", "/v1/tenants/%s/rules" % z, rules(*a, **k))
 
 
+def check(config, approved=None, settings=SETTINGS, **over):
+    r = {"config_base64": b64(config), "settings_base64": b64(settings)}
+    if approved is not None:
+        r["approved_base64"] = b64(approved)
+    r.update(over)
+    return api("POST", "/v1/requests:check", r)
+
+
 def tenants():
     return {t["name"]: t for t in api("GET", "/v1/tenants")[1]["tenants"]}
 
@@ -209,6 +217,8 @@ codes = [api("PUT", "/v1/tenants/b", wire("b")), api("DELETE", "/v1/tenants/a"),
 c("writes", [x[0] for x in codes], [409] * 4)
 c("rows", {k: v for k, v in tenants()["a"].items() if k != "guard"}, before)
 c("dns", (dns("a", "allowed.example"), dns("a", "later.example")), (YES, NX))
+c("a check is a read", check("allow_domains: [later.example]")[1]["ok"], True)
+c("and changes nothing", dns("a", "later.example"), NX)
 config("managed")
 gw.send_signal(signal.SIGHUP)
 time.sleep(0.5)
@@ -312,6 +322,28 @@ c("status", api("GET", "/v1/status")[1]["tenants"], {"total": 3, "up": 3, "stopp
 c.done("one config.yml, sandbox a and trusted b: %s -> a %s, b %s; git.example:22 only in b; c has no rules" % (
     names, [x[9:10] for x in sa], [x[9:10] for x in sb]))
 
+# --- the check of a request before it is approved
+c = Checks("api.check.result")
+row0 = {k: v["applied"] for k, v in tenants().items()}
+own = {"caller_keys": ["ports"]}
+code, r = check(PROJECT, settings=OWN, **own)
+c("first", (code, r["ok"], r["errors"], r["others_keys"], r["changes"]["removed"]), (200, True, [], ["ports"], []))
+c("all new", ["%(key)s %(entry)s" % x for x in r["changes"]["added"]],
+  ["allow_domains allowed.example", "allow_domains .wild.example", "trusted.add b-only.example", "trusted.add git.example:22", "trusted.remove allowed.example"])
+c("ceiling", r["over_ceiling"], [{"key": "allow_domains", "entry": ".wild.example", "whole": False, "by": ["y.wild.example"], "by_count": 1}])
+r = check("# same\nports: {db: 1}\n" + PROJECT.replace("ports: {web: 8080}\n", "").replace("allowed.example, .wild", "ALLOWED.example., .wild"), PROJECT, OWN, **own)[1]
+c("layout", (r["ok"], r["changes"]), (True, {"added": [], "removed": []}))
+r = check(PROJECT.replace(".wild.example]", "denied.example]"), PROJECT, OWN, **own)[1]
+c("a change", (r["changes"], [(x["entry"], x["whole"]) for x in r["over_ceiling"]]),
+  ({"removed": [{"key": "allow_domains", "entry": ".wild.example"}], "added": [{"key": "allow_domains", "entry": "denied.example"}]}, [("denied.example", True)]))
+r = check(PROJECT + "nope: 1\n", PROJECT, OWN, **own)[1]
+c("unknown key", (r["ok"], r["errors"], r["others_keys"], r["changes"], r["over_ceiling"]), (False, ['config: "nope": unknown key'], ["ports", "nope"], None, None))
+r = check(PROJECT, "schema: 9\n", OWN, **own)[1]
+c("approved copy that does not read", (r["ok"], len(r["changes"]["added"]), bool(r["approved_error"])), (True, 5, True))
+c("requests", [check("{}", settings_base64=None)[0], api("POST", "/v1/requests:check", b"[")[0], api("GET", "/v1/requests:check")[0]], [400, 400, 405])
+c("nothing changed", ({k: v["applied"] for k, v in tenants().items()}, dns("a", "denied.example")), (row0, NX))
+c.done("a first request: every entry new, .wild.example cut in part by y.wild.example; layout, case and the caller's own keys are no change; .wild.example replaced by denied.example: one removed, one added, wholly over the ceiling; an unknown key: not ok, no difference given; the rules in force stay")
+
 c = Checks("api.rules.ceiling")
 in_wild = [(dns(z, "y.wild.example"), tls(z, "y.wild.example"), probe(z, "http", GOOD, "80", "--host", "y.wild.example")) for z in "ab"]
 c("denied inside an allowed wildcard", in_wild, lambda g: all(x[0] == NX and refused(x[1]) and refused(x[2]) for x in g))
@@ -380,9 +412,12 @@ bad = [
     ("duplicate field", json.dumps(rules(OPEN)).replace("{", '{"trusted": true, ', 1).encode(), 400),
     ("body too large", b"x" * (1024 * 1024 + 1), 413), ("not JSON", b"\x00", 400),
 ]
-got = []
+got, reasons = [], []
 for what, body, want in bad:
     code, b = api("PUT", "/v1/tenants/a/rules", body)
+    if code == 422:
+        r = api("POST", "/v1/requests:check", {k: v for k, v in body.items() if k not in ("project", "trusted")})[1]
+        reasons.append((what, [b["error"]], [e + "; nothing applied" for e in r["errors"]], r["ok"]))
     got.append("%s %d" % (what, code))
     c(what, (code, "error" in b and "\n" not in b["error"]), (want, True))
     c(what + ": verdict", (dns("a", "allowed.example"), dns("a", "later.example")), (YES, NX))
@@ -391,6 +426,12 @@ c("chunked", raw(b"PUT /v1/tenants/a/rules HTTP/1.1\r\nTransfer-Encoding: chunke
 c("row", {k: v for k, v in tenants()["a"].items() if k != "guard"}, row0)
 c("connection", h.end(), ECHO)
 c.done(", ".join(got) + "; after each one the old verdicts hold (allowed.example answered, later.example not), the revision is the old one and the open connection works")
+
+c = Checks("api.check.agrees")
+c("reasons", [x for x in reasons if x[1] != x[2] or x[3]], [])
+c("compared", len(reasons), lambda n: n >= 15)
+c("a good one", (check(OPEN)[1]["ok"], apply("a", OPEN)[0]), (True, 200))
+c.done("%d refused documents: the check gives the reason the apply gives, for each; a document it accepts is applied" % len(reasons))
 
 # --- concurrent applies
 c = Checks("api.rules.concurrent")

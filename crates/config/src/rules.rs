@@ -22,11 +22,11 @@
 //!     trusted: { add: [status.example], remove: [] }
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use sekimore_gw_core::{AllowList, Layer, RuleSet};
-use serde::Deserialize;
+use sekimore_gw_core::{AllowList, Layer, Pattern, RuleSet};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
 use crate::{ConfigError, one_line, parse_tcp};
@@ -280,6 +280,123 @@ pub fn check_project_name(n: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// One line of a `config.yml` as a person is shown it: a key and one entry, normalized.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct Line {
+    pub key: &'static str,
+    pub entry: String,
+}
+
+/// What a requested `config.yml` would change against the approved one.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Changes {
+    pub removed: Vec<Line>,
+    pub added: Vec<Line>,
+}
+
+/// An entry the ceiling cuts.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Cut {
+    #[serde(flatten)]
+    pub line: Line,
+    /// Nothing of the entry is left; otherwise some names under its wildcard are cut
+    pub whole: bool,
+    /// Entries of the ceiling that do it: the first ones, up to `MAX_CUT_BY`
+    pub by: Vec<String>,
+    pub by_count: usize,
+}
+
+pub const MAX_CUT_BY: usize = 20;
+
+impl Project {
+    /// Every entry once, in the order of the file.
+    fn lines(&self) -> Result<Vec<(Line, Pattern)>, ConfigError> {
+        let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
+        let mut out: Vec<(Line, Pattern)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (key, names, tcp) in [
+            ("allow_domains", &base.add, &vec![]),
+            ("allow_tcp", &AllowList::default(), &base.add_tcp),
+            ("trusted.add", &diff.add, &diff.add_tcp),
+            ("trusted.remove", &diff.remove, &diff.remove_tcp),
+        ] {
+            let names = names.patterns().iter().map(|p| (p.to_string(), p.clone()));
+            let tcp = tcp
+                .iter()
+                .map(|(h, p)| (format!("{h}:{p}"), Pattern::Exact(h.clone())));
+            for (entry, pattern) in names.chain(tcp) {
+                let line = Line { key, entry };
+                if seen.insert(line.clone()) {
+                    out.push((line, pattern));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The top-level keys of a document that are not the gateway's, as they are written. None
+    /// if it does not even read as a mapping.
+    pub fn others_keys(bytes: &[u8]) -> Option<Vec<String>> {
+        let m = document(bytes).ok()?;
+        let own = |k: &&str| !PROJECT_KEYS.contains(k) && !NOT_YET.contains(k);
+        Some(
+            m.keys()
+                .filter_map(Value::as_str)
+                .filter(own)
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+}
+
+/// `approved` is None before the first approval: every line is new then.
+pub fn changes(approved: Option<&Project>, requested: &Project) -> Result<Changes, ConfigError> {
+    let only = |a: &Project, b: Option<&Project>| -> Result<Vec<Line>, ConfigError> {
+        let b: HashSet<Line> = match b {
+            Some(b) => b.lines()?.into_iter().map(|(l, _)| l).collect(),
+            None => HashSet::new(),
+        };
+        let a = a.lines()?.into_iter().map(|(l, _)| l);
+        Ok(a.filter(|l| !b.contains(l)).collect())
+    };
+    Ok(Changes {
+        removed: match approved {
+            Some(a) => only(a, Some(requested))?,
+            None => Vec::new(),
+        },
+        added: only(requested, approved)?,
+    })
+}
+
+/// The entries of `p` that open something the ceiling denies.
+pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> {
+    let deny = s.deny()?;
+    let mut out = Vec::new();
+    for (line, pattern) in p.lines()? {
+        if line.key == "trusted.remove" {
+            continue;
+        }
+        let whole = deny.patterns().iter().find(|d| d.covers(&pattern));
+        let by: Vec<&Pattern> = match whole {
+            Some(d) => vec![d],
+            None => deny
+                .patterns()
+                .iter()
+                .filter(|d| d.meets(&pattern))
+                .collect(),
+        };
+        if !by.is_empty() {
+            out.push(Cut {
+                line,
+                whole: whole.is_some(),
+                by: by.iter().take(MAX_CUT_BY).map(|d| d.to_string()).collect(),
+                by_count: by.len(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The rules in effect for one tenant of `project`: the project's base; for the trusted zone
 /// the project's difference, then the person's own; all of it cut by the ceiling.
 pub fn effective(
@@ -484,6 +601,116 @@ projects:
         };
         assert!(Project::read(entries(MAX_ENTRIES).as_bytes(), &[]).is_ok());
         assert!(e(&entries(MAX_ENTRIES + 1)).contains("entries"));
+    }
+
+    fn p(text: &str) -> Project {
+        Project::read(text.as_bytes(), &[]).unwrap()
+    }
+
+    fn shown(l: &[Line]) -> Vec<String> {
+        l.iter().map(|l| format!("{} {}", l.key, l.entry)).collect()
+    }
+
+    #[test]
+    fn changes_are_entries_not_layout() {
+        let all = changes(None, &p(GOOD)).unwrap();
+        assert!(all.removed.is_empty());
+        assert_eq!(
+            shown(&all.added),
+            [
+                "allow_domains pypi.org",
+                "allow_domains .example.com",
+                "allow_tcp git.example:22",
+                "trusted.add *.cloud.example",
+                "trusted.add deploy.example:22",
+                "trusted.remove pypi.org"
+            ]
+        );
+        let same = "# moved\nallow_tcp:\n- git.example:22\ntrusted: {remove: [PyPI.org.], \
+                    add: ['deploy.example:22', '*.cloud.example']}\n\
+                    allow_domains: [.example.com, pypi.org, pypi.org]\n";
+        assert_eq!(
+            changes(Some(&p(GOOD)), &p(same)).unwrap(),
+            Changes::default()
+        );
+        // the same entry moved to another list, and a wildcard that became a name
+        let c = changes(
+            Some(&p("allow_domains: [a.example, .b.example]")),
+            &p("allow_domains: [b.example]\ntrusted: {add: [a.example]}"),
+        )
+        .unwrap();
+        assert_eq!(
+            shown(&c.removed),
+            ["allow_domains a.example", "allow_domains .b.example"]
+        );
+        assert_eq!(
+            shown(&c.added),
+            ["allow_domains b.example", "trusted.add a.example"]
+        );
+    }
+
+    #[test]
+    fn the_ceiling_cuts_whole_entries_and_parts_of_wildcards() {
+        let s =
+            Settings::read(b"ceiling: {deny_domains: [gist.example.com, .bad.example]}").unwrap();
+        let r = p(
+            "allow_domains: [.example.com, gist.example.com, x.bad.example, ok.example]\n\
+                   allow_tcp: ['gist.example.com:22']\n\
+                   trusted: {add: ['*.bad.example'], remove: [y.bad.example]}",
+        );
+        let got: Vec<_> = over_ceiling(&r, &s)
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                (
+                    format!("{} {}", c.line.key, c.line.entry),
+                    c.whole,
+                    c.by.join(","),
+                )
+            })
+            .collect();
+        let want = [
+            ("allow_domains .example.com", false, "gist.example.com"),
+            ("allow_domains gist.example.com", true, "gist.example.com"),
+            ("allow_domains x.bad.example", true, ".bad.example"),
+            ("allow_tcp gist.example.com:22", true, "gist.example.com"),
+            ("trusted.add *.bad.example", true, ".bad.example"),
+        ];
+        assert_eq!(got, want.map(|(a, b, c)| (a.to_string(), b, c.to_string())));
+        let deny: Vec<String> = (0..100).map(|i| format!("h{i}.example.com")).collect();
+        let s = format!("ceiling: {{deny_domains: [{}]}}", deny.join(", "));
+        let c = over_ceiling(
+            &p("allow_domains: [.example.com]"),
+            &Settings::read(s.as_bytes()).unwrap(),
+        );
+        let c = c.unwrap().remove(0);
+        assert_eq!((c.by.len(), c.by_count, c.whole), (MAX_CUT_BY, 100, false));
+    }
+
+    #[test]
+    fn others_keys_are_listed_also_when_the_document_is_refused() {
+        let t = "ports: {a: 1}\nallow_domains: 7\nnope: 1\nsecrets: {}\n";
+        assert_eq!(
+            Project::others_keys(t.as_bytes()).unwrap(),
+            ["ports", "nope"]
+        );
+        assert_eq!(Project::others_keys(b"{}").unwrap(), [""; 0]);
+        assert!(Project::others_keys(b"a: [").is_none());
+    }
+
+    #[test]
+    fn messages_do_not_carry_what_a_terminal_acts_on() {
+        for t in [
+            "trusted: {\"\\e[2Jx\": []}\n",
+            "\"\\e[2Jx\": []\n",
+            "trusted: {\"\\u202Ex\": []}\n",
+            "allow_domains: [\"\\e[2J.example\"]\n",
+            "\"\\u202Ex\\u200B\": []\n",
+            "trusted: {add: [\"\\u2066x\"]}\n",
+        ] {
+            let m = e(t);
+            assert!(m.bytes().all(|b| (b' '..=b'~').contains(&b)), "{m:?}");
+        }
     }
 
     #[test]

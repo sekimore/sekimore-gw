@@ -337,12 +337,22 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     })
 }
 
-/// serde_yaml's message, on one line (it can span lines when it quotes the input).
+/// serde_yaml's message, on one line (it can span lines when it quotes the input). It quotes
+/// keys as they are, and people read this: anything but plain ASCII is shown escaped.
 fn one_line(e: &serde_yaml_ng::Error) -> String {
-    e.to_string()
+    let words: Vec<String> = e
+        .to_string()
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(|w| {
+            w.chars()
+                .map(|c| match c {
+                    '!'..='~' => c.to_string(),
+                    _ => c.escape_unicode().to_string(),
+                })
+                .collect()
+        })
+        .collect();
+    words.join(" ")
 }
 
 fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {

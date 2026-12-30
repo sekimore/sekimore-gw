@@ -12,10 +12,11 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use sekimore_gw_config::rules::{self, Project, Settings};
 use sekimore_gw_config::{
-    MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
+    ConfigError, MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
 };
 use sekimore_gw_net::netns;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::log::{info, warning};
 use crate::serve::{self, State, TenantState, now_unix};
@@ -244,6 +245,63 @@ pub async fn delete(state: &Arc<State>, name: &str) -> Result<(), Refused> {
             refuse(500, format!("tenant {name} is closed but not deleted: {e}"))
         }
     }
+}
+
+/// The body of a check.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRequest {
+    /// The requested `config.yml`
+    config_base64: String,
+    /// The approved copy; left out before the first approval
+    #[serde(default)]
+    approved_base64: Option<String>,
+    settings_base64: String,
+    #[serde(default)]
+    caller_keys: Vec<String>,
+}
+
+/// Reads a request the way `apply` would, and says what it would change. Changes nothing.
+pub fn check(req: &[u8]) -> Result<Value, Refused> {
+    let r: CheckRequest = body(req)?;
+    let config = decode("config_base64", &r.config_base64)?;
+    let settings = decode("settings_base64", &r.settings_base64)?;
+    let approved = match &r.approved_base64 {
+        Some(a) => Some(decode("approved_base64", a)?),
+        None => None,
+    };
+    let p = Project::read(&config, &r.caller_keys);
+    let s = Settings::read(&settings);
+    // if the approved copy does not read (it was approved for another version, say), every line
+    // counts as new: the person sees all of it
+    let old = approved.map(|a| Project::read(&a, &r.caller_keys));
+    let internal = |e: ConfigError| Refused(500, e.0);
+    let changes = match (&p, &old) {
+        (Ok(p), old) => {
+            let old = old.as_ref().and_then(|o| o.as_ref().ok());
+            Some(rules::changes(old, p).map_err(internal)?)
+        }
+        _ => None,
+    };
+    let cut = match (&p, &s) {
+        (Ok(p), Ok(s)) => Some(rules::over_ceiling(p, s).map_err(internal)?),
+        _ => None,
+    };
+    let mut errors = Vec::new();
+    if let Err(e) = &p {
+        errors.push(format!("config: {e}"));
+    }
+    if let Err(e) = &s {
+        errors.push(format!("settings: {e}"));
+    }
+    Ok(json!({
+        "ok": errors.is_empty(),
+        "errors": errors,
+        "others_keys": Project::others_keys(&config),
+        "changes": changes,
+        "over_ceiling": cut,
+        "approved_error": old.and_then(Result::err).map(|e| e.0),
+    }))
 }
 
 /// What applying rules did.
