@@ -7,6 +7,7 @@ b on their wires and the fake upstream, and stopped the standalone service. Stan
 """
 
 import json
+import multiprocessing
 import signal
 import socket
 import subprocess
@@ -352,7 +353,7 @@ c.done("%d refused documents: the check gives the reason the apply gives, for ea
 # --- concurrent applies: decided on the same revision, one is carried out
 c = Checks("api.rules.concurrent")
 SETS = ["allow_domains: [allowed.example, x.wild.example]", "allow_domains: [later.example, y.wild.example]"]
-PAD = "\nports: [%s]\n" % ("a," * 120000)  # takes the reader some milliseconds
+PAD = "\nports: [%s]\n" % ("a," * 19900)  # takes the reader some milliseconds
 NAMES = ("allowed.example", "x.wild.example", "later.example", "y.wild.example")
 out = []
 for _ in range(3):
@@ -429,12 +430,19 @@ c("stopped and started", (r[0], apply("b", WIDE, **old)[0], dns("b", "later.exam
 c.done("refused with 409 and nothing opened: a wide apply whose body ends after a narrower one was answered; one for a tenant deleted (or stopped) and made again, whether sent, ended or queued before that; an old stop and delete. Both under way: only one 200, and that one is in force (%s)" % ", ".join(order))
 
 # --- costly documents of one tenant and the others
+def peak():
+    """The most memory the service had so far, MiB."""
+    return next(int(l.split()[1]) // 1024 for l in open("/proc/%d/status" % gw.pid) if l.startswith("VmHWM"))
+
+
 c = Checks("api.rules.costly")
 apply("b", "allow_domains: [allowed.example]")
 size = 256 * 1024
-costly = [WIDE + "\nports: " + "[" * 90 + "a," * ((size - 300) // 2) + "]" * 90, WIDE + "\nports:\n" + "- ? \n" * ((size - 100) // 5),
-          "ports: " + "[" * 240 + "a," * ((size - 300) // 2), "a: " + "[" * 260000, "a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000),
-          WIDE + "\nports:\n" + "".join(" %d.5:\n" % i for i in range(27000)), WIDE + "\nports:\n" + "".join(" ? - %d.5\n" % i for i in range(20000))]
+# as many values as are read at all (20000 signs that can divide them), and one with more, refused unread
+costly = [WIDE + "\nports: " + "[" * 90 + "a," * 19900 + "]" * 90, WIDE + "\nports:\n" + "- ? \n" * 9900, WIDE + "\nports: [" + "a: b," * 9900 + "]", "ports:\n " + "? " * 19900,
+          WIDE + "\nports:\n" + "".join(" %d.5:\n" % i for i in range(19000)), WIDE + "\nports:\n" + "".join(" ? - %d.5\n" % i for i in range(9900)),
+          WIDE + "\nports: [" + "a," * ((size - 300) // 2) + "]"]
+before_them = peak()
 busy, codes, checks = [True], [], []
 
 
@@ -446,26 +454,38 @@ def feed(d, z):
             codes.append(apply(z, d, caller_keys=["ports"])[0])
 
 
+def b_alone(go, tell):
+    """In a process of its own, so that the time is the service's and not that of the callers here."""
+    go.wait()
+    for i in range(12):
+        said = dns("b", "allowed.example")
+        body = signed("b", rules(["allow_domains: [allowed.example]", "allow_domains: [allowed.example, x.wild.example]"][i % 2], **now("b")))
+        t0 = time.time()
+        code = put("b", body)[0]
+        tell.put((said, code, time.time() - t0))
+
+
+fork = multiprocessing.get_context("fork")
+go, tell = fork.Event(), fork.Queue()
+b = fork.Process(target=b_alone, args=(go, tell))
+b.start()  # before there are threads
 feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly for z in ("a", "a", "c", "check")]
 for t in feeders:
     t.start()
-answers, waits = [], []
-for i in range(12):
-    t0 = time.time()
-    answers.append(dns("b", "allowed.example"))
-    r = apply("b", ["allow_domains: [allowed.example]", "allow_domains: [allowed.example, x.wild.example]"][i % 2])[0]
-    waits.append(time.time() - t0)
-    c("b's apply", r, 200)
+go.set()
+answers, b_codes, waits = zip(*[tell.get(timeout=60) for _ in range(12)])
+b.join()
 busy.clear()
 for t in feeders:
     t.join()
-rss = next(int(l.split()[1]) // 1024 for l in open("/proc/%d/status" % gw.pid) if l.startswith("VmHWM"))
-c("b's DNS", answers, [YES] * 12)
+rss = peak()
+c("b's DNS", list(answers), [YES] * 12)
+c("b's applies", set(b_codes), {200})
 c("slowest of b", max(waits), lambda t: t < 1)
 c("theirs were read", (codes.count(200) > 0, codes.count(422) > 0, set(codes) <= {200, 409, 422}), (True, True, True))
 c("checks", set(checks), {200})
-c("memory at most, MiB", rss, lambda m: m < 600)
-c.done("%d callers applying the costliest documents to a and c, or checking them, without a pause (%d applies, %d checks answered): b's DNS answers every time, a question and an apply of b together take at most %.2f s; the service's memory stayed under %d MiB" % (len(feeders), len(codes), len(checks), max(waits), rss))
+c("memory at most, MiB", rss, lambda m: m < 200)
+c.done("%d callers applying the costliest documents to a and c, or checking them, without a pause (%d applies, %d checks answered): b's DNS answers every time, an apply of b takes at most %.3f s; the service's memory was at most %d MiB, %d before" % (len(feeders), len(codes), len(checks), max(waits), rss, before_them))
 
 # --- a refused address added by a reload
 c = Checks("api.deny.reload")
