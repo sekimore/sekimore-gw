@@ -23,7 +23,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const RULES: &str = "
 host: git.example
 api: api.example
-secret: forge
 log_hosts: [.logs.example]
 permissions: { allow: [pr:read, pr:create, pr:merge, issue:read, ci:read, project:read, repo:read] }
 repos:
@@ -175,8 +174,8 @@ impl Upstream for Up {
             }
             let auth = match &r.auth {
                 Auth::None => "none".to_string(),
-                Auth::Bearer { secret } => format!("bearer:{secret}"),
-                Auth::Basic { user, secret } => format!("{user}:{secret}"),
+                Auth::Bearer => "bearer".to_string(),
+                Auth::Basic { user } => user.to_string(),
             };
             let line = format!("{} {} {auth} {m} {t}", r.operation, r.host);
             self.0.log.lock().unwrap().push(line);
@@ -405,7 +404,7 @@ fn nothing(t: &str, _: &Value) -> (u16, Vec<(&'static str, String)>, String) {
 async fn clone_push_and_fetch() {
     let w = World::new(nothing).await;
     w.clone().await;
-    let auth = "git.example x-access-token:forge";
+    let auth = "git.example x-access-token";
     assert_eq!(
         w.forge.log(),
         [
@@ -422,7 +421,7 @@ async fn clone_push_and_fetch() {
     // the refs for git, the refs for the judge, the push, and the kinds of the thin pack's bases
     let log = w.forge.log();
     assert_eq!(log.len(), 4, "{log:?}");
-    assert!(log.contains(&"git-push api.example bearer:forge POST /graphql".to_string()));
+    assert!(log.contains(&"git-push api.example bearer POST /graphql".to_string()));
     // more than git sends in one piece (http.postBuffer), so it asks first and then streams
     w.commit_noise("-S", 3_000_000).await;
     w.run("work", &["push", "-q", "origin", "me/x"]).await;
@@ -732,7 +731,7 @@ async fn calls_of_the_api() {
     assert_eq!(
         w.forge.log(),
         [
-            "ci.log api.example bearer:forge GET /repos/org/app/actions/jobs/7/logs",
+            "ci.log api.example bearer GET /repos/org/app/actions/jobs/7/logs",
             "ci.log x.logs.example none GET /7?sig=S",
         ]
     );
@@ -1098,6 +1097,92 @@ impl Drop for World {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// The credential opens everything the person has, so nothing unknown may reach the way out.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_not_known_never_gets_as_far_as_the_credential() {
+    let w = World::new(nothing).await;
+    let api = [
+        "/",
+        "/user",
+        "/user/repos",
+        "/user/keys",
+        "/gists",
+        "/orgs/org/repos",
+        "/search/code?q=x",
+        "/graphql",
+        "/graphql/",
+        "/repositories/1",
+        "/repos/org/other",
+        "/repos/org/other/pulls",
+        "/repos/org/app/",
+        "/repos/org/app/contents/README",
+        "/repos/org/app/keys",
+        "/repos/org/app/hooks",
+        "/repos/org/app/collaborators/x",
+        "/repos/org/app/actions/secrets",
+        "/repos/org/app/git/refs",
+        "/repos/org/app/git/refs/heads/me/x",
+        "/repos/org/app/merges",
+        "/repos/org/app/forks",
+        "/repos/org/app/transfer",
+        "/repos/org/app/branches/main/protection",
+        "/repos/org/app/zipball/main",
+        "/repos/org/app/releases/1/assets",
+        "/repos/org/app/issues/5/sub_issues/priority",
+        "/repos/org/app/../other/pulls",
+        "/repos/org/app/pulls/%2e%2e/%2e%2e/other/pulls",
+        "/sekimore/v1/operations/",
+        "/sekimore/v1/operations/repo.delete",
+        "/sekimore/v1/operations/pr.list/x",
+    ];
+    let git = [
+        "/",
+        "/org/app",
+        "/org/app.git",
+        "/org/app.git/HEAD",
+        "/org/app.git/objects/info/packs",
+        "/org/app.git/info/refs",
+        "/org/app.git/info/refs?service=git-upload-archive",
+        "/org/app.git/info/lfs/objects/batch",
+        "/org/app/archive/main.zip",
+        "/org/app/raw/main/x",
+        "/org/other.git/info/refs?service=git-upload-pack",
+        "/org/docs.git/info/refs?service=git-receive-pack",
+        "/org/docs.git/git-receive-pack",
+        "/org/other.git/git-upload-pack",
+        "/login/device/code",
+        "/settings/tokens",
+        "/org/app.git/git-upload-archive",
+        "/org/app.git/../other.git/git-upload-pack",
+    ];
+    for (host, targets) in [
+        ("api.example", &api[..]),
+        ("git.example", &git[..]),
+        (
+            "other.example",
+            &[
+                "/",
+                "/user",
+                "/org/app.git/info/refs?service=git-upload-pack",
+            ][..],
+        ),
+    ] {
+        for t in targets {
+            for m in [
+                "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "QUERY",
+            ] {
+                let (r, why) = w.call(host, m, t, "{}").await;
+                assert!(
+                    r.status().is_client_error() && why.is_some(),
+                    "{host} {m} {t}: {}",
+                    r.status()
+                );
+                assert_eq!(w.forge.log(), Vec::<String>::new(), "{host} {m} {t}");
+            }
         }
     }
 }

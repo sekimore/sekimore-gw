@@ -31,6 +31,7 @@
 //!       api.example: { handler: read-only }   # or forward; also has to be in allow_domains
 //! ```
 
+pub mod forges;
 pub mod request;
 pub mod rules;
 pub mod yaml;
@@ -39,9 +40,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sekimore_gw_approval::Key;
 use sekimore_gw_core::{AllowList, HandlerKind, RuleSet, normalize_host, parse_cidr};
+use sekimore_gw_forge::relay::{Relay, RelayDoc};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/sekimore-gw/gateway.yml";
@@ -158,6 +161,8 @@ pub struct Tenant {
     pub allow_tcp: Vec<(String, u16)>,
     /// Names whose requests are judged. Each is in `allow_domains` too.
     pub domain_handlers: BTreeMap<String, HandlerKind>,
+    /// The forges it reaches through the gateway's judgement. Their hosts are in `allow_domains`.
+    pub forges: Vec<Arc<Relay>>,
     /// What people call it. For display only: nothing is decided by it.
     pub label: Option<String>,
 }
@@ -219,6 +224,7 @@ impl NewTenant {
             allow_domains: Vec::new(),
             allow_tcp: Vec::new(),
             domain_handlers: RawHandlers::default(),
+            forges: Vec::new(),
         })?;
         t.label = self.label;
         Ok(t)
@@ -300,6 +306,8 @@ struct RawTenant {
     allow_tcp: Vec<String>,
     #[serde(default)]
     domain_handlers: RawHandlers,
+    #[serde(default)]
+    forges: Vec<RelayDoc>,
 }
 
 /// All of them as written: in a map the last of two with one name would win.
@@ -346,7 +354,13 @@ struct RawPeer {
 
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let bytes = std::fs::read(path).map_err(|e| ConfigError(format!("{}: {e}", path.display())))?;
-    parse_bytes(&bytes).map_err(|e| ConfigError(format!("{}: {e}", path.display())))
+    let at = |e: ConfigError| ConfigError(format!("{}: {e}", path.display()));
+    let c = parse_bytes(&bytes).map_err(at)?;
+    for t in &c.tenants {
+        forges::wired(t.forges.len())
+            .map_err(|e| at(ConfigError(format!("tenant {}: {e}", t.name))))?;
+    }
+    Ok(c)
 }
 
 pub fn parse_bytes(bytes: &[u8]) -> Result<Config, ConfigError> {
@@ -537,6 +551,11 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
     let allow = AllowList::parse(&r.allow_domains).map_err(|x| e(format!("allow_domains: {x}")))?;
     let allow_tcp = parse_tcp(&r.allow_tcp, "allow_tcp").map_err(|x| e(x.0))?;
     let domain_handlers = handlers(r.domain_handlers, &allow).map_err(|x| e(x.0))?;
+    let forges = forges::read(&r.forges, |h| allow.allows_normalized(h)).map_err(|x| e(x.0))?;
+    let both = forges.iter().flat_map(|f| [&f.host, &f.api]);
+    if let Some(h) = both.into_iter().find(|h| domain_handlers.contains_key(*h)) {
+        return Err(e(format!("{h} is in domain_handlers and in forges")));
+    }
     Ok(Tenant {
         name: r.name,
         mac,
@@ -547,6 +566,7 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
         allow_domains: r.allow_domains,
         allow_tcp,
         domain_handlers,
+        forges,
         label: None,
     })
 }
@@ -660,6 +680,34 @@ tenants:
 
     fn err(text: &str) -> String {
         parse(text).unwrap_err().0
+    }
+
+    #[test]
+    fn a_file_with_a_forge_is_read_and_not_used_yet() {
+        let own = "    allow_domains: [.github.com]\n";
+        let with = |more: &str| {
+            GOOD.replace(
+                own,
+                &format!("    allow_domains: [github.com, api.github.com]\n{more}"),
+            )
+        };
+        let forge = "    forges: [{ host: github.com }]\n";
+        assert_eq!(parse(&with(forge)).unwrap().tenants[1].forges.len(), 1);
+        let handled = "    domain_handlers: { api.github.com: { handler: forward } }\n";
+        assert!(
+            err(&with(&format!("{forge}{handled}"))).contains("in domain_handlers and in forges")
+        );
+        let path = std::env::temp_dir().join(format!("sekimore-gw-forges-{}", std::process::id()));
+        std::fs::write(&path, with(forge)).unwrap();
+        let refused = load(&path).unwrap_err().0;
+        std::fs::write(&path, with("")).unwrap();
+        let fine = load(&path).is_ok();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            refused.contains("tenant trusted: forges: this version"),
+            "{refused}"
+        );
+        assert!(fine);
     }
 
     #[test]
