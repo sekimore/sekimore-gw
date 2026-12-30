@@ -1,25 +1,35 @@
 //! `sekimore-gw serve`: brings the tenants up, serves them and the API, reloads on SIGHUP.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sekimore_gw_config::{Config, Mode, Tenant};
 use sekimore_gw_core::AddressFilter;
 use sekimore_gw_dns::upstream::{Resolver, resolv_conf_servers};
 use sekimore_gw_net::netns;
+use sekimore_gw_records::Kind;
+use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::log::{error, info, warning};
+use crate::manage::Refused;
+use crate::record;
 use crate::tenant::{Runtime, Shared, TenantRules};
 
 /// Which making of a tenant this is: a new one each time it is created or started again, never
 /// used twice, also not by another run of the service. What a caller decided about one making
 /// is not carried out on the next. None for a tenant of the file.
 pub type Instance = Option<Arc<str>>;
+
+/// For the last records to be written when the service stops.
+const FINISH: Duration = Duration::from_secs(3);
+/// Before that, for the connections and questions of all tenants to end.
+const HALT_ALL: Duration = Duration::from_millis(1500);
 
 /// A tenant's listeners.
 pub type Tasks = Vec<JoinHandle<()>>;
@@ -63,9 +73,17 @@ pub struct State {
     pub tenants: Mutex<BTreeMap<String, TenantState>>,
     pub last_reload: Mutex<Option<(u64, Result<(), String>)>>,
     running: Mutex<BTreeMap<String, Tasks>>,
+    /// Set under the lock of `tenants`
+    stopping: AtomicBool,
+    /// Tenants of which this run set the guard up: what its counters hold is recorded
+    guards_known: Mutex<BTreeSet<String>>,
     pub shared: Arc<Shared>,
     /// What the API changes through (`mode: managed`)
     pub manage: crate::manage::Manage,
+    pub records: sekimore_gw_records::Records,
+    pub records_config: sekimore_gw_config::Records,
+    /// Pages of records being read
+    pub record_places: Arc<tokio::sync::Semaphore>,
     config: Mutex<Config>,
 }
 
@@ -111,7 +129,14 @@ pub fn run(config_path: PathBuf) -> i32 {
             return 1;
         }
     };
-    rt.block_on(async move {
+    let records = match record::open(&config.records) {
+        Ok(r) => r,
+        Err(e) => {
+            error!("not starting: records: {e}");
+            return 1;
+        }
+    };
+    let code = rt.block_on(async move {
         let state = Arc::new(State {
             config_path,
             mode: config.mode,
@@ -120,13 +145,25 @@ pub fn run(config_path: PathBuf) -> i32 {
             tenants: Mutex::new(BTreeMap::new()),
             last_reload: Mutex::new(None),
             running: Mutex::new(BTreeMap::new()),
+            stopping: false.into(),
+            guards_known: Mutex::default(),
             manage: crate::manage::Manage::default(),
             shared: Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
                 filter: watch::Sender::new(Arc::new(address_filter(&config))),
             }),
+            records,
+            records_config: config.records.clone(),
+            record_places: Arc::new(tokio::sync::Semaphore::new(record::PLACES)),
             config: Mutex::new(config.clone()),
         });
+        state.records.manage().push(
+            Kind::Done,
+            "service started",
+            || json!({"version": crate::VERSION, "mode": state.mode.to_string()}),
+        );
+        tokio::spawn(record::watch_guards(state.clone()));
+        tokio::spawn(record::watch_disk(state.clone()));
         let api = match crate::api::listen(&config.api_socket) {
             Ok(l) => l,
             Err(e) => {
@@ -137,7 +174,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 return 1;
             }
         };
-        tokio::spawn(crate::api::serve(api, state.clone()));
+        let api = tokio::spawn(crate::api::serve(api, state.clone()));
         let (Ok(mut hup), Ok(mut term), Ok(mut int)) = (
             signal(SignalKind::hangup()),
             signal(SignalKind::terminate()),
@@ -175,13 +212,48 @@ pub fn run(config_path: PathBuf) -> i32 {
         notify("STOPPING=1");
         // the namespaces and guards stay; the next start adopts them
         info!("stopping");
+        state.stop_changes();
+        api.abort();
+        let _ = api.await;
+        // each connection has an end to record
+        let open = halt_all(&state).await;
+        let r = state.records.clone();
+        r.manage().push(
+            Kind::Done,
+            "service stopping",
+            || json!({"still_open": open}),
+        );
+        let done = tokio::task::spawn_blocking(move || r.finish(FINISH)).await;
+        let done = matches!(done, Ok(true));
+        record::say_notes(&state.records);
+        let (left, sums) = (state.records.waiting(), state.records.unsaved_sums());
+        if !done || left > 0 || sums > 0 || open > 0 {
+            warning!(
+                "stopped {}with {left} records not written, the sums of {sums} rules not saved, and {open} connections and questions whose end is not recorded",
+                if done { "" } else { "before the disk was done, " }
+            );
+        }
         0
-    })
+    });
+    // what hangs (`ip`, the disk) is left behind: everything that can be written is
+    rt.shutdown_background();
+    code
 }
 
 impl State {
     pub fn lock_tenants(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, TenantState>> {
         self.tenants.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// From here on nothing is created or changed.
+    fn stop_changes(&self) {
+        let _tenants = self.lock_tenants();
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+    }
+    fn lock_guards_known(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.guards_known.lock().unwrap_or_else(|p| p.into_inner())
     }
     fn lock_running(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Tasks>> {
         self.running.lock().unwrap_or_else(|p| p.into_inner())
@@ -243,10 +315,23 @@ pub async fn bring_up(
     instance: Instance,
 ) -> std::io::Result<Arc<Runtime>> {
     let (name, wire) = (t.name.clone(), t.clone());
+    // setting up the guard sets its counters back
+    let known = state.lock_guards_known().contains(&name);
+    let left = match known {
+        true => None,
+        false => record::counters(t.netns()).await,
+    };
     let outcome = tokio::task::spawn_blocking(move || netns::bring_up(&wire))
         .await
         .map_err(std::io::Error::other)??;
-    let rt = Runtime::new(t.clone(), instance, state.shared.clone());
+    // not before: one that does not come up leaves no records
+    let streams = state.records.tenant(&name);
+    state.lock_guards_known().insert(name.clone());
+    if let Some(left) = left {
+        record::guard_left(&streams.guard, left);
+    }
+    record::start(&streams, instance.as_deref());
+    let rt = Runtime::new(t.clone(), instance, state.shared.clone(), streams);
     let tasks = rt.start()?;
     info!(
         "tenant {name} up ({outcome:?}) netns={} address={}/{}",
@@ -277,6 +362,12 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
             continue;
         };
         let name = t.name.clone();
+        file_op(
+            state,
+            "create",
+            &name,
+            r.as_ref().err().map(|e| e.to_string()),
+        );
         let st = match r {
             Ok(rt) => {
                 rt.set_rules(TenantRules {
@@ -294,6 +385,30 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
         state.lock_tenants().insert(name, st);
     }
     failed
+}
+
+/// Halts every tenant, as the service stops, also one that is just being created. Returns how many connections and questions were
+/// still there when the time was up.
+async fn halt_all(state: &Arc<State>) -> usize {
+    let names: Vec<_> = state.lock_tenants().keys().cloned().collect();
+    let mut halts = tokio::task::JoinSet::new();
+    for name in names {
+        let state = state.clone();
+        halts.spawn(async move {
+            let _turn = state.manage.turn(&name).await;
+            halt(&state, &name).await
+        });
+    }
+    let all = async { while halts.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(HALT_ALL, all).await;
+    // one that waits for the slots holds some of them
+    halts.shutdown().await;
+    let tenants = state.lock_tenants();
+    let open = tenants.values().map(|t| match t {
+        TenantState::Up(rt) => rt.open(),
+        _ => 0,
+    });
+    open.sum()
 }
 
 /// Nothing of the tenant passes any more: its rules are gone, its listeners and connections
@@ -318,6 +433,7 @@ pub async fn halt(state: &Arc<State>, name: &str) {
         if !rt.drained().await {
             warning!("tenant {name}: some connections were slow to close");
         }
+        rt.look_at_guard().await;
     }
 }
 
@@ -328,12 +444,29 @@ pub async fn tear_down(t: Tenant) -> std::io::Result<()> {
         .map_err(std::io::Error::other)?
 }
 
+/// Records what a tenant of the file went through.
+fn file_op(state: &State, op: &str, name: &str, error: Option<String>) {
+    let r = match error {
+        None => Ok((200, json!({}))),
+        Some(e) => Err(Refused(500, e)),
+    };
+    record::done(&state.records, "file", op, name, &r);
+}
+
 /// Returns the error, if tearing down failed (the tenant is gone from the service either way).
 async fn remove(state: &Arc<State>, t: Tenant) -> Option<String> {
     let name = t.name.clone();
     halt(state, &name).await;
     state.lock_tenants().remove(&name);
-    match tear_down(t).await {
+    let r = tear_down(t).await;
+    file_op(
+        state,
+        "delete",
+        &name,
+        r.as_ref().err().map(|e| e.to_string()),
+    );
+    state.records.deleted(&name);
+    match r {
         Ok(()) => {
             info!("tenant {name} removed");
             None
@@ -366,6 +499,12 @@ async fn reload(state: &Arc<State>) {
         Ok(c) => c,
         Err(e) => {
             warning!("reload refused, configuration unchanged: {e}");
+            // the reason can quote the file: it is in the status
+            state.records.manage().push(
+                Kind::Refused,
+                "reload",
+                || json!({"ok": false, "error": "configuration refused"}),
+            );
             *state.last_reload.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some((now_unix(), Err(e)));
             return;
@@ -375,6 +514,9 @@ async fn reload(state: &Arc<State>) {
         let mut config = state.config.lock().unwrap_or_else(|p| p.into_inner());
         if new.api_socket != config.api_socket {
             warning!("api.socket changes on the next start");
+        }
+        if new.records != state.records_config {
+            warning!("records changes on the next start");
         }
         state.set_upstream(upstream_servers(&new));
         state.shared.set_filter(address_filter(&new));
@@ -392,6 +534,9 @@ async fn reload(state: &Arc<State>) {
             None => failed.extend(remove(state, old_cfg).await),
             Some(t) => match st {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
+                    if rt.rules().set != t.rule_set() {
+                        file_op(state, "rules", name, None);
+                    }
                     rt.set_rules(TenantRules {
                         set: t.rule_set(),
                         applied: None,
@@ -414,6 +559,11 @@ async fn reload(state: &Arc<State>) {
         }
     }
     failed.extend(add_all(state, add).await);
+    state.records.manage().push(
+        Kind::Done,
+        "reload",
+        || json!({"ok": failed.is_empty(), "failed": failed.len()}),
+    );
     let result = if failed.is_empty() {
         Ok(())
     } else {

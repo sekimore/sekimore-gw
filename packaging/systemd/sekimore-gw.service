@@ -12,6 +12,9 @@ Restart=always
 RestartSec=200ms
 RuntimeDirectory=sekimore-gw
 RuntimeDirectoryPreserve=yes
+# the records
+StateDirectory=sekimore-gw
+StateDirectoryMode=0700
 # 64 tenants x (512 connections x 2 sockets + 128 DNS queries + listeners), with room to spare
 LimitNOFILE=131072
 

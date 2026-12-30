@@ -10,6 +10,13 @@ mode: standalone
 # dns:
 #   upstream: [192.0.2.53]
 
+# What each tenant did (names asked for, connections, what the guard dropped) and what was done to
+# the tenants, kept on disk; the oldest goes first. Changes take effect on the next start.
+# records:
+#   dir: /var/lib/sekimore-gw/records
+#   stream_mib: 64    # at most, for each of a tenant's streams; an eighth of total_mib or less
+#   total_mib: 512    # at most, for all; 64 or more
+
 # Addresses no tenant may reach, besides the built-in private, loopback, link-local and other
 # special ranges and the host's own addresses (as found at start and on reload; list an address
 # the host gets later here). CIDRs, or single addresses.

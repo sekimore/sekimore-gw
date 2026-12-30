@@ -14,6 +14,9 @@ const USAGE: &str = "usage: sekimore-gw <command>
   status [--json]                the service's state
   tenants [--json]               one line per tenant
   version [--json]               the service's version
+  records [--json]               the streams of records, one line each
+  records STREAM [--last N] [--json]
+                                 the records of one, such as tenant/sandbox/conn
   config check [PATH]            read a configuration file as the service would
   --version                      this program's version
 common: --socket PATH (default /run/sekimore-gw/api.sock)";
@@ -22,6 +25,7 @@ struct Opts {
     json: bool,
     socket: PathBuf,
     config: Option<PathBuf>,
+    last: Option<u64>,
     rest: Vec<String>,
 }
 
@@ -30,6 +34,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         json: false,
         socket: PathBuf::from(sekimore_gw_config::DEFAULT_API_SOCKET),
         config: None,
+        last: None,
         rest: Vec::new(),
     };
     let mut it = args.iter();
@@ -38,6 +43,10 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--json" => o.json = true,
             "--socket" => o.socket = it.next().ok_or("--socket needs a path")?.into(),
             "--config" => o.config = Some(it.next().ok_or("--config needs a path")?.into()),
+            "--last" => {
+                let n = it.next().and_then(|n| n.parse().ok()).filter(|n| *n > 0);
+                o.last = Some(n.ok_or("--last needs a number")?);
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => o.rest.push(s.to_string()),
         }
@@ -91,6 +100,8 @@ pub fn main(args: &[String]) -> i32 {
         }
         ("status", []) => get(&o, "/v1/status").map(|v| status_line(&v)),
         ("tenants", []) => get(&o, "/v1/tenants").map(|v| tenant_lines(&v)),
+        ("records", []) if o.last.is_none() => get(&o, "/v1/records").map(|v| stream_lines(&v)),
+        ("records", [stream]) => return records(&o, stream),
         ("version", []) => {
             get(&o, "/v1/version").map(|v| format!("{} {}", s(&v["name"]), s(&v["version"])))
         }
@@ -122,12 +133,166 @@ fn s(v: &Value) -> String {
 }
 
 fn status_line(v: &Value) -> String {
-    format!(
+    let mut l = format!(
         "{} {} tenants {}/{} up",
         s(&v["state"]),
         s(&v["version"]),
         s(&v["tenants"]["up"]),
         s(&v["tenants"]["total"])
+    );
+    let r = &v["records"];
+    if let Some(e) = r["error"].as_str() {
+        l.push_str(&format!(", records failing ({e})"));
+    }
+    if r["lost"].as_u64().is_some_and(|n| n > 0) {
+        l.push_str(&format!(", {} records lost", r["lost"]));
+    }
+    l
+}
+
+fn stream_lines(v: &Value) -> String {
+    let rows = v["streams"].as_array().cloned().unwrap_or_default();
+    rows.iter()
+        .map(|r| {
+            let mut l = format!("{}/{}", s(&r["source"]), s(&r["stream"]));
+            match r["oldest"].as_u64() {
+                Some(o) => l.push_str(&format!(" {o}-{} {} bytes", r["newest"], r["bytes"])),
+                None => l.push_str(" empty"),
+            }
+            if r["live"] == false {
+                l.push_str(match r["deleted"] == true {
+                    true => ", tenant deleted",
+                    // after a restart, until it is created again
+                    false => ", no tenant",
+                });
+            }
+            if r["lost"].as_u64().is_some_and(|n| n > 0) {
+                l.push_str(&format!(", {} lost", r["lost"]));
+            }
+            if let Some(e) = r["error"].as_str() {
+                l.push_str(&format!(", failing ({e})"));
+            }
+            l
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Prints a stream page by page, from the oldest record or from the last but `--last`.
+fn records(o: &Opts, stream: &str) -> i32 {
+    let fail = |e: String| {
+        eprintln!("sekimore-gw: {e}");
+        1
+    };
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"/-_.".contains(&b);
+    if !stream.bytes().all(ok) {
+        return fail("not the name of a stream".into());
+    }
+    let page = |stream: &str, after: u64, limit: u64| {
+        let path = format!("/v1/records/{stream}?after={after}&limit={limit}");
+        request(&o.socket, &path)
+    };
+    // `tenant/a` can become another one between two pages
+    let mut stream = stream.to_string();
+    let mut after = 0;
+    if let Some(n) = o.last {
+        match page(&stream, 0, 1) {
+            Ok(v) => {
+                after = v["newest"].as_u64().unwrap_or(0).saturating_sub(n);
+                stream = format!("{}/{}", s(&v["source"]), s(&v["stream"]));
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    let mut all = Vec::new();
+    let mut out = std::io::stdout().lock();
+    let (mut read_to, mut damaged) = (None, 0);
+    let last = loop {
+        let mut v = match page(&stream, after, 1000) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        stream = format!("{}/{}", s(&v["source"]), s(&v["stream"]));
+        let rows = match v["records"].take() {
+            Value::Array(a) => a,
+            _ => Vec::new(),
+        };
+        let first = rows.first().and_then(|r| r["seq"].as_u64());
+        if let (Some(to), Some(first)) = (read_to, first) {
+            if first > to + 1 {
+                eprintln!("sekimore-gw: records {} to {} are gone", to + 1, first - 1);
+            }
+        }
+        damaged += v["damaged"].as_u64().unwrap_or(0);
+        if o.json {
+            all.extend(rows);
+        } else {
+            for r in &rows {
+                // whoever reads it may stop
+                if writeln!(out, "{}", record_line(r)).is_err() {
+                    return 0;
+                }
+            }
+        }
+        match v["next"].as_u64() {
+            Some(n) if n > after => (after, read_to) = (n, Some(n)),
+            _ => break v,
+        }
+    };
+    if o.json {
+        let mut v = last;
+        v["records"] = Value::Array(all);
+        v["damaged"] = damaged.into();
+        let _ = writeln!(out, "{v}");
+    } else if damaged > 0 {
+        eprintln!("sekimore-gw: {damaged} damaged lines passed over");
+    }
+    0
+}
+
+/// `<number> <time> <event> key=value ...`. A value that is not one plain word is in quotes, so
+/// none looks like the next field.
+fn record_line(r: &Value) -> String {
+    let mut l = format!(
+        "{} {} {}",
+        s(&r["seq"]),
+        r["at_unix_ms"].as_u64().map_or("-".into(), utc),
+        word(&r["event"])
+    );
+    for (k, v) in r.as_object().into_iter().flatten() {
+        if !matches!(k.as_str(), "seq" | "at_unix_ms" | "event") && !v.is_null() {
+            l.push_str(&format!(" {}={}", word(&Value::from(k.as_str())), word(v)));
+        }
+    }
+    l
+}
+
+fn word(v: &Value) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.:/[]".contains(&b);
+    match v {
+        Value::String(x) if !x.is_empty() && x.bytes().all(plain) => x.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// 2026-01-02T03:04:05.678Z
+fn utc(ms: u64) -> String {
+    let (secs, ms) = (ms / 1000, ms % 1000);
+    let (days, t) = (secs / 86400, secs % 86400);
+    // from civil days, with years that begin in March
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{ms:03}Z",
+        t / 3600,
+        t / 60 % 60,
+        t % 60
     )
 }
 
@@ -198,10 +363,49 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_record_is_one_line_with_nothing_forged() {
+        let r = json!({"seq": 7, "at_unix_ms": 1_798_675_322_005u64, "event": "deny",
+            "name": "x seq=8 event=allow \\u{1b}[2J", "orig": "198.51.100.10:443", "kind": null,
+            "answers": ["198.51.100.10"], "up": 5});
+        assert_eq!(
+            record_line(&r),
+            "7 2026-12-31T00:02:02.005Z deny answers=[\"198.51.100.10\"] \
+             name=\"x seq=8 event=allow \\\\u{1b}[2J\" orig=198.51.100.10:443 up=5"
+        );
+        for (ms, want) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_399_999, "2000-02-28T23:59:59.999Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+        ] {
+            assert_eq!(utc(ms), want);
+        }
+    }
+
+    #[test]
+    fn streams_in_a_list() {
+        let v = json!({"streams": [
+            {"source": "gateway", "stream": "manage", "live": true, "oldest": 3, "newest": 9, "bytes": 77, "lost": 0},
+            {"source": "tenant/a.1f", "stream": "conn", "live": false, "deleted": false, "oldest": 1, "newest": 2, "bytes": 9, "lost": 0},
+            {"source": "tenant/a.1e", "stream": "dns", "live": false, "deleted": true, "oldest": null, "newest": null, "bytes": 0,
+             "lost": 4, "error": "full"}]});
+        assert_eq!(
+            stream_lines(&v),
+            "gateway/manage 3-9 77 bytes\ntenant/a.1f/conn 1-2 9 bytes, no tenant\ntenant/a.1e/dns empty, tenant deleted, 4 lost, failing (full)"
+        );
+    }
+
+    #[test]
     fn lines_are_terse() {
         let v =
             json!({"state": "running", "version": "0.5.0-dev", "tenants": {"up": 2, "total": 2}});
         assert_eq!(status_line(&v), "running 0.5.0-dev tenants 2/2 up");
+        let mut v = v;
+        v["records"] = json!({"error": "disk full", "lost": 3});
+        assert_eq!(
+            status_line(&v),
+            "running 0.5.0-dev tenants 2/2 up, records failing (disk full), 3 records lost"
+        );
         let t = json!({"tenants": [
             {"name": "a", "state": "up", "address": "10.100.1.1/24", "mac": "02:00:5e:10:01:01",
              "peer": {"address": "10.100.1.2", "mac": "02:00:5e:10:01:02"}, "detail": null},

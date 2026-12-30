@@ -4,7 +4,8 @@
   servers.py --cert CERT --key KEY
 
 - DNS on 198.51.100.53:53 (UDP): the A records in ZONE; NXDOMAIN for other names; AAAA empty;
-  no reply at all for slow.example, one after a second for late.example
+  no reply at all for slow.example, one after a second for late.example; each question is
+  printed as "dns name=<name>"
 - TLS on 198.51.100.10:443 ("good") and 198.51.100.20:443 ("elsewhere"): after the handshake the
   server sends "server <name> sni=<sni>", then echoes each line as "echo <line>"
 - HTTP on the same two addresses, port 80: the body is "server <name> host=<Host>"; the
@@ -53,6 +54,7 @@ def dns_reply(q):
     qtype, _ = struct.unpack("!HH", q[i + 1:i + 5])
     question = q[12:i + 5]
     name = ".".join(labels)
+    print("dns name=%s" % name, flush=True)
     ip = ZONE.get(name)
     if ip is None:
         return q[:2] + struct.pack("!HHHHH", 0x8183, 1, 0, 0, 0) + question
@@ -68,10 +70,11 @@ def dns_udp():
     while True:
         q, peer = s.recvfrom(4096)
         try:
+            r = dns_reply(q)
             if b"\x04late\x07example" in q:
-                threading.Timer(1, s.sendto, (dns_reply(q), peer)).start()
+                threading.Timer(1, s.sendto, (r, peer)).start()
             elif b"\x04slow\x07example" not in q:
-                s.sendto(dns_reply(q), peer)
+                s.sendto(r, peer)
         except Exception:  # noqa: BLE001 - a malformed query gets no answer
             pass
 

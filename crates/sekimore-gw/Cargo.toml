@@ -18,6 +18,7 @@ sekimore-gw-config.workspace = true
 sekimore-gw-net.workspace = true
 sekimore-gw-dns.workspace = true
 sekimore-gw-egress.workspace = true
+sekimore-gw-records.workspace = true
 base64.workspace = true
 libc.workspace = true
 serde.workspace = true

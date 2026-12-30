@@ -11,6 +11,8 @@
 //! | `DELETE /v1/tenants/{t}` | close it, delete its namespace |
 //! | `PUT /v1/tenants/{t}/rules` | put approved rules in force |
 //! | `POST /v1/requests:check` | what a requested `config.yml` would change; changes nothing |
+//! | `GET /v1/records` | the streams of records there are |
+//! | `GET /v1/records/{source}/{stream}?after=N&limit=N` | a page of one |
 //!
 //! The writes are for `mode: managed` only. A refusal is `{"error": "<one line>"}`.
 
@@ -29,6 +31,7 @@ use tokio::time::timeout;
 
 use crate::http::{self, Request};
 use crate::manage::{self, Refused};
+use crate::record;
 use crate::serve::{State, TenantState};
 use crate::tenant::InForce;
 use crate::{API_MAX, API_MIN, VERSION};
@@ -100,6 +103,10 @@ pub async fn serve(l: UnixListener, state: Arc<State>) {
 async fn handle(s: &mut UnixStream, state: Arc<State>) {
     // held until the answer is taken, so that they never have all of MAX_CLIENTS
     let mut place = None;
+    let is_records = |p: &str| {
+        p.strip_prefix(record::PATH)
+            .is_some_and(|r| r.is_empty() || r.starts_with(['/', '?']))
+    };
     let request = async {
         let head = http::read_head(s).await?;
         if (head.method.as_str(), head.path.as_str()) == ("POST", CHECK_PATH) {
@@ -109,6 +116,11 @@ async fn handle(s: &mut UnixStream, state: Arc<State>) {
                     .check_place()
                     .ok_or(http::Error::Bad(503, "too many checks at once"))?,
             );
+        } else if is_records(&head.path) {
+            let free = state.record_places.clone().try_acquire_owned();
+            place = Some(
+                free.map_err(|_| http::Error::Bad(503, "too many readers of records at once"))?,
+            );
         }
         head.read_body(s).await
     };
@@ -116,17 +128,43 @@ async fn handle(s: &mut UnixStream, state: Arc<State>) {
         Err(_) => (408, json!({"error": "the request did not arrive in time"})),
         Ok(Err(http::Error::Closed)) => return,
         Ok(Err(http::Error::Bad(code, why))) => (code, json!({"error": why})),
-        Ok(Ok(r)) => match route(&state, &r).await {
-            Ok((code, v)) => (code, v),
-            Err(Refused(code, why)) => (code, json!({"error": one_line(&why)})),
-        },
+        Ok(Ok(r)) => {
+            let answer = route(&state, &r).await;
+            if let Some((op, tenant)) = changes(&r) {
+                record::done(&state.records, "api", op, tenant, &answer);
+            }
+            match answer {
+                Ok((code, v)) => (code, v),
+                Err(Refused(code, why)) => (code, json!({"error": one_line(&why)})),
+            }
+        }
     };
     let _ = timeout(CLIENT_TIMEOUT, http::respond(s, code, &body)).await;
 }
 
-async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused> {
+/// What a request does to which tenant, if it is one that changes something.
+fn changes(r: &Request) -> Option<(&'static str, &str)> {
     let path: Vec<&str> = r.path.split('/').skip(1).collect();
+    match (r.method.as_str(), path.as_slice()) {
+        ("PUT", ["v1", "tenants", t]) => Some(("create", t)),
+        ("DELETE", ["v1", "tenants", t]) => Some(("delete", t)),
+        ("POST", ["v1", "tenants", t, "stop"]) => Some(("stop", t)),
+        ("PUT", ["v1", "tenants", t, "rules"]) => Some(("rules", t)),
+        _ => None,
+    }
+}
+
+async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused> {
     let refuse = |code: u16, why: &str| Err(Refused(code, why.to_string()));
+    if let Some(rest) = r.path.strip_prefix(record::PATH) {
+        if rest.is_empty() || rest.starts_with(['/', '?']) {
+            if r.method != "GET" {
+                return refuse(405, "method not allowed");
+            }
+            return Ok((200, record::get(&state.records, rest).await?));
+        }
+    }
+    let path: Vec<&str> = r.path.split('/').skip(1).collect();
     match (r.method.as_str(), path.as_slice()) {
         ("GET", ["v1", "version"]) => Ok((200, version(state))),
         ("GET", ["v1", "status" | "health"]) => Ok((200, status(state))),
@@ -182,6 +220,7 @@ fn version(state: &State) -> Value {
 }
 
 fn status(state: &State) -> Value {
+    let records = record::status(&state.records, &state.records_config);
     let ts = state.lock_tenants();
     let count = |f: fn(&TenantState) -> bool| ts.values().filter(|t| f(t)).count();
     let up = count(|t| matches!(t, TenantState::Up(_)));
@@ -193,13 +232,14 @@ fn status(state: &State) -> Value {
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     json!({
-        "state": if failed == 0 { "running" } else { "degraded" },
+        "state": if failed == 0 && records["error"].is_null() { "running" } else { "degraded" },
         "version": VERSION,
         "mode": state.mode.to_string(),
         "config": state.config_path.display().to_string(),
         "started_unix": state.started_unix,
         "uptime_secs": state.started.elapsed().as_secs(),
         "tenants": {"total": ts.len(), "up": up, "stopped": stopped, "failed": failed},
+        "records": records,
         "last_reload": reload.map(|(at, r)| json!({"at_unix": at, "ok": r.is_ok(), "error": r.err()})),
     })
 }

@@ -53,7 +53,7 @@ fn refuse<T>(code: u16, why: impl Into<String>) -> Result<T, Refused> {
 }
 
 /// Holds a tenant's turn. The entry goes with the last one waiting for that name.
-struct Turn<'a> {
+pub struct Turn<'a> {
     manage: &'a Manage,
     name: String,
     _guard: tokio::sync::OwnedMutexGuard<()>,
@@ -87,7 +87,7 @@ impl Manage {
         self.check_places.clone().try_acquire_owned().ok()
     }
 
-    async fn turn(&self, name: &str) -> Turn<'_> {
+    pub async fn turn(&self, name: &str) -> Turn<'_> {
         let m = self
             .locks
             .lock()
@@ -168,6 +168,9 @@ fn body<'a, T: Deserialize<'a>>(b: &'a [u8]) -> Result<T, Refused> {
 }
 
 fn may_write(state: &State, name: &str) -> Result<(), Refused> {
+    if state.is_stopping() {
+        return refuse(503, "the service is stopping");
+    }
     if state.mode != Mode::Managed {
         return refuse(
             409,
@@ -196,6 +199,10 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
     let _turn = state.manage.turn(name).await;
     let before = {
         let mut ts = state.lock_tenants();
+        // asked again under the lock: `serve::halt_all` sees every tenant that gets past this
+        if state.is_stopping() {
+            return refuse(503, "the service is stopping");
+        }
         let before = ts.get(name).cloned();
         match &before {
             Some(st) if *st.cfg() != t => {
@@ -228,7 +235,10 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
         let mut ts = state.lock_tenants();
         match &before {
             Some(b) => ts.insert(name.to_string(), b.clone()),
-            None => ts.remove(name),
+            None => {
+                state.records.not_there(name);
+                ts.remove(name)
+            }
         };
     };
     // it runs `ip`
@@ -301,6 +311,7 @@ pub async fn delete(state: &Arc<State>, name: &str, req: &[u8]) -> Result<(), Re
     if left && target.instance.is_none() {
         return match tokio::task::spawn_blocking(move || netns::tear_down_ns(&ns)).await {
             Ok(Ok(())) => {
+                state.records.deleted(name);
                 info!("tenant {name}: what a previous run left is removed");
                 Ok(())
             }
@@ -308,12 +319,18 @@ pub async fn delete(state: &Arc<State>, name: &str, req: &[u8]) -> Result<(), Re
             Err(e) => refuse(500, format!("tenant {name}: {e}")),
         };
     }
+    if !state.lock_tenants().contains_key(name) {
+        // of an earlier run there can be the records only
+        state.records.deleted(name);
+    }
     let st = find(state, name, target.instance.as_deref())?;
     let t = st.cfg().clone();
     serve::halt(state, name).await;
     // its MACs and addresses stay taken until the interface is parked
     match serve::tear_down(t.clone()).await {
         Ok(()) => {
+            // before the name is free: who takes it next has it as its own
+            state.records.deleted(name);
             state.lock_tenants().remove(name);
             info!("tenant {name} deleted");
             Ok(())

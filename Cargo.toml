@@ -17,6 +17,7 @@ sekimore-gw-config = { path = "crates/config" }
 sekimore-gw-net = { path = "crates/net" }
 sekimore-gw-dns = { path = "crates/dns" }
 sekimore-gw-egress = { path = "crates/egress" }
+sekimore-gw-records = { path = "crates/records" }
 base64 = "0.22"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
