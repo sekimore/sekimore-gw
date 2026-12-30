@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use sekimore_gw_config::request::{self, Request};
 use sekimore_gw_config::rules::{self, Project, Settings};
+use sekimore_gw_config::yaml::one_line;
 use sekimore_gw_config::{
-    MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
+    ConfigError, MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
 };
 use sekimore_gw_core::RuleSet;
 use sekimore_gw_net::netns;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::log::{info, warning};
@@ -27,10 +30,13 @@ use crate::tenant::{Applied, TenantRules};
 /// Documents of different tenants that are read at once. A tenant has at most one being read
 /// (its turn), so one that is given costly documents all the time does not hold up the others.
 const READS: usize = 4;
+/// Checks at once. Apart from the applies, which do not wait for them.
+const CHECKS: usize = 2;
 
 pub struct Manage {
     revision: AtomicU64,
     reads: Semaphore,
+    checks: Semaphore,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -64,6 +70,7 @@ impl Default for Manage {
         Manage {
             revision: AtomicU64::new(0),
             reads: Semaphore::new(READS),
+            checks: Semaphore::new(CHECKS),
             locks: Mutex::default(),
         }
     }
@@ -310,6 +317,72 @@ pub async fn delete(state: &Arc<State>, name: &str, req: &[u8]) -> Result<(), Re
             refuse(500, format!("tenant {name} is closed but not deleted: {e}"))
         }
     }
+}
+
+/// The body of a check.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRequest {
+    /// The requested `config.yml`
+    config_base64: String,
+    /// The approved copy; left out before the first approval
+    #[serde(default)]
+    approved_base64: Option<String>,
+    settings_base64: String,
+    /// Whose section of the settings applies
+    project: String,
+    #[serde(default)]
+    caller_keys: Vec<String>,
+}
+
+/// Reads a request the way `apply` would, and says what it would change. Changes nothing.
+pub async fn check(state: &State, req: &[u8]) -> Result<Value, Refused> {
+    let r: CheckRequest = body(req)?;
+    rules::check_project_name(&r.project).or_else(|e| refuse(400, e.0))?;
+    reading(&state.manage.checks, move || check_documents(&r)).await?
+}
+
+fn check_documents(r: &CheckRequest) -> Result<Value, Refused> {
+    let config = decode("config_base64", &r.config_base64)?;
+    let settings = decode("settings_base64", &r.settings_base64)?;
+    let approved = match &r.approved_base64 {
+        Some(a) => Some(decode("approved_base64", a)?),
+        None => None,
+    };
+    let Request {
+        project: p,
+        others_keys,
+    } = Request::read(&config, &r.caller_keys);
+    let s = Settings::read(&settings);
+    // if the approved copy does not read (it was approved for another version, say), every line
+    // counts as new: the person sees all of it
+    let old = approved.map(|a| Project::read(&a, &r.caller_keys));
+    let internal = |e: ConfigError| Refused(500, e.0);
+    let (changes, cut) = match (&p, &s) {
+        (Ok(p), Ok(s)) => {
+            let old = old.as_ref().and_then(|o| o.as_ref().ok());
+            (
+                Some(request::changes(old, p, s, &r.project).map_err(internal)?),
+                Some(request::over_ceiling(p, s).map_err(internal)?),
+            )
+        }
+        _ => (None, None),
+    };
+    let mut errors = Vec::new();
+    if let Err(e) = &p {
+        errors.push(one_line(&format!("config: {e}")));
+    }
+    if let Err(e) = &s {
+        errors.push(one_line(&format!("settings: {e}")));
+    }
+    Ok(json!({
+        "ok": errors.is_empty(),
+        "errors": errors,
+        "others_keys": others_keys,
+        "changes": changes,
+        "over_ceiling": cut,
+        "approved_error": old.and_then(Result::err).map(|e| one_line(&e)),
+    }))
 }
 
 /// What applying rules did.

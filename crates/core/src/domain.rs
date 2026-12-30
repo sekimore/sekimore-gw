@@ -7,6 +7,7 @@
 //!
 //! Matching is on label boundaries: `.example.com` does not match `badexample.com`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -102,6 +103,35 @@ impl Pattern {
         Ok(kind(base))
     }
 
+    /// Whether every name `other` matches is matched by this one too.
+    pub fn covers(&self, other: &Pattern) -> bool {
+        match (self, other) {
+            (_, Pattern::Exact(n)) => self.matches(n),
+            (Pattern::Exact(_), _) => false,
+            (Pattern::Under(b), Pattern::Under(o)) => o == b || self.matches(o),
+            (Pattern::Under(_) | Pattern::BaseAndUnder(_), _) => self.matches(other.base()),
+        }
+    }
+
+    /// Whether some name is matched by both. Of two wildcards one base is at or under the
+    /// other, or they have nothing in common.
+    pub fn meets(&self, other: &Pattern) -> bool {
+        let under = |p: &Pattern, q: &Pattern| {
+            !matches!(p, Pattern::Exact(_)) && (p.base() == q.base() || p.matches(q.base()))
+        };
+        match (self, other) {
+            (Pattern::Exact(n), p) | (p, Pattern::Exact(n)) => p.matches(n),
+            (a, b) => under(a, b) || under(b, a),
+        }
+    }
+
+    /// The name an entry ends in.
+    pub fn base(&self) -> &str {
+        match self {
+            Pattern::Exact(b) | Pattern::Under(b) | Pattern::BaseAndUnder(b) => b,
+        }
+    }
+
     /// `name` must already be normalized (`normalize_host`).
     pub fn matches(&self, name: &str) -> bool {
         let under = |base: &str| {
@@ -117,10 +147,24 @@ impl Pattern {
     }
 }
 
+/// As it is written in a list, normalized.
+impl fmt::Display for Pattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Pattern::Exact(b) => f.write_str(b),
+            Pattern::Under(b) => write!(f, "*.{b}"),
+            Pattern::BaseAndUnder(b) => write!(f, ".{b}"),
+        }
+    }
+}
+
 /// A tenant's allowed names. Empty allows nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllowList {
     patterns: Vec<Pattern>,
+    /// By base: whether the base itself is matched, and whether names under it are. Every DNS
+    /// question asks, also with thousands of entries.
+    by_base: HashMap<String, (bool, bool)>,
 }
 
 impl AllowList {
@@ -128,8 +172,14 @@ impl AllowList {
         let patterns = entries
             .iter()
             .map(|e| Pattern::parse(e.as_ref()))
-            .collect::<Result<_, _>>()?;
-        Ok(AllowList { patterns })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut by_base: HashMap<String, (bool, bool)> = HashMap::new();
+        for p in &patterns {
+            let (base, under) = by_base.entry(p.base().to_string()).or_default();
+            *base |= !matches!(p, Pattern::Under(_));
+            *under |= !matches!(p, Pattern::Exact(_));
+        }
+        Ok(AllowList { patterns, by_base })
     }
 
     /// Whether the raw host (from a DNS question, an SNI or a Host header) is allowed. A name
@@ -139,7 +189,13 @@ impl AllowList {
     }
 
     pub fn allows_normalized(&self, name: &str) -> bool {
-        self.patterns.iter().any(|p| p.matches(name))
+        self.by_base.get(name).is_some_and(|(base, _)| *base)
+            || std::iter::successors(name.split_once('.'), |(_, up)| up.split_once('.'))
+                .any(|(_, up)| self.by_base.get(up).is_some_and(|(_, under)| *under))
+    }
+
+    pub fn patterns(&self) -> &[Pattern] {
+        &self.patterns
     }
 
     /// Whether an entry is in both lists (the same entry, not merely a common name).
@@ -187,6 +243,35 @@ mod tests {
         assert!(l.allows("example.com"));
         assert!(l.allows("a.example.com"));
         assert!(!l.allows("badexample.com"));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn covers_and_meets_say_what_matching_names_would() {
+        let entries = [
+            "example.com", "*.example.com", ".example.com", "a.example.com", "*.a.example.com",
+            ".a.example.com", "b.a.example.com", "badexample.com", ".badexample.com", ".other.org",
+        ];
+        // every base above, and a name under each
+        let names: Vec<String> = entries
+            .iter()
+            .map(|e| e.trim_start_matches("*.").trim_start_matches('.'))
+            .flat_map(|b| [b.to_string(), format!("zz.{b}")])
+            .collect();
+        for x in entries {
+            for y in entries {
+                let (p, q) = (Pattern::parse(x).unwrap(), Pattern::parse(y).unwrap());
+                let both = names.iter().any(|n| p.matches(n) && q.matches(n));
+                assert_eq!(p.meets(&q), both, "{x} meets {y}");
+                let all = names.iter().all(|n| !q.matches(n) || p.matches(n));
+                assert_eq!(p.covers(&q), all, "{x} covers {y}");
+            }
+            assert_eq!(Pattern::parse(x).unwrap().to_string(), x);
+            let (one, l) = (Pattern::parse(x).unwrap(), list(&[x]));
+            for n in &names {
+                assert_eq!(l.allows_normalized(n), one.matches(n), "{x} {n}");
+            }
+        }
     }
 
     #[test]

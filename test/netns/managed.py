@@ -97,6 +97,14 @@ def rules(config, settings=SETTINGS, trusted=False, **over):
     return {k: v for k, v in r.items() if v is not None}
 
 
+def check(config, approved=None, settings=SETTINGS, **over):
+    r = {"config_base64": b64(config or ""), "settings_base64": b64(settings), "project": "shop"}
+    if approved is not None:
+        r["approved_base64"] = b64(approved)
+    r.update(over)
+    return api("POST", "/v1/requests:check", r)
+
+
 def tenants():
     return {t["name"]: t for t in api("GET", "/v1/tenants")[1]["tenants"]}
 
@@ -232,6 +240,8 @@ codes = [create("b"), delete("a"), stop("a"),
 c("writes", [x[0] for x in codes], [409] * 4)
 c("rows", {k: v for k, v in tenants()["a"].items() if k != "guard"}, before)
 c("dns", (dns("a", "allowed.example"), dns("a", "later.example")), (YES, NX))
+c("a check is a read", check("allow_domains: [later.example]")[1]["ok"], True)
+c("and changes nothing", dns("a", "later.example"), NX)
 config("managed")
 gw.send_signal(signal.SIGHUP)
 time.sleep(0.5)
@@ -339,6 +349,48 @@ c("status", api("GET", "/v1/status")[1]["tenants"], {"total": 3, "up": 3, "stopp
 c.done("one config.yml, sandbox a and trusted b: %s -> a %s, b %s; git.example:22 only in b; c has no rules" % (
     names, [x[9:10] for x in sa], [x[9:10] for x in sb]))
 
+# --- the check of a request before it is approved
+c = Checks("api.check.result")
+row0 = {k: v["applied"] for k, v in tenants().items()}
+own = {"caller_keys": ["ports"]}
+
+
+def said(r):
+    """The changes as lines: +key entry effect."""
+    ch = r["changes"]
+    return ch and (ch["opens"], [s + "%(key)s %(entry)s %(effect)s" % x for s, l in (("-", ch["removed"]), ("+", ch["added"])) for x in l])
+
+
+PORTS = {"key": "ports", "shown": "ports", "callers": True}
+code, r = check(PROJECT, settings=OWN, **own)
+c("first", (code, r["ok"], r["errors"], r["others_keys"]), (200, True, [], [PORTS]))
+c("all new", said(r), (True, ["+allow_domains allowed.example opens", "+allow_domains .wild.example opens", "+trusted.add b-only.example opens",
+                              "+trusted.add git.example:22 opens", "+trusted.remove allowed.example none"]))
+c("ceiling", r["over_ceiling"], [{"key": "allow_domains", "entry": ".wild.example", "whole": False, "by": ["y.wild.example"], "by_count": 1}])
+r = check("# same\nports: {db: 1}\n" + PROJECT.replace("ports: {web: 8080}\n", "").replace("allowed.example, .wild", "ALLOWED.example., .wild"), PROJECT, OWN, **own)[1]
+c("layout", (r["ok"], said(r)), (True, (False, [])))
+r = check(PROJECT.replace(".wild.example]", "denied.example]"), PROJECT, OWN, **own)[1]
+c("a change", (said(r), [(x["entry"], x["whole"]) for x in r["over_ceiling"]]),
+  ((False, ["-allow_domains .wild.example closes", "+allow_domains denied.example none"]), [("denied.example", True)]))
+HIDES = "allow_domains: [.wild.example]\ntrusted: {remove: [y.wild.example]}"
+r = check("allow_domains: [.wild.example]", HIDES)[1]
+c("less in the file, more in effect", (r["ok"], said(r)), (True, (True, ["-trusted.remove y.wild.example opens"])))
+r = check("allow_domains: [.wild.example]", "allow_domains: [.wild.example, x.wild.example]")[1]
+c("less in the file, the same in effect", said(r), (False, ["-allow_domains x.wild.example none"]))
+r = check(PROJECT + '"\\u202Enope": 1\n', PROJECT, OWN, **own)[1]
+c("unknown key", (r["ok"], r["errors"], r["others_keys"], r["changes"], r["over_ceiling"]),
+  (False, ['config: "\\\\u{202e}nope": unknown key'.replace("\\\\", "\\")], [PORTS, {"key": "\u202enope", "shown": "\\u{202e}nope", "callers": False}], None, None))
+r = check(PROJECT, PROJECT, '"\\u202Ex": 1', **own)[1]
+c("unknown setting", (r["ok"], r["errors"][0].startswith("settings: \\u{202e}x: unknown field"), r["errors"][0].isascii(), r["changes"]), (False, True, True, None))
+r = check(PROJECT, "schema: 9\n", OWN, **own)[1]
+c("approved copy that does not read", (r["ok"], len(r["changes"]["added"]), bool(r["approved_error"])), (True, 5, True))
+c("requests", [check("{}", settings_base64=None)[0], check("{}", project=None)[0], check("{}", project="a/b")[0], api("POST", "/v1/requests:check", b"[")[0], api("GET", "/v1/requests:check")[0]], [400, 400, 400, 400, 405])
+full = "#" * (256 * 1024 - 4) + "\n{}\n"
+c("three documents at the limit", (len(full), check(full, full, full)[1].get("ok")), (256 * 1024, True))
+c("one byte more", check(full + "\n", full, full)[1].get("ok"), False)
+c("nothing changed", ({k: v["applied"] for k, v in tenants().items()}, dns("a", "denied.example")), (row0, NX))
+c.done("a first request: every entry new, with what it opens, .wild.example cut in part by y.wild.example; layout, case and the caller's own keys are no change; an entry the ceiling cuts opens nothing; dropping an entry of trusted.remove: opens; dropping one a wildcard covers: none; an unknown key, U+202E in it: not ok, escaped in the error and in the form to show; the rules in force stay")
+
 c = Checks("api.rules.ceiling")
 in_wild = [(dns(z, "y.wild.example"), tls(z, "y.wild.example"), probe(z, "http", GOOD, "80", "--host", "y.wild.example")) for z in "ab"]
 c("denied inside an allowed wildcard", in_wild, lambda g: all(x[0] == NX and refused(x[1]) and refused(x[2]) for x in g))
@@ -424,9 +476,9 @@ bad = [
     ("no settings", rules(OPEN, settings_base64=None), 400), ("no trusted", rules(OPEN, trusted=None), 400), ("trusted as text", rules(OPEN, trusted="false"), 400),
     ("not base64", rules(OPEN, config_base64="%%"), 400), ("unknown field", rules(OPEN, force=True), 400), ("project", rules(OPEN, project="a/b"), 400),
     ("duplicate field", json.dumps(rules(OPEN)).replace("{", '{"trusted": true, ', 1).encode(), 400),
-    ("body too large", b"x" * (1024 * 1024 + 1), 413), ("not JSON", b"\x00", 400),
+    ("body too large", b"x" * (1536 * 1024 + 1), 413), ("not JSON", b"\x00", 400),
 ]
-got, slowest, at = [], 0, now("a")
+got, reasons, slowest, at = [], [], 0, now("a")
 for what, body, want in bad:
     if isinstance(body, dict):
         body = {**at, **body}
@@ -435,6 +487,9 @@ for what, body, want in bad:
     t0 = time.time()
     code, b = api("PUT", "/v1/tenants/a/rules", body)
     slowest = max(slowest, time.time() - t0)
+    if code == 422:
+        r = check(None, **{k: v for k, v in json.loads(body).items() if k not in ("trusted", "instance", "if_revision")})
+        reasons.append((what, [b["error"]], [e + "; nothing applied" for e in r[1]["errors"]], r[1]["ok"]))
     got.append("%s %d" % (what, code))
     c(what, (code, all(" " <= x <= "~" for x in b.get("error", "\n"))), (want, True))
     c(what + ": verdict", (dns("a", "allowed.example"), dns("a", "later.example")), (YES, NX))
@@ -444,6 +499,12 @@ c("chunked", raw(b"PUT /v1/tenants/a/rules HTTP/1.1\r\nTransfer-Encoding: chunke
 c("row", {k: v for k, v in tenants()["a"].items() if k != "guard"}, row0)
 c("connection", h.end(), ECHO)
 c.done(", ".join(got) + "; after each one the old verdicts hold (allowed.example answered, later.example not), the revision is the old one and the open connection works")
+
+c = Checks("api.check.agrees")
+c("reasons", [x for x in reasons if x[1] != x[2] or x[3]], [])
+c("compared", len(reasons), lambda n: n >= 15)
+c("a good one", (check(OPEN)[1]["ok"], apply("a", OPEN)[0]), (True, 200))
+c.done("%d refused documents: the check gives the reason the apply gives, for each; a document it accepts is applied" % len(reasons))
 
 # --- concurrent applies: decided on the same revision, one is carried out
 c = Checks("api.rules.concurrent")
@@ -530,15 +591,18 @@ apply("b", "allow_domains: [allowed.example]")
 size = 256 * 1024
 costly = [WIDE + "\nports: " + "[" * 90 + "a," * ((size - 300) // 2) + "]" * 90, WIDE + "\nports:\n" + "- ? \n" * ((size - 100) // 5),
           "ports: " + "[" * 240 + "a," * ((size - 300) // 2), "a: " + "[" * 260000, "a: &a [%s]\nb: [%s]\n" % ("x," * 65000, "*a," * 43000)]
-busy, codes = [True], []
+busy, codes, checks = [True], [], []
 
 
 def feed(d, z):
     while busy:
-        codes.append(apply(z, d, caller_keys=["ports"])[0])
+        if z == "check":
+            checks.append(check(d, d, caller_keys=["ports"])[0])
+        else:
+            codes.append(apply(z, d, caller_keys=["ports"])[0])
 
 
-feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly for z in "aac"]
+feeders = [threading.Thread(target=feed, args=(d, z)) for d in costly for z in ("a", "a", "c", "check")]
 for t in feeders:
     t.start()
 answers, waits = [], []
@@ -555,8 +619,9 @@ rss = next(int(l.split()[1]) // 1024 for l in open("/proc/%d/status" % gw.pid) i
 c("b's DNS", answers, [YES] * 12)
 c("slowest of b", max(waits), lambda t: t < 1)
 c("theirs were read", (codes.count(200) > 0, codes.count(422) > 0, set(codes) <= {200, 409, 422}), (True, True, True))
-c("memory at most, MiB", rss, lambda m: m < 400)
-c.done("15 callers applying the costliest documents to a and c without a pause (%d answers): b's DNS answers every time, a question and an apply of b together take at most %.2f s; the service's memory stayed under %d MiB" % (len(codes), max(waits), rss))
+c("checks", set(checks), {200})
+c("memory at most, MiB", rss, lambda m: m < 600)
+c.done("20 callers applying the costliest documents to a and c, or checking them, without a pause (%d applies, %d checks answered): b's DNS answers every time, a question and an apply of b together take at most %.2f s; the service's memory stayed under %d MiB" % (len(codes), len(checks), max(waits), rss))
 
 # --- a refused address added by a reload
 c = Checks("api.deny.reload")

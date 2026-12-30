@@ -43,10 +43,10 @@ pub const MAX_ENTRIES: usize = 2000;
 pub const MAX_BRACKETS: usize = 250;
 pub const MAX_PROJECT_NAME: usize = 64;
 
-const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp", "trusted"];
+pub(crate) const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp", "trusted"];
 /// Keys of the format this version cannot enforce. Skipping one could open more than was meant
 /// (or promise what does not happen), so a document with one is refused.
-const NOT_YET: &[&str] = &[
+pub(crate) const NOT_YET: &[&str] = &[
     "allow_urls",
     "base_images",
     "plugins",
@@ -111,7 +111,7 @@ fn err<T>(m: impl Into<String>) -> Result<T, ConfigError> {
 
 /// The document as plain data. Duplicate keys and more than one document are refused by the
 /// YAML reader; what would cost it more than the size of the document, before it (`yaml`).
-fn document(bytes: &[u8]) -> Result<serde_yaml_ng::Mapping, ConfigError> {
+pub(crate) fn document(bytes: &[u8]) -> Result<serde_yaml_ng::Mapping, ConfigError> {
     if bytes.len() > MAX_RULES_BYTES {
         return err(format!("larger than {MAX_RULES_BYTES} bytes"));
     }
@@ -184,7 +184,7 @@ impl Diff {
         self.add.len() + self.remove.len()
     }
 
-    fn layer(&self, at: &str) -> Result<Layer, ConfigError> {
+    pub(crate) fn layer(&self, at: &str) -> Result<Layer, ConfigError> {
         let (add, add_tcp) = split(&self.add, &format!("{at}.add"))?;
         let (remove, remove_tcp) = split(&self.remove, &format!("{at}.remove"))?;
         if add.overlaps(&remove) || add_tcp.iter().any(|e| remove_tcp.contains(e)) {
@@ -214,13 +214,19 @@ impl Project {
     /// (the gateway does not read those); any other key the gateway does not know refuses the
     /// document. A key of the gateway's own format cannot be given away like that.
     pub fn read(bytes: &[u8], callers_keys: &[String]) -> Result<Project, ConfigError> {
+        Project::from_document(document(bytes)?, callers_keys)
+    }
+
+    pub(crate) fn from_document(
+        mut m: serde_yaml_ng::Mapping,
+        callers_keys: &[String],
+    ) -> Result<Project, ConfigError> {
         if let Some(k) = callers_keys
             .iter()
             .find(|k| PROJECT_KEYS.contains(&k.as_str()) || NOT_YET.contains(&k.as_str()))
         {
             return err(format!("{k}: is a key of the gateway, not the caller's"));
         }
-        let mut m = document(bytes)?;
         m.retain(|k, _| {
             !k.as_str()
                 .is_some_and(|k| callers_keys.iter().any(|c| c == k))
@@ -242,7 +248,7 @@ impl Project {
         Ok(p)
     }
 
-    fn base(&self) -> Result<Layer, ConfigError> {
+    pub(crate) fn base(&self) -> Result<Layer, ConfigError> {
         Ok(Layer {
             add: list(&self.allow_domains, "allow_domains")?,
             add_tcp: parse_tcp(&self.allow_tcp, "allow_tcp")?,
@@ -265,7 +271,7 @@ impl Settings {
         Ok(s)
     }
 
-    fn deny(&self) -> Result<AllowList, ConfigError> {
+    pub(crate) fn deny(&self) -> Result<AllowList, ConfigError> {
         list(&self.ceiling.deny_domains, "ceiling.deny_domains")
     }
 }

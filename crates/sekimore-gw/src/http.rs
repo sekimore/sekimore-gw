@@ -5,8 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
 
 pub const MAX_HEAD: usize = 8 * 1024;
-/// Two rule documents at their largest, as base64, with room for the rest.
-pub const MAX_BODY: usize = 1024 * 1024;
+/// Three rule documents at their largest, as base64, with room for the rest.
+pub const MAX_BODY: usize = 1536 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
@@ -168,7 +168,7 @@ mod tests {
             ("Content-Length: \r\n", 400),
             ("Content-Length: 1\r\nTransfer-Encoding: chunked\r\n", 411),
             ("Host: x\r\n", 411),
-            ("Content-Length: 1048577\r\n", 413),
+            ("Content-Length: 1572865\r\n", 413),
             ("Content-Length: 99999999999999999999999\r\n", 413),
             ("Host\r\n", 400),
             ("A: b\nContent-Length: 1\r\n", 400),
