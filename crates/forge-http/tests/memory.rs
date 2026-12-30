@@ -133,21 +133,24 @@ async fn a_zone_takes_no_more_than_its_part() {
     let z = zone(&room);
     let log = Bytes::from("line of a log\n".repeat((15 << 20) / 14));
     let at = serve(z.clone(), log.clone()).await;
-    let (mut kept, mut good) = (Vec::new(), 0);
-    for i in 0..40 {
-        // each that finds no room waits for it, all of them at the same time
-        let one = tokio::time::timeout(Duration::from_secs(2), ask(at, "GET", LOG, ""));
-        match one.await {
-            Ok((s, 200)) => {
-                good += 1;
-                kept.push(s);
+    // one after the other until there is no room; how long one takes is up to the machine
+    let mut kept = Vec::new();
+    while kept.len() < 40 {
+        match ask(at, "GET", LOG, "").await {
+            (s, 200) => kept.push(s),
+            (_, status) => {
+                assert_eq!(status, 503);
+                break;
             }
-            Ok((_, status)) => assert_eq!(status, 503),
-            Err(_) => {}
         }
-        if i > 12 && kept.len() < 9 {
-            break;
-        }
+    }
+    let good = kept.len();
+    // and then many at the same time
+    let more: Vec<_> = (0..20)
+        .map(|_| tokio::spawn(async move { ask(at, "GET", LOG, "").await.1 }))
+        .collect();
+    for one in more {
+        assert_eq!(one.await.unwrap(), 503);
     }
     let took = most();
     println!("{good} logs of 15 MiB not read: {took} MiB");
