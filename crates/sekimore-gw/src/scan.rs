@@ -7,22 +7,25 @@
 //! - until the end of the text the same number of bytes is held back, whatever they are: enough for
 //!   the longest form, rounded up so that it does not tell the length either. So the pieces that go
 //!   on have the lengths of those that came;
-//! - the work for a byte does not depend on the secret. A window of `window` characters goes over
-//!   the text, and its hash is compared as a whole. Letters are compared only where all of a window
-//!   is right, which is at least 8 characters in a row.
+//! - the work for a byte does not depend on the secret. What is compared is the hash of as many
+//!   characters as a form has, at every place of the text. Letters are compared only where that is
+//!   right. The hash has a key, made anew for each process.
 //!
 //! What is compared is the text as a reader would undo it: `%2F`, `\/`, `/`, `\x2f`,
 //! `&#47;` and `&#x2F;`, each also twice (`%252F`), without line ends, blanks and the zeros of
 //! UTF-16, and with capitals and small letters alike. The secret has no character that begins such
 //! an escape, so it reads as itself.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::LazyLock;
+
 use zeroize::Zeroizing;
 
 /// The shortest form there may be.
 pub const MIN_FORM: usize = 12;
-const MAX_WINDOW: usize = 32;
-/// The first characters of a form are not in its window: an escape cut off right before it can
-/// take them in when the text is read from the left (`%4` and then `a...`).
+/// An escape cut off right before a form takes its first characters in when the text is read from
+/// the left (`%4` and then `a...`): that many at most.
 const MARGIN: usize = 8;
 /// Bytes one character may take. More is not looked for.
 const SPREAD: usize = 8;
@@ -30,17 +33,30 @@ const SPREAD: usize = 8;
 const STEP: usize = 1024;
 /// The longest escape, read once.
 const ESCAPE: usize = 8;
-const BASE: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Not the beginning of a character.
+const INSIDE: usize = usize::MAX;
+
+/// The key of the hashes. Odd, so that no character is lost; the 5 makes its powers repeat latest.
+static KEY: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0u8) & !7 | 5);
 
 pub struct Scan {
     /// In small letters, the longest first
     forms: Vec<Zeroizing<Vec<u8>>>,
-    window: usize,
-    /// Of one window of each form
-    hashes: Vec<u64>,
-    /// `BASE` to the power of `window`
-    last: u64,
+    /// The hash of each, and how long it is
+    hashes: Vec<(u64, usize)>,
+    /// `KEY` to the power of 0, 1, ... up to the length of the longest
+    powers: Vec<u64>,
     hold: usize,
+}
+
+/// A text read once, from the left.
+struct Text {
+    /// Where its characters are, without the blanks
+    starts: Vec<usize>,
+    /// The hash of the characters before each, and of all
+    sums: Vec<u64>,
+    /// For each byte: how many characters are before it, or `INSIDE`
+    index: Vec<usize>,
 }
 
 fn is_blank(b: u8) -> bool {
@@ -106,7 +122,7 @@ fn twice(t: &[u8]) -> (u8, usize) {
 }
 
 fn roll(h: u64, b: u8) -> u64 {
-    h.wrapping_mul(BASE).wrapping_add(u64::from(b) + 1)
+    h.wrapping_mul(*KEY).wrapping_add(u64::from(b) + 1)
 }
 
 impl Scan {
@@ -118,51 +134,94 @@ impl Scan {
         }
         forms.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         forms.dedup();
-        let margin = |f: &[u8]| MARGIN.min(f.len() - 8);
-        let lens = forms.iter().map(|f| f.len() - margin(f));
-        let window = lens.min().unwrap_or(MIN_FORM).min(MAX_WINDOW);
-        let hashes = forms.iter().map(|f| {
-            let w = f.iter().skip(margin(f)).take(window);
-            w.fold(0, |h, b| roll(h, *b))
-        });
+        let hash = |f: &[u8]| f.iter().fold(0, |h, b| roll(h, *b));
         let longest = forms.first().map_or(0, |f| f.len());
+        let mut powers = vec![1u64];
+        for _ in 0..longest {
+            powers.push(powers.last().map_or(1, |p| p.wrapping_mul(*KEY)));
+        }
         Scan {
-            hashes: hashes.collect(),
-            last: (0..window).fold(1, |p: u64, _| p.wrapping_mul(BASE)),
-            window,
+            hashes: forms.iter().map(|f| (hash(f), f.len())).collect(),
+            powers,
             hold: (longest * SPREAD + 2 * ESCAPE * ESCAPE).next_multiple_of(STEP),
             forms,
         }
     }
 
-    /// Where a form may begin: the parts of `t` just before a window that is right.
-    fn near(&self, t: &[u8]) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        // the characters in the window and where they are
-        let mut ring = [(0u8, 0usize); MAX_WINDOW];
-        let (mut h, mut n, mut at) = (0u64, 0usize, 0);
-        while let Some(rest) = t.get(at..).filter(|r| !r.is_empty()) {
-            let (b, len) = twice(rest);
-            let here = at;
-            at += len;
-            if is_blank(b) {
-                continue;
+    fn read(t: &[u8]) -> Text {
+        let mut r = Text {
+            starts: Vec::with_capacity(t.len()),
+            sums: Vec::with_capacity(t.len() + 1),
+            index: vec![INSIDE; t.len() + 1],
+        };
+        let (mut h, mut at) = (0, 0);
+        r.sums.push(h);
+        while let Some(rest) = t.get(at..) {
+            if let Some(i) = r.index.get_mut(at) {
+                *i = r.starts.len();
             }
-            let b = b.to_ascii_lowercase();
-            let Some(oldest) = ring.get_mut(n % self.window) else {
+            if rest.is_empty() {
                 break;
-            };
-            let gone = std::mem::replace(oldest, (b, here)).0;
-            h = roll(h, b);
-            n += 1;
-            if n > self.window {
-                h = h.wrapping_sub(self.last.wrapping_mul(u64::from(gone) + 1));
             }
-            if n >= self.window && self.hashes.contains(&h) {
-                let from = ring.get(n % self.window).map_or(0, |r| r.1);
-                out.push((from.saturating_sub(MARGIN * SPREAD), from));
+            let (b, len) = twice(rest);
+            if !is_blank(b) {
+                h = roll(h, b.to_ascii_lowercase());
+                r.starts.push(at);
+                r.sums.push(h);
+            }
+            at += len;
+        }
+        r
+    }
+
+    /// `h` and then the `n` characters from the `i`th on.
+    fn join(&self, r: &Text, h: u64, i: usize, n: usize) -> Option<u64> {
+        let (from, to) = (r.sums.get(i)?, r.sums.get(i.checked_add(n)?)?);
+        let p = self.powers.get(n)?;
+        Some(to.wrapping_add(h.wrapping_sub(*from).wrapping_mul(*p)))
+    }
+
+    /// Where in `t` a whole form begins. The time it takes depends on `t` alone unless there is one.
+    fn hits(&self, t: &[u8]) -> Vec<usize> {
+        let r = Scan::read(t);
+        let mut out = Vec::new();
+        for (hash, len) in &self.hashes {
+            let p = self.powers.get(*len).copied().unwrap_or_default();
+            let ends = r.sums.get(*len..).unwrap_or_default();
+            for ((from, to), at) in r.sums.iter().zip(ends).zip(&r.starts) {
+                if to.wrapping_sub(from.wrapping_mul(p)) == *hash {
+                    out.push(*at);
+                }
             }
         }
+        // from inside an escape: a few characters read from there, until both ways of reading meet
+        for (from, _) in r.index.iter().enumerate().filter(|(_, i)| **i == INSIDE) {
+            let (mut h, mut n, mut at) = (0, 0, from);
+            for _ in 0..MARGIN {
+                let Some(rest) = t.get(at..).filter(|r| !r.is_empty()) else {
+                    break;
+                };
+                let (b, len) = twice(rest);
+                at += len;
+                if !is_blank(b) {
+                    h = roll(h, b.to_ascii_lowercase());
+                    n += 1;
+                }
+                let Some(i) = r.index.get(at).filter(|i| **i != INSIDE) else {
+                    continue;
+                };
+                let whole = |(hash, len): &(u64, usize)| {
+                    self.join(&r, h, *i, len.saturating_sub(n)) == Some(*hash)
+                };
+                // each of them, whatever the first ones say
+                if self.hashes.iter().filter(|f| whole(f)).count() > 0 {
+                    out.push(from);
+                }
+                break;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -203,26 +262,65 @@ impl Scan {
         }
         let mut out = Vec::with_capacity(until);
         let mut at = 0;
-        for (from, to) in self.near(text) {
-            let from = from.max(at);
-            out.extend_from_slice(text.get(at..from.min(until)).unwrap_or_default());
-            at = at.max(from.min(until));
-            while at < until && at <= to {
-                let rest = text.get(at..).unwrap_or_default();
-                match self.form_at(rest) {
-                    Some(n) => {
-                        out.extend_from_slice(mask);
-                        at += n;
-                    }
-                    None => {
-                        out.extend(rest.first());
-                        at += 1;
-                    }
-                }
+        for from in self.hits(text) {
+            // not in the one before
+            if from < at || from >= until {
+                continue;
             }
+            let Some(n) = self.form_at(text.get(from..).unwrap_or_default()) else {
+                continue;
+            };
+            out.extend_from_slice(text.get(at..from).unwrap_or_default());
+            out.extend_from_slice(mask);
+            at = from + n;
         }
         out.extend_from_slice(text.get(at..until).unwrap_or_default());
         text.drain(..at.max(until));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(forms: &[&str]) -> Scan {
+        let f = |f: &&str| Zeroizing::new(f.as_bytes().to_vec());
+        Scan::new(forms.iter().map(f).collect())
+    }
+
+    #[test]
+    fn nothing_but_a_whole_form_is_a_hit() {
+        for v in ["abcdefghijkl", "gho_16C7e42F292c6912E7710c838347Ae178B4a"] {
+            let s = scan(&[v]);
+            assert_eq!(s.hits(format!("..{v}..").as_bytes()), [2]);
+            let all_but_one = (0..v.len()).map(|i| format!("{}-{}", &v[..i], &v[i + 1..]));
+            let parts = [v[1..].to_string(), v[..v.len() - 1].to_string()];
+            for p in all_but_one.chain(parts) {
+                // each on its own and many times
+                assert_eq!(s.hits(p.as_bytes()), [0usize; 0], "{p}");
+                assert_eq!(s.hits(format!("{p}.").repeat(50).as_bytes()), [0usize; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_escape_cut_off_before_it_hides_nothing() {
+        for v in ["abcd1234;xyz", "n25;/bcdefgh", "u0041;ABCDEF"] {
+            let s = scan(&[v]);
+            let percent: String = v.bytes().map(|b| format!("%{b:02X}")).collect();
+            let some = v.replacen('b', "%62", 1).replacen('/', "\\/", 1);
+            for text in [v.to_string(), percent, some] {
+                for cut in [
+                    "%", "%4", "%2", "%25", "%25%", "%25%3", "\\", "\\\\", "\\\\\\", "\\u", "\\u0",
+                    "\\u00", "\\u004", "\\x", "\\x4", "%5c", "%5cu", "%5cu0", "%5cx", "&", "&#",
+                    "&#x", "&#6", "&amp", "&amp;", "&amp;#", "%26#", "%26%23", "\\u0026#",
+                ] {
+                    let mut t = format!("{cut}{text}-").into_bytes();
+                    let out = s.clean(&mut t, true, b"*");
+                    assert_eq!(out, format!("{cut}*-").into_bytes(), "{cut} {text}");
+                }
+            }
+        }
     }
 }
