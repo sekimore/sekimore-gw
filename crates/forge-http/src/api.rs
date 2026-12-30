@@ -149,12 +149,12 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
         };
         let rules = rules.clone();
         let read = move || Ok(Exchange::named(&rules, &name, &describe::args(&body)?));
-        let read = room.work(0, read).await.map_err(denied)?;
+        let read = held.work(0, read).await.map_err(denied)?;
         read.map_err(bad)?
     } else {
         let target = head.uri.path_and_query().map_or("/", |p| p.as_str());
         let (rules, method, target) = (rules.clone(), method.to_string(), target.to_string());
-        room.work(0, move || Exchange::http(&rules, &method, &target, &body))
+        held.work(0, move || Exchange::http(&rules, &method, &target, &body))
             .await
             .map_err(denied)?
     };
@@ -233,6 +233,7 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
             true => COPIES * body.len(),
             false => size::reply(&body),
         };
+        let mib = body.len().div_ceil(1 << 20);
         let read = move || {
             let text = |h: HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok());
             let reply = Reply {
@@ -246,7 +247,13 @@ async fn call(ask: &Ask, r: Request<Body>, writing: &AtomicBool) -> Result<Verdi
             let step = exchange.reply(reply, &Redactor::default());
             (exchange, step)
         };
-        let next = room.work(cost, read).await;
+        let next = held.work(cost, read).await.map_err(|d| match d.kind {
+            "too_large" if is_log => Denied {
+                message: format!("this log of {mib} MiB needs more memory than the gateway has for one zone, and it cannot be had in parts: ask the person to look at it at the forge, or to give the gateway more memory (forge_memory_mib)"),
+                ..d
+            },
+            _ => d,
+        });
         let (back, next) = next.map_err(|d| lost(writing, denied(d)))?;
         exchange = back;
         step = next.map_err(denied)?;

@@ -135,7 +135,10 @@ fn notes(v: &Value) -> Result<Value, Denied> {
         if !whole || !n.iter().all(fits) {
             return None;
         }
-        if n.get("start_line") == n.get("line") && n.get("start_side") == n.get("side") {
+        // the new file when left out, and one line when there is only one side
+        let side = |k: &str| n.get(k).and_then(Value::as_str);
+        let last = side("side").unwrap_or("RIGHT");
+        if n.get("start_line") == n.get("line") && side("start_side").unwrap_or(last) == last {
             n.remove("start_line");
             n.remove("start_side");
         }
