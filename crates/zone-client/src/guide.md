@@ -9,8 +9,10 @@ sign-in of a person and judges every request by rules the person approved.
 ## git
 
 Clone, fetch and push as usual, also with git@… addresses. A push goes only to the branches that
-`push` in `whoami` names. With `signing required` every commit has to be signed. Never look for a
-token, another remote or a way around: a refusal is a rule, not a fault.
+`push` in `whoami` names. With `signing required` every commit has to be signed. Where the rules set
+signing up, git does it by itself, and a person may be asked. When `git commit` fails, read why; do not
+set `user.signingKey` and do not turn signing off. Never look for a token, another remote or a way
+around: a refusal is a rule, not a fault.
 
 ## A pull request
 
