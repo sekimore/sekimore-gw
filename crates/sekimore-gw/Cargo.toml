@@ -18,7 +18,9 @@ sekimore-gw-config.workspace = true
 sekimore-gw-net.workspace = true
 sekimore-gw-dns.workspace = true
 sekimore-gw-egress.workspace = true
+base64.workspace = true
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

@@ -3,7 +3,7 @@
 
 use std::net::Ipv4Addr;
 
-use sekimore_gw_core::{AddressFilter, AllowList, normalize_host};
+use sekimore_gw_core::{AddressFilter, RuleSet, normalize_host};
 
 use crate::wire::{
     self, CLASS_IN, NOERROR, NOTIMP, NXDOMAIN, REFUSED, Request, SERVFAIL, TYPE_A, Upstream,
@@ -22,8 +22,8 @@ pub enum Plan {
     Resolve(Request, String),
 }
 
-/// `extra`: exact names answered besides `allow` (the tenant's `allow_tcp` hosts).
-pub fn plan(query: &[u8], allow: &AllowList, extra: &[String]) -> Plan {
+/// The names answered are those of `allow_domains` and the hosts of `allow_tcp`.
+pub fn plan(query: &[u8], rules: &RuleSet) -> Plan {
     let Ok(req) = wire::parse(query) else {
         return Plan::Drop;
     };
@@ -34,9 +34,7 @@ pub fn plan(query: &[u8], allow: &AllowList, extra: &[String]) -> Plan {
         return Plan::Reply(req, REFUSED, "class is not IN");
     }
     let text = wire::name_text(&req.question.labels);
-    let Some(name) =
-        normalize_host(&text).filter(|n| allow.allows_normalized(n) || extra.contains(n))
-    else {
+    let Some(name) = normalize_host(&text).filter(|n| rules.resolves(n)) else {
         return Plan::Reply(req, NXDOMAIN, "not in allow_domains");
     };
     if req.question.qtype != TYPE_A {
@@ -84,9 +82,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use crate::wire::tests::q;
+    use sekimore_gw_core::AllowList;
 
-    fn allow() -> AllowList {
-        AllowList::parse(&["pypi.org", "*.example.com"]).unwrap()
+    fn allow() -> RuleSet {
+        let l = AllowList::parse(&["pypi.org", "*.example.com"]).unwrap();
+        RuleSet::flat(l, vec![("git.example".into(), 22)])
     }
 
     fn rcode(b: &[u8]) -> u16 {
@@ -95,12 +95,12 @@ mod tests {
 
     #[test]
     fn allowed_a_resolves_others_get_nxdomain() {
-        match plan(&q(&[b"PyPI", b"org"], 1), &allow(), &[]) {
+        match plan(&q(&[b"PyPI", b"org"], 1), &allow()) {
             Plan::Resolve(_, n) => assert_eq!(n, "pypi.org"),
             p => panic!("{p:?}"),
         }
         assert!(matches!(
-            plan(&q(&[b"a", b"example", b"com"], 1), &allow(), &[]),
+            plan(&q(&[b"a", b"example", b"com"], 1), &allow()),
             Plan::Resolve(..)
         ));
         for labels in [
@@ -109,26 +109,22 @@ mod tests {
             &[b"pypi", b"org", b"evil"],
         ] {
             assert!(
-                matches!(
-                    plan(&q(labels, 1), &allow(), &[]),
-                    Plan::Reply(_, NXDOMAIN, _)
-                ),
+                matches!(plan(&q(labels, 1), &allow()), Plan::Reply(_, NXDOMAIN, _)),
                 "{labels:?}"
             );
         }
         // a label holding a dot does not turn into an allowed name
         assert!(matches!(
-            plan(&q(&[b"pypi.org"], 1), &allow(), &[]),
+            plan(&q(&[b"pypi.org"], 1), &allow()),
             Plan::Reply(_, NXDOMAIN, _)
         ));
-        assert!(matches!(plan(&[1, 2, 3], &allow(), &[]), Plan::Drop));
+        assert!(matches!(plan(&[1, 2, 3], &allow()), Plan::Drop));
     }
 
     #[test]
     fn allow_tcp_names_are_answered_exactly() {
-        let extra = vec!["git.example".to_string()];
         assert!(matches!(
-            plan(&q(&[b"git", b"example"], 1), &allow(), &extra),
+            plan(&q(&[b"git", b"example"], 1), &allow()),
             Plan::Resolve(..)
         ));
         for labels in [
@@ -137,10 +133,7 @@ mod tests {
             &[b"git", b"example", b"x"],
         ] {
             assert!(
-                matches!(
-                    plan(&q(labels, 1), &allow(), &extra),
-                    Plan::Reply(_, NXDOMAIN, _)
-                ),
+                matches!(plan(&q(labels, 1), &allow()), Plan::Reply(_, NXDOMAIN, _)),
                 "{labels:?}"
             );
         }
@@ -149,11 +142,11 @@ mod tests {
     #[test]
     fn aaaa_for_an_allowed_name_is_empty_not_nxdomain() {
         assert!(matches!(
-            plan(&q(&[b"pypi", b"org"], 28), &allow(), &[]),
+            plan(&q(&[b"pypi", b"org"], 28), &allow()),
             Plan::Reply(_, NOERROR, _)
         ));
         assert!(matches!(
-            plan(&q(&[b"evil", b"org"], 28), &allow(), &[]),
+            plan(&q(&[b"evil", b"org"], 28), &allow()),
             Plan::Reply(_, NXDOMAIN, _)
         ));
     }
@@ -162,19 +155,16 @@ mod tests {
     fn other_opcodes_and_classes() {
         let mut v = q(&[b"pypi", b"org"], 1);
         v[2] |= 0x28; // opcode 5 (UPDATE)
-        assert!(matches!(plan(&v, &allow(), &[]), Plan::Reply(_, NOTIMP, _)));
+        assert!(matches!(plan(&v, &allow()), Plan::Reply(_, NOTIMP, _)));
         let mut v = q(&[b"pypi", b"org"], 1);
         let n = v.len();
         v[n - 1] = 3; // class CH
-        assert!(matches!(
-            plan(&v, &allow(), &[]),
-            Plan::Reply(_, REFUSED, _)
-        ));
+        assert!(matches!(plan(&v, &allow()), Plan::Reply(_, REFUSED, _)));
     }
 
     #[test]
     fn refused_addresses_are_never_answered() {
-        let Plan::Resolve(req, _) = plan(&q(&[b"pypi", b"org"], 1), &allow(), &[]) else {
+        let Plan::Resolve(req, _) = plan(&q(&[b"pypi", b"org"], 1), &allow()) else {
             panic!()
         };
         let f = AddressFilter::default();

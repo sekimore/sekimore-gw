@@ -36,9 +36,9 @@ CONF=/etc/sekimore-gw/gateway.yml
 cleanup() {
   pkill -f 'sekimore-gw serve' 2>/dev/null
   pkill -f "$here/servers.py" 2>/dev/null
-  for n in zone-a zone-b wan gwt-a gwt-b gw-parked; do ip netns delete "$n" 2>/dev/null; done
+  for n in zone-a zone-b wan gwt-a gwt-b gwt-c gwt-d gw-parked; do ip netns delete "$n" 2>/dev/null; done
   ip link delete wan0 2>/dev/null
-  for l in $(ip -o link show | awk -F': ' '{ print $2 }' | grep -E '^(wa|wb|gx)' | cut -d@ -f1); do ip link delete "$l" 2>/dev/null; done
+  for l in $(ip -o link show | awk -F': ' '{ print $2 }' | grep -E '^(wa|wb|wc|gx)' | cut -d@ -f1); do ip link delete "$l" 2>/dev/null; done
 }
 cleanup
 
@@ -452,6 +452,10 @@ for r in gw.restart.time zones.a.dind.pull zones.b.dind.pull; do
   row "$r" INFO "not run here: needs the gw VM and real zones (sekimore-vm Slice 2)"
 done
 row gw.tenant.limits INFO "not in this test yet (the per-tenant limits are in the service, the flood is not written)"
+
+# --- api.*: tenants and rules through the API (mode: managed)
+kill -9 "$GW_PID"; wait "$GW_PID" 2>/dev/null
+python3 "$here/managed.py" "$OUT" "$LOG" || fails=$((fails + 1))
 
 pkill -f 'sekimore-gw serve'
 {

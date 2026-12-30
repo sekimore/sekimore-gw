@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use sekimore_gw_config::{Mac, Tenant};
+use sekimore_gw_config::{Mac, Tenant, is_tenant_name, netns_name};
 
 use crate::guard;
 
@@ -61,6 +61,22 @@ pub fn netns_path(ns: &str) -> String {
 
 pub fn netns_exists(ns: &str) -> bool {
     Path::new(&netns_path(ns)).exists()
+}
+
+/// The tenants there are namespaces of, sorted. One that cannot be a tenant's name is left out.
+pub fn tenant_names() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(netns_path("")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = dir
+        .filter_map(|e| {
+            let f = e.ok()?.file_name();
+            let n = f.to_str()?.strip_prefix(&netns_name(""))?.to_string();
+            is_tenant_name(&n).then_some(n)
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 /// One interface as `ip -j link` reports it.
@@ -211,13 +227,24 @@ pub fn bring_up(t: &Tenant) -> io::Result<Outcome> {
     Ok(outcome)
 }
 
+/// Takes the tenant's interface down where it is, behind its guard. Fine if it is gone (its
+/// other end was deleted).
+pub fn set_down(t: &Tenant) -> io::Result<()> {
+    let ns = t.netns();
+    if !netns_exists(&ns) || !links(Some(&ns))?.iter().any(|l| l.name == LAN) {
+        return Ok(());
+    }
+    ip(&["-n", &ns, "link", "set", "dev", LAN, "down"]).map(drop)
+}
+
 /// Parks the interface (down, renamed `gx<mac>`, in `gw-parked`) and deletes the tenant's
 /// namespace. The interface does not go back to the host's namespace, where nothing guards it.
 pub fn tear_down(t: &Tenant) -> io::Result<()> {
     tear_down_ns(&t.netns())
 }
 
-fn tear_down_ns(ns: &str) -> io::Result<()> {
+/// `tear_down` by namespace, for one whose tenant is not known any more.
+pub fn tear_down_ns(ns: &str) -> io::Result<()> {
     if !netns_exists(ns) {
         return Ok(());
     }

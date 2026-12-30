@@ -142,6 +142,11 @@ impl AllowList {
         self.patterns.iter().any(|p| p.matches(name))
     }
 
+    /// Whether an entry is in both lists (the same entry, not merely a common name).
+    pub fn overlaps(&self, other: &AllowList) -> bool {
+        self.patterns.iter().any(|p| other.patterns.contains(p))
+    }
+
     pub fn len(&self) -> usize {
         self.patterns.len()
     }
