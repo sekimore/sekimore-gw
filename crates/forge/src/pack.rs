@@ -595,7 +595,7 @@ impl PackReader {
     }
 
     /// Bytes of everything that is kept until the pack is complete, or that grows with it.
-    fn memory(&self) -> usize {
+    pub fn memory(&self) -> usize {
         fn list<T>(v: &Vec<T>) -> usize {
             v.capacity() * size_of::<T>()
         }
