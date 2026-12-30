@@ -35,6 +35,19 @@ fn is_number(name: &str) -> bool {
     matches!(name, "number" | "id")
 }
 
+/// What the forge serves below a commit or a branch.
+const BELOW: &[&str] = &[
+    "branches-where-head",
+    "check-runs",
+    "check-suites",
+    "comments",
+    "protection",
+    "pulls",
+    "rename",
+    "status",
+    "statuses",
+];
+
 /// A text that becomes one segment of a path. A forge may undo the escapes before it takes the
 /// path apart, so nothing in it may be a step to somewhere else even then.
 fn segment(name: &str, s: &str) -> Result<String, Denied> {
@@ -45,6 +58,15 @@ fn segment(name: &str, s: &str) -> Result<String, Denied> {
         } else {
             Err(bad(format!("{name} is a number")))
         };
+    }
+    // `main%2Fprotection` would be the protection of main to a forge that undoes the escape first
+    let below =
+        matches!(name, "ref" | "branch") && s.split('/').skip(1).any(|p| BELOW.contains(&p));
+    if below {
+        return Err(bad(format!(
+            "{name}: {} could be read as something below a {name}, not as its name",
+            plain(s)
+        )));
     }
     let steps = s
         .split(['/', '\\'])
@@ -462,6 +484,10 @@ mod tests {
             ("GET", "/repos/org/app/releases/tags/a%2F..%2F..%2Fx", ""),
             ("GET", "/repos/org/app/releases/tags/a%252F..", ""),
             ("GET", "/repos/org/app/releases/tags/a%0Ab", ""),
+            ("GET", "/repos/org/app/commits/main%2Fcheck-runs", ""),
+            ("GET", "/repos/org/app/commits/me%2Fmain%2Fpulls", ""),
+            ("GET", "/repos/org/app/branches/main%2Fprotection", ""),
+            ("GET", "/repos/org/app/branches/main%2Fprotection%2Fx", ""),
             ("POST", "/repos/org/app/issues", "[]"),
             ("POST", "/repos/org/app/issues", "title=x"),
             ("POST", "/repos/org/app/issues", r#"{"title": 1}"#),
@@ -488,6 +514,17 @@ mod tests {
                 Call::from_http(m, t, b.as_bytes()).err().unwrap().kind,
                 "bad_request",
                 "{m} {t} {b}"
+            );
+        }
+        // a slash in a name is no harm by itself
+        for t in [
+            "commits/me%2Fmain",
+            "branches/pulls%2Fx",
+            "releases/tags/v1%2Fstatus",
+        ] {
+            assert!(
+                Call::from_http("GET", &format!("/repos/org/app/{t}"), b"").is_ok(),
+                "{t}"
             );
         }
         let c = Call::from_http(

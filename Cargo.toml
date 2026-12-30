@@ -26,6 +26,8 @@ base64 = "0.22"
 # no backend that is not built
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
+# what looks like a credential in an answer; matches in time linear in the text
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 # signatures: the crate rustls uses as well
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

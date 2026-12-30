@@ -106,6 +106,8 @@ enum Wait {
     /// The issue to put on a board
     Content(Arc<Board>),
     BoardId,
+    /// The boards an item and a field are on
+    Parts,
 }
 
 enum What {
@@ -116,6 +118,8 @@ enum What {
     Graph {
         op: &'static GraphOp,
         repo: Option<Arc<Repo>>,
+        /// Of the issue or pull request it is about
+        number: u64,
         variables: Map<String, Value>,
     },
 }
@@ -212,11 +216,13 @@ impl Exchange {
             }
         }
         let needs = perm(op.needs)?;
+        let number = issue.as_ref().map_or(0, |i| i.1);
         let ex = |repo, wait, variables| Exchange {
             forge: forge.clone(),
             what: What::Graph {
                 op,
                 repo,
+                number,
                 variables,
             },
             wait,
@@ -254,10 +260,15 @@ impl Exchange {
                 Wait::Pull,
                 at(format!("/pulls/{}", call.path_field("number"))),
             )),
-            Extra::EditRelease => Some((
-                Wait::Release,
-                at(format!("/releases/{}", call.path_field("id"))),
-            )),
+            Extra::EditRelease => {
+                if call.body.contains_key("make_latest") {
+                    forge.authorize(&repo.name, perm("release:publish")?)?;
+                }
+                Some((
+                    Wait::Release,
+                    at(format!("/releases/{}", call.path_field("id"))),
+                ))
+            }
             Extra::NewRelease => {
                 let tag = call
                     .text("tag_name")
@@ -273,28 +284,27 @@ impl Exchange {
                     .text("head")
                     .ok_or_else(|| bad("pr.create needs head"))?;
                 // `owner:branch` can name a fork, also one of the same owner: only the branch goes on
-                let branch = match head.split_once(':') {
-                    Some((owner, b))
-                        if repo
-                            .name
-                            .split('/')
-                            .next()
-                            .is_some_and(|o| o.eq_ignore_ascii_case(owner)) =>
-                    {
-                        b
-                    }
-                    Some(_) => {
-                        return Err(Denied::new(
-                            "head_not_allowed",
-                            format!(
-                                "{}: a pull request comes from a branch of {} itself",
-                                plain(head),
-                                repo.name
-                            ),
-                        ));
-                    }
-                    None => head,
+                let own = |o: &str| {
+                    repo.name
+                        .split('/')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(o))
                 };
+                let branch = match head.split_once(':') {
+                    Some((owner, b)) if own(owner) => b,
+                    _ => head,
+                };
+                // no branch has a colon in its name, so this leaves no way to name a fork
+                if crate::push::check_ref(&format!("refs/heads/{branch}")).is_err() {
+                    return Err(Denied::new(
+                        "head_not_allowed",
+                        format!(
+                            "{}: a pull request comes from a branch of {} itself",
+                            plain(head),
+                            repo.name
+                        ),
+                    ));
+                }
                 if !repo.allows_push(branch) {
                     return Err(Denied::new(
                         "head_not_allowed",
@@ -328,7 +338,7 @@ impl Exchange {
     }
 
     /// Takes the reply to the last step and gives the next one.
-    pub fn reply(&mut self, r: Reply<'_>, redactor: &Redactor<'_>) -> Result<Step, Denied> {
+    pub fn reply(&mut self, r: Reply<'_>, redactor: &Redactor) -> Result<Step, Denied> {
         let wait = std::mem::replace(&mut self.wait, Wait::Main);
         if let Wait::Fetched(from, hops) = wait {
             return self.fetched(r, redactor, &from, hops);
@@ -363,8 +373,14 @@ impl Exchange {
     }
 
     /// Goes on from a question that was asked before the operation itself.
-    fn decide(&mut self, wait: Wait, v: &Value, redactor: &Redactor<'_>) -> Result<Step, Denied> {
+    fn decide(&mut self, wait: Wait, v: &Value, redactor: &Redactor) -> Result<Step, Denied> {
         let text = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default();
+        // a reply is taken for what it is about only when it says so itself
+        let is_number = |n: &str| {
+            v.get("number")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v.to_string() == n)
+        };
         let is_pull = v.get("pull_request").is_some_and(|p| !p.is_null());
         let unread = |what: &str| {
             Denied::new(
@@ -374,13 +390,7 @@ impl Exchange {
         };
         match (&mut self.what, wait) {
             (What::Rest { call, .. }, Wait::Numbered) => {
-                // the reply is taken for what it is about only when it says so itself
-                if v.get("number")
-                    .and_then(Value::as_u64)
-                    .map(|n| n.to_string())
-                    .as_deref()
-                    != Some(call.number())
-                {
+                if !is_number(call.number()) {
                     return Err(unread("which issue it is"));
                 }
                 all(&self.forge, &call.repo, &numbered_needs(call, is_pull))?;
@@ -456,11 +466,15 @@ impl Exchange {
             (
                 What::Graph {
                     repo: Some(repo),
+                    number,
                     variables,
                     ..
                 },
                 Wait::Content(board),
             ) => {
+                if !is_number(&number.to_string()) {
+                    return Err(unread("which issue it is"));
+                }
                 let needs = if is_pull { "pr:read" } else { "issue:read" };
                 self.forge.authorize(&repo.name, perm(needs)?)?;
                 variables.insert(
@@ -470,7 +484,15 @@ impl Exchange {
                 self.wait = Wait::BoardId;
                 return Ok(resolve(&board));
             }
-            (What::Graph { variables, .. }, Wait::Pull) => {
+            (
+                What::Graph {
+                    number, variables, ..
+                },
+                Wait::Pull,
+            ) => {
+                if !is_number(&number.to_string()) {
+                    return Err(unread("which pull request it is"));
+                }
                 variables.insert(
                     "id".into(),
                     node_id(v).ok_or_else(|| unread("the id of the pull request"))?,
@@ -489,6 +511,26 @@ impl Exchange {
                     ));
                 }
                 variables.insert("project".into(), id.into());
+                if let Some(item) = variables.get("item") {
+                    let (query, ids) = match variables.get("field") {
+                        Some(field) => (graphql::PARTS, json!({"item": item, "field": field})),
+                        None => (graphql::PART, json!({"item": item})),
+                    };
+                    self.wait = Wait::Parts;
+                    return Ok(Step::Send(graph(query, ids)));
+                }
+            }
+            (What::Graph { variables, .. }, Wait::Parts) => {
+                let board = variables.get("project").and_then(Value::as_str);
+                for part in ["item", "field"] {
+                    let on = text(&format!("/data/{part}/project/id"));
+                    if variables.contains_key(part) && (on.is_empty() || Some(on) != board) {
+                        return Err(Denied::new(
+                            "not_on_board",
+                            format!("the {part} is not one of this board"),
+                        ));
+                    }
+                }
             }
             _ => return Err(unread("anything that was asked")),
         }
@@ -498,23 +540,36 @@ impl Exchange {
         }))
     }
 
-    fn answer(&self, r: Reply<'_>, redactor: &Redactor<'_>) -> Result<Answer, Denied> {
+    fn answer(&self, r: Reply<'_>, redactor: &Redactor) -> Result<Answer, Denied> {
         let mut out = Answer {
             status: r.status,
             content_type: "application/json",
             body: Vec::new(),
             next: None,
         };
-        if r.body.is_empty() {
+        let good = (200..300).contains(&r.status);
+        let (is_log, reads) = match &self.what {
+            What::Rest { call, .. } => (call.op.extra == Extra::Log, call.op.method == "GET"),
+            What::Graph { .. } => (false, true),
+        };
+        // what a deletion or a merge answers with; a read has something to say
+        if r.body.is_empty() && !(good && reads) {
             return Ok(out);
         }
         let Ok(mut v) = serde_json::from_slice::<Value>(r.body) else {
+            // as text nothing in it could be judged: whose it is, or whether it is all
+            if good && !is_log {
+                return Err(Denied::new(
+                    "forge_reply",
+                    "the forge's reply cannot be read",
+                ));
+            }
             out.content_type = "text/plain; charset=utf-8";
             out.body = redactor.text(&String::from_utf8_lossy(r.body)).into_bytes();
             return Ok(out);
         };
         match &self.what {
-            What::Rest { call, repo } if (200..300).contains(&r.status) => {
+            What::Rest { call, repo } if good => {
                 if call.op.extra == Extra::IssueList
                     && self.forge.authorize(&repo.name, perm("pr:read")?).is_err()
                 {
@@ -560,7 +615,7 @@ impl Exchange {
     fn fetched(
         &mut self,
         r: Reply<'_>,
-        redactor: &Redactor<'_>,
+        redactor: &Redactor,
         from: &Fetch,
         hops: u8,
     ) -> Result<Step, Denied> {
