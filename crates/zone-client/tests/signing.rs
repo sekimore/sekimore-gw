@@ -50,8 +50,15 @@ fn fails(c: &mut Command) -> String {
     String::from_utf8(o.stderr).unwrap()
 }
 
+/// An address of the loopback's for this process alone, as the port is always the same: another run
+/// of these tests may be under way on this machine. `n` is another for each zone, 1 to 30.
+fn address(n: u32) -> String {
+    let host = (std::process::id() % (1 << 19)) << 5 | n;
+    std::net::Ipv4Addr::from(127 << 24 | host).to_string()
+}
+
 impl Zone {
-    /// `ip` is one of the loopback's, for each test another: the port is always the same.
+    /// `ip` is an [`address`].
     fn new(ip: &str, kind: &str) -> Zone {
         let dir = std::env::temp_dir().join(format!("zone-sign-{ip}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -154,9 +161,9 @@ impl Zone {
 #[test]
 fn commits_and_tags_with_a_message_are_signed_without_a_setting_of_the_person() {
     for (ip, kind) in [
-        ("127.0.0.2", "ed25519"),
-        ("127.0.0.7", "rsa"),
-        ("127.0.0.3", "ecdsa"),
+        (address(2), "ed25519"),
+        (address(7), "rsa"),
+        (address(3), "ecdsa"),
     ] {
         // the first git with SSH signatures takes only a key whose text begins with `ssh-`
         if kind == "ecdsa"
@@ -164,8 +171,8 @@ fn commits_and_tags_with_a_message_are_signed_without_a_setting_of_the_person() 
         {
             continue;
         }
-        let z = Zone::new(ip, kind);
-        z.gateway(ip);
+        let z = Zone::new(&ip, kind);
+        z.gateway(&ip);
         ok(&mut z.commit());
         ok(&mut z.git(&["verify-commit", "HEAD"]));
         ok(&mut z.git(&["tag", "-m", "x", "v1"]));
@@ -180,7 +187,7 @@ fn commits_and_tags_with_a_message_are_signed_without_a_setting_of_the_person() 
 /// A `.gitconfig` that came from the host names what only the host has.
 #[test]
 fn a_persons_own_settings_are_no_obstacle() {
-    let ip = "127.0.0.8";
+    let ip = &address(8);
     let z = Zone::new(ip, "ed25519");
     z.gateway(ip);
     ok(z.cmd("ssh-keygen")
@@ -224,10 +231,10 @@ fn a_persons_own_settings_are_no_obstacle() {
 /// An agent that the person brought into the container has a key: it is used if git names it.
 #[test]
 fn a_key_of_an_agent_in_the_container_is_the_persons_choice() {
-    let ip = "127.0.0.9";
+    let ip = &address(9);
     let z = Zone::new(ip, "ed25519");
     z.gateway(ip);
-    let own = Zone::new("127.0.0.10", "ed25519");
+    let own = Zone::new(&address(10), "ed25519");
     let key = own.dir.join("key.pub").display().to_string();
     ok(&mut z.git(&["config", "user.signingkey", &key]));
     ok(z.commit().env("SSH_AUTH_SOCK", own.dir.join("agent")));
@@ -240,7 +247,7 @@ fn a_key_of_an_agent_in_the_container_is_the_persons_choice() {
 /// what the program says when it succeeds: the README has that.
 #[test]
 fn an_agent_in_the_container_that_is_silent_is_named() {
-    let ip = "127.0.0.11";
+    let ip = &address(11);
     let z = Zone::new(ip, "ed25519");
     z.gateway(ip);
     ok(z.cmd("ssh-keygen")
@@ -268,8 +275,8 @@ fn an_agent_in_the_container_that_is_silent_is_named() {
 
 #[test]
 fn a_key_of_the_zones_own_does_not_go_to_the_gateway() {
-    let z = Zone::new("127.0.0.4", "ed25519");
-    z.gateway("127.0.0.4");
+    let z = Zone::new(&address(4), "ed25519");
+    z.gateway(&address(4));
     ok(z.cmd("ssh-keygen")
         .args(["-q", "-N", "", "-t", "ed25519", "-f", "own"]));
     let own = z.dir.join("own").display().to_string();
@@ -284,10 +291,10 @@ fn a_key_of_the_zones_own_does_not_go_to_the_gateway() {
 /// A gateway that shows a key, signs nothing and says why; without a key it says that.
 #[test]
 fn what_the_gateway_says_reaches_the_person() {
-    let ip = "127.0.0.6";
+    let ip = &address(6);
     let z = Zone::new(ip, "ed25519");
     let public = fs::read_to_string(z.dir.join("key.pub")).unwrap();
-    let l = TcpListener::bind((ip, 15002)).unwrap();
+    let l = TcpListener::bind((ip.as_str(), 15002)).unwrap();
     let blob = STANDARD.decode(public.split(' ').nth(1).unwrap()).unwrap();
     let framed = |b: &[u8]| [&(b.len() as u32).to_be_bytes(), b].concat();
     let shown = [vec![12, 0, 0, 0, 1], framed(&blob), framed(b"")].concat();
@@ -331,7 +338,7 @@ fn what_the_gateway_says_reaches_the_person() {
 
 #[test]
 fn a_commit_that_is_not_signed_fails_and_says_why() {
-    let z = Zone::new("127.0.0.5", "ed25519");
+    let z = Zone::new(&address(5), "ed25519");
     let e = fails(&mut z.commit());
     assert!(e.contains("does not run now"), "{e}");
     assert!(
@@ -339,7 +346,7 @@ fn a_commit_that_is_not_signed_fails_and_says_why() {
         "{e}"
     );
 
-    z.gateway("127.0.0.5");
+    z.gateway(&address(5));
     let again = z.dir.join("again").display().to_string();
     ok(z.cmd("ssh-keygen")
         .args(["-q", "-N", "", "-t", "ed25519", "-f", &again]));
