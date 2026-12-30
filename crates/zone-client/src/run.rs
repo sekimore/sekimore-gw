@@ -152,7 +152,7 @@ fn no_such_command(
     let name = &service.name;
     let begins = |c: &str| words.is_empty() || c.starts_with(&format!("{words} "));
     // what 0.3 had is shown in its own words; what cannot be done here only when asked for
-    let own = |c: &str| name == "github" && github::all().any(|o| o.0 == c);
+    let own = |c: &str| name == "github" && github::has_own(c);
     let shown = |c: &&Command| {
         begins(&c.name)
             && !own(&c.name)

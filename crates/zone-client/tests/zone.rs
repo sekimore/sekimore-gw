@@ -1,7 +1,7 @@
 //! The client against a stand-in for the gateway, over TLS with a tenant's CA: what a user of the
 //! command sees. The stand-in refuses arguments that the description does not have, and pages as
-//! the service says it does. `github.json` is made from the service's document, and the answers of
-//! the forge are written from memory: both have to be compared with the real ones.
+//! the service says it does. `github.json` is the service's own description (`service.rs` keeps it so); the
+//! answers of the forge are written from memory and have to be compared with the real ones.
 #![allow(clippy::unwrap_used)]
 
 use std::path::Path;
@@ -834,13 +834,13 @@ async fn changes_are_sent_as_the_service_takes_them_and_said_as_0_3_did() {
         (
             "pr comment-edit --number 5 --comment-id 7 --body x --inline",
             "pr.comment_edit",
-            json!({"number": 5, "id": 7, "body": "x"}),
+            json!({"id": 7, "body": "x"}),
             "ok",
         ),
         (
             "pr comment-delete --number 5 --comment-id 7 --inline",
             "pr.comment_delete",
-            json!({"number": 5, "id": 7}),
+            json!({"id": 7}),
             "ok",
         ),
         (
@@ -1247,7 +1247,14 @@ async fn a_board_is_read_page_by_page_and_as_a_whole_when_it_is_narrowed() {
         )
     );
     assert_eq!(z.bad("github project list --all --first 3").await.0, 2);
-    assert_eq!(z.bad("github project list --archived").await.0, 1);
+    for (option, want) in [("archived", "only"), ("include-archived", "include")] {
+        z.good(&format!("github project list --{option} --all"))
+            .await;
+        let last = z.asked.lock().unwrap().last().cloned().unwrap().1;
+        assert_eq!(last["archived"], want);
+    }
+    let both = "github project list --archived --include-archived";
+    assert_eq!(z.bad(both).await.0, 2);
 }
 
 fn a_run(n: u64, workflow: &str) -> Value {

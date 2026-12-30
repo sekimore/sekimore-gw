@@ -681,7 +681,11 @@ dependencies = [
  "rustls",
  "sekimore-gw-dns",
  "sekimore-gw-egress",
+ "sekimore-gw-forge",
+ "sekimore-gw-forge-http",
+ "sekimore-gw-handler",
  "serde_json",
+ "serde_yaml_ng",
  "tokio",
  "tokio-rustls",
 ]

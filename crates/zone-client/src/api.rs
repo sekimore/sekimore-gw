@@ -40,6 +40,8 @@ pub struct Fail {
     pub status: u16,
     /// A rule or a check of the gateway refused it
     pub refused: bool,
+    /// The forge failed at it: a change can have been made all the same
+    pub unsure: bool,
 }
 
 pub fn fail<T>(code: i32, why: impl Into<String>) -> Result<T, Fail> {
@@ -145,6 +147,8 @@ pub async fn describe(place: &Place, service: &Service) -> Result<Value, Fail> {
     }
 }
 
+const MAYBE_DONE: &str = ". It may have been carried out: look before you send it again";
+
 /// Does an operation. `writes`: it changes something, so an answer that is lost is no "failed".
 pub async fn call(
     place: &Place,
@@ -160,11 +164,13 @@ pub async fn call(
     }
     let path = format!("/operations/{operation}");
     match send(place, service, Method::POST, &path, Some(body.to_string())).await {
-        Ok((status, body, next)) => judge(status, body, next),
-        Err(Broken::Sent(e)) if writes => fail(
-            FAILED,
-            format!("{e}. It may have been carried out: look before you send it again"),
-        ),
+        Ok((status, body, next)) => judge(status, body, next).map_err(|mut e| {
+            if writes && e.unsure {
+                e.why += MAYBE_DONE;
+            }
+            e
+        }),
+        Err(Broken::Sent(e)) if writes => fail(FAILED, format!("{e}{MAYBE_DONE}")),
         Err(Broken::NotSent(e) | Broken::Sent(e)) => fail(FAILED, e),
     }
 }
@@ -224,6 +230,7 @@ fn judge(status: u16, body: Bytes, next: Option<(String, String)>) -> Result<Ans
         why,
         status,
         refused: status == 403 && kind.is_some_and(|k| REFUSALS.contains(&k)),
+        unsure: status >= 500 && kind.is_none_or(|k| k == "forge"),
     })
 }
 

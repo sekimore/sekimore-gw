@@ -224,11 +224,7 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
             let body = body()?;
             let id = needed(args, "comment-id")?;
             if args.flag("inline")? {
-                done(
-                    "pr.comment_edit",
-                    json!({"number": n, "id": id, "body": body}),
-                    "ok",
-                )?
+                done("pr.comment_edit", json!({"id": id, "body": body}), "ok")?
             } else {
                 done("issue.comment_edit", json!({"id": id, "body": body}), "ok")?
             }
@@ -236,7 +232,7 @@ fn simple(words: &str, args: &mut Args) -> Result<Option<Do>, Fail> {
         "pr comment-delete" | "issue comment-delete" => {
             let id = needed(args, "comment-id")?;
             if args.flag("inline")? {
-                done("pr.comment_delete", json!({"number": n, "id": id}), "ok")?
+                done("pr.comment_delete", json!({"id": id}), "ok")?
             } else {
                 done("issue.comment_delete", json!({"id": id}), "ok")?
             }

@@ -12,7 +12,7 @@ use crate::go::Go;
 use crate::show::{self, at, int, list, raw};
 use crate::text::line;
 
-const FILTERS: &str = "[--status <VALUE>] [--field <NAME=VALUE>]… [--iteration current|next|previous] [--assignee <LOGIN|none>] [--milestone <TITLE|none>] [--labels a,b] [--repository <ORG/REPO>] [--state open|closed|all] [--type issue|pr|draft] [--since <DATE>]";
+const FILTERS: &str = "[--status <VALUE>] [--field <NAME=VALUE>]… [--iteration current|next|previous] [--assignee <LOGIN|none>] [--milestone <TITLE|none>] [--labels a,b] [--repository <ORG/REPO>] [--state open|closed|all] [--type issue|pr|draft] [--since <DATE>] [--archived|--include-archived]";
 
 /// Words, options and what it does.
 pub const COMMANDS: [(&str, &str, &str); 7] = [
@@ -65,6 +65,18 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
         "project unarchive" => archive(go, args, "project.unarchive", "unarchived").await,
         _ => return None,
     })
+}
+
+/// The board's own items, or with `--archived` those put away, or with `--include-archived` both.
+fn items_of(board: String, args: &mut Args) -> Result<Value, Fail> {
+    let mut fields = json!({"board": board});
+    match (args.flag("archived")?, args.flag("include-archived")?) {
+        (true, true) => return fail(USAGE, "--archived does not go with --include-archived"),
+        (true, _) => fields["archived"] = "only".into(),
+        (_, true) => fields["archived"] = "include".into(),
+        _ => {}
+    }
+    Ok(fields)
 }
 
 /// `--board`: a number or a whole name; without it the only one there is.
@@ -271,7 +283,7 @@ fn text_of(v: &Value) -> String {
 }
 
 async fn list_items(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
-    let board = board(&go.description.rules, args)?;
+    let of = items_of(board(&go.description.rules, args)?, args)?;
     let f = Filter::read(args)?;
     let first = args.number("first")?;
     let (after, all, json) = (args.text("after")?, args.flag("all")?, args.flag("json")?);
@@ -286,10 +298,10 @@ async fn list_items(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     }
     let mut more = None;
     let nodes = if all || sorted || !f.0.is_empty() {
-        go.every("project.list", json!({"board": board})).await?
+        go.every("project.list", of).await?
     } else {
-        let mut fields =
-            json!({"board": board, "first": first.filter(|n| *n > 0).unwrap_or(20).min(100)});
+        let mut fields = of;
+        fields["first"] = json!(first.filter(|n| *n > 0).unwrap_or(20).min(100));
         if let Some(a) = after {
             fields["after"] = a.into();
         }
@@ -322,14 +334,11 @@ async fn list_items(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
 }
 
 async fn summary(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
-    let board = board(&go.description.rules, args)?;
+    let of = items_of(board(&go.description.rules, args)?, args)?;
     let by = args.text("by")?.unwrap_or_else(|| "Status".into());
     let f = Filter::read(args)?;
     args.end()?;
-    let rows = f.pick(
-        go.every("project.list", json!({"board": board})).await?,
-        &today(),
-    );
+    let rows = f.pick(go.every("project.list", of).await?, &today());
     go.out.say(summary_of(&rows, &by))
 }
 
@@ -378,14 +387,6 @@ struct Filter(Vec<(&'static str, String)>);
 
 impl Filter {
     fn read(args: &mut Args) -> Result<Filter, Fail> {
-        for gone in ["archived", "include-archived"] {
-            if args.flag(gone)? {
-                return fail(
-                    FAILED,
-                    format!("this client does not list archived items yet (--{gone})"),
-                );
-            }
-        }
         let mut all = Vec::new();
         for f in args.all("field")? {
             if f.split_once('=').is_none_or(|(k, _)| k.trim().is_empty()) {

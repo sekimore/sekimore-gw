@@ -101,6 +101,19 @@ pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'sta
         .chain(&board::COMMANDS)
 }
 
+/// Whether a command as the service names it is here under the name it had in 0.3.
+pub fn has_own(described: &str) -> bool {
+    let name = match described {
+        "issue sub_issues" => "issue sub list",
+        "issue sub_issue_add" => "issue sub add",
+        "issue sub_issue_remove" => "issue sub remove",
+        // of these the first shows both, and the others have --inline
+        "pr review_comments" => "pr comments",
+        n => &n.replace('_', "-"),
+    };
+    all().any(|c| c.0 == name)
+}
+
 /// Whether the 0.3 command says a refusal without "denied: ".
 pub fn plain_refusal(words: &str) -> bool {
     let says = [
