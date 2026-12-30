@@ -13,10 +13,10 @@ use sekimore_gw_config::yaml::one_line;
 use sekimore_gw_core::normalize_host;
 use sekimore_gw_egress::judge::Kind as Way;
 use sekimore_gw_net::netns;
-use sekimore_gw_records::{Kind, Limits, Records, Stream};
+use sekimore_gw_records::{Kind, Limits, Records, Stream, Target, Tenant, Verdict};
 use serde_json::{Map, Value, json};
 
-use crate::log::warning;
+use crate::log::{info, warning};
 use crate::manage::Refused;
 use crate::serve::{State, TenantState};
 
@@ -24,6 +24,8 @@ use crate::serve::{State, TenantState};
 const MAX_TEXT: usize = 512;
 /// Between two looks at the guards' counters.
 const GUARD_EVERY: Duration = Duration::from_secs(10);
+/// Between two looks at whether records are written.
+const DISK_EVERY: Duration = Duration::from_millis(500);
 /// Pages read at once.
 pub const PLACES: usize = 4;
 pub const PATH: &str = "/v1/records";
@@ -72,56 +74,150 @@ fn asked(raw: &str) -> Value {
     Value::from(text(&raw.replace('\\', "\\u{5c}")))
 }
 
-/// The streams of one tenant.
-#[derive(Clone)]
-pub struct Streams {
-    pub dns: Arc<Stream>,
-    pub conn: Arc<Stream>,
-    pub guard: Arc<Stream>,
+/// The first record of each stream for this making of the tenant.
+pub fn start(t: &Tenant, instance: Option<&str>) {
+    for s in [&t.dns, &t.conn, &t.guard] {
+        s.push(Kind::Done, "start", || json!({"instance": instance}));
+    }
 }
 
-impl Streams {
-    pub fn of(r: &Records, tenant: &str) -> Streams {
-        let [dns, conn, guard] = r.tenant(tenant);
-        Streams { dns, conn, guard }
+fn dns_target(verdict: Verdict, name: &str) -> Target<'_> {
+    Target {
+        verdict,
+        kind: Some("dns"),
+        name: Some(name),
+        address: None,
+        port: None,
+    }
+}
+
+/// A question for an allowed name. If the gateway asks an upstream, it is recorded whatever
+/// becomes of it: the name has left.
+pub struct Question {
+    streams: Tenant,
+    name: String,
+    rule: String,
+    asked: bool,
+    done: bool,
+}
+
+impl Question {
+    pub fn new(streams: Tenant, name: &str, rule: Option<String>) -> Question {
+        Question {
+            streams,
+            name: text(name),
+            rule: rule.unwrap_or_default(),
+            asked: false,
+            done: false,
+        }
     }
 
-    /// The first record of each stream for this making of the tenant.
-    pub fn start(&self, instance: Option<&str>) {
-        for s in [&self.dns, &self.conn, &self.guard] {
-            s.push(Kind::Done, "start", || json!({"instance": instance}));
+    /// Before it goes to an upstream.
+    pub fn asking(&mut self) {
+        self.asked = true;
+        let first = &self.streams.first;
+        first.see(dns_target(Verdict::Allowed, &self.name), Some(&self.rule));
+        first.add(&self.rule, 1, 0, self.name.len() as u64, 0);
+    }
+
+    pub fn answered(mut self, rcode: u16, answers: &[String], why: &str) {
+        self.done = true;
+        self.push(Some(rcode), answers, why);
+    }
+
+    /// It was for a connection, whose record says what became of it.
+    pub fn of_connection(mut self) {
+        self.done = true;
+    }
+
+    fn push(&self, rcode: Option<u16>, answers: &[String], why: &str) {
+        let kind = if self.asked {
+            Kind::Done
+        } else {
+            Kind::Refused
+        };
+        // allowed names are asked for by address only
+        let fields = || query(&self.name, 1, rcode, self.asked, answers, why);
+        self.streams.dns.push(kind, "query", fields);
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        if self.asked && !self.done {
+            self.push(None, &[], CUT_OFF);
         }
     }
 }
 
+fn query(
+    name: &str,
+    qtype: u16,
+    rcode: Option<u16>,
+    forwarded: bool,
+    answers: &[String],
+    why: &str,
+) -> Value {
+    json!({
+        "name": name,
+        "type": qtype,
+        "rcode": rcode,
+        "forwarded": forwarded,
+        // some names have hundreds
+        "answers": answers.iter().take(16).collect::<Vec<_>>(),
+        "answer_count": answers.len(),
+        "reason": why,
+    })
+}
+
+/// A question the gateway answers by itself. `refused`: because the name is not allowed.
+pub fn not_forwarded(t: &Tenant, name: &str, qtype: u16, rcode: u16, refused: bool, why: &str) {
+    let name = text(name);
+    t.dns.push(Kind::Refused, "query", || {
+        query(&name, qtype, Some(rcode), false, &[], why)
+    });
+    if refused {
+        t.first.see(dns_target(Verdict::Refused, &name), None);
+    }
+}
+
+const CUT_OFF: &str = "cut off: the tenant was stopped";
+
 /// One connection of a tenant. It is recorded whatever becomes of it: one that is dropped before
 /// a verdict, or in the middle, is recorded as that.
 pub struct Conn {
-    stream: Arc<Stream>,
+    streams: Tenant,
     number: u64,
     t0: Instant,
     orig: Option<SocketAddrV4>,
     way: Option<Way>,
-    /// As the client wrote it
+    /// As the client wrote it, until it is allowed
     name: Value,
+    /// The one that allows it
+    rule: String,
+    to: Option<SocketAddrV4>,
     state: ConnState,
 }
 
 enum ConnState {
     Open,
+    /// The name is allowed: from here on something of it may have left
+    Allowed,
     Passing,
     Done,
 }
 
 impl Conn {
-    pub fn new(stream: Arc<Stream>, number: u64) -> Conn {
+    pub fn new(streams: Tenant, number: u64) -> Conn {
         Conn {
-            stream,
+            streams,
             number,
             t0: Instant::now(),
             orig: None,
             way: None,
             name: Value::Null,
+            rule: String::new(),
+            to: None,
             state: ConnState::Open,
         }
     }
@@ -140,45 +236,102 @@ impl Conn {
         normalize_host(raw).is_some()
     }
 
-    fn fields(&self) -> Map<String, Value> {
-        let way = self.way.map(|w| match w {
+    fn kind(&self) -> Option<&'static str> {
+        self.way.map(|w| match w {
             Way::Tls => "tls",
             Way::Http => "http",
             Way::NamedTcp => "tcp",
-        });
+        })
+    }
+
+    fn see(&self, verdict: Verdict, rule: Option<&str>) {
+        let name = self.name.as_str();
+        let target = Target {
+            verdict,
+            kind: self.kind(),
+            name,
+            address: self.orig.filter(|_| name.is_none()).map(|o| *o.ip()),
+            port: self.orig.map(|o| o.port()),
+        };
+        self.streams.first.see(target, rule);
+    }
+
+    fn fields(&self) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("conn".into(), self.number.into());
         m.insert("orig".into(), self.orig.map(|o| o.to_string()).into());
-        m.insert("kind".into(), way.into());
+        m.insert("kind".into(), self.kind().into());
+        m.insert("name".into(), self.name.clone());
+        if let Some(to) = self.to {
+            m.insert("to".into(), to.to_string().into());
+        }
         m
     }
 
-    pub fn deny(&mut self, why: &str) {
-        self.state = ConnState::Done;
-        self.stream.push(Kind::Refused, "deny", || {
+    fn push(&self, kind: Kind, event: &str, why: &str) {
+        self.streams.conn.push(kind, event, || {
             let mut m = self.fields();
-            m.insert("name".into(), self.name.clone());
             m.insert("reason".into(), text(why).into());
             m.into()
         });
     }
 
-    /// Before the first byte goes on.
-    pub fn allow(&mut self, name: &str, to: SocketAddrV4) {
-        self.state = ConnState::Passing;
-        self.stream.push(Kind::Done, "allow", || {
-            let mut m = self.fields();
-            m.insert("name".into(), text(name).into());
-            m.insert("to".into(), to.to_string().into());
-            m.into()
-        });
+    /// Nothing of it left the gateway.
+    pub fn deny(&mut self, why: &str) {
+        self.state = ConnState::Done;
+        self.see(Verdict::Refused, None);
+        self.push(Kind::Refused, "deny", why);
     }
 
-    pub fn end(&mut self, up: Option<u64>, down: Option<u64>, why: &str) {
+    /// More connections than a tenant may have. It is not looked at, so it is not among what the
+    /// tenant was refused by name.
+    pub fn no_room(&mut self) {
         self.state = ConnState::Done;
-        self.stream.push(Kind::Done, "end", || {
+        self.push(Kind::Refused, "deny", "too many connections");
+    }
+
+    /// The name is allowed, by `rule`. Before it is resolved.
+    pub fn allowed(&mut self, name: &str, rule: Option<String>) {
+        self.state = ConnState::Allowed;
+        self.name = text(name).into();
+        self.rule = rule.unwrap_or_default();
+        self.see(Verdict::Allowed, Some(&self.rule));
+    }
+
+    /// Before the first packet to the destination.
+    pub fn connecting(&mut self, to: SocketAddrV4) {
+        self.to = Some(to);
+        self.streams.first.add(&self.rule, 0, 1, 0, 0);
+    }
+
+    /// Allowed, and nothing came of it. Its name, or packets to its address, may have left.
+    pub fn fail(&mut self, why: &str) {
+        self.state = ConnState::Done;
+        self.push(Kind::Done, "fail", why);
+    }
+
+    /// Before the first byte goes on.
+    pub fn passes(&mut self) {
+        self.state = ConnState::Passing;
+        self.streams
+            .conn
+            .push(Kind::Done, "allow", || self.fields().into());
+    }
+
+    /// `bytes`: up and down.
+    pub fn end(&mut self, bytes: Option<(u64, u64)>, why: &str) {
+        self.state = ConnState::Done;
+        if let Some((up, down)) = bytes {
+            self.streams.first.add(&self.rule, 0, 0, up, down);
+        }
+        self.streams.conn.push(Kind::Done, "end", || {
             let ms = u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            json!({"conn": self.number, "up": up, "down": down, "ms": ms, "reason": why})
+            let mut m = self.fields();
+            m.insert("up".into(), bytes.map(|b| b.0).into());
+            m.insert("down".into(), bytes.map(|b| b.1).into());
+            m.insert("ms".into(), ms.into());
+            m.insert("reason".into(), why.into());
+            m.into()
         });
     }
 }
@@ -187,9 +340,34 @@ impl Drop for Conn {
     fn drop(&mut self) {
         match self.state {
             ConnState::Open => self.deny("cut off before a verdict: the tenant was stopped"),
-            ConnState::Passing => self.end(None, None, "cut off: the tenant was stopped"),
+            ConnState::Allowed => self.fail(CUT_OFF),
+            ConnState::Passing => self.end(None, CUT_OFF),
             ConnState::Done => {}
         }
+    }
+}
+
+/// Says in the log when records begin not to be written, and when they are again: what is lost
+/// meanwhile is known in memory only.
+pub async fn watch_disk(state: Arc<State>) {
+    let mut failing = None;
+    loop {
+        let h = state.records.health();
+        match (&h.error, failing) {
+            (Some(e), None) => {
+                warning!("records failing: {}", one_line(e));
+                failing = Some(h.lost);
+            }
+            (None, Some(before)) => {
+                info!(
+                    "records work again; lost meanwhile: {}",
+                    h.lost.saturating_sub(before)
+                );
+                failing = None;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(DISK_EVERY).await;
     }
 }
 
@@ -317,8 +495,10 @@ fn row(l: &sekimore_gw_records::Listed) -> Map<String, Value> {
     let some = l.oldest <= l.newest;
     let v = json!({
         "source": l.source,
+        "tenant": l.tenant,
         "stream": l.stream,
         "live": l.live,
+        "deleted": l.deleted,
         "oldest": some.then_some(l.oldest),
         "newest": some.then_some(l.newest),
         "bytes": l.bytes,
@@ -349,6 +529,9 @@ pub async fn get(r: &Records, rest: &str) -> Result<Value, Refused> {
     }
     let named = path.strip_prefix('/').and_then(|p| p.rsplit_once('/'));
     let Some(l) = named.and_then(|(source, stream)| {
+        // by the tenant's name: the last one of that name
+        let last = source.strip_prefix("tenant/").and_then(|n| r.source_of(n));
+        let source = last.as_deref().unwrap_or(source);
         all.iter()
             .find(|l| l.source == source && l.stream == stream)
     }) else {
@@ -374,12 +557,23 @@ pub async fn get(r: &Records, rest: &str) -> Result<Value, Refused> {
             format!("limit is 1 to {}", sekimore_gw_records::MAX_PAGE),
         ));
     }
+    let after = after.unwrap_or(0);
+    if after > l.newest {
+        return Err(match &l.error {
+            Some(e) => Refused(503, format!("not readable now: {e}")),
+            None => Refused(
+                409,
+                format!(
+                    "after is beyond the newest record, {}: what was read before is not of this stream",
+                    l.newest
+                ),
+            ),
+        });
+    }
     let (r, source, stream) = (r.clone(), l.source.clone(), l.stream);
-    let page = tokio::task::spawn_blocking(move || {
-        r.read(&source, stream, after.unwrap_or(0), limit as usize)
-    })
-    .await
-    .map_err(|e| Refused(500, format!("reading: {e}")))?;
+    let page = tokio::task::spawn_blocking(move || r.read(&source, stream, after, limit as usize))
+        .await
+        .map_err(|e| Refused(500, format!("reading: {e}")))?;
     match page {
         None => refuse(404, "no such stream"),
         Some(Err(e)) => {
@@ -397,7 +591,7 @@ pub async fn get(r: &Records, rest: &str) -> Result<Value, Refused> {
 }
 
 #[cfg(test)]
-pub fn test_streams() -> Streams {
+pub fn test_streams() -> Tenant {
     static R: std::sync::OnceLock<Records> = std::sync::OnceLock::new();
     #[allow(clippy::unwrap_used)]
     let r = R.get_or_init(|| {
@@ -410,7 +604,7 @@ pub fn test_streams() -> Streams {
         })
         .unwrap()
     });
-    Streams::of(r, "a")
+    r.tenant("a")
 }
 
 #[cfg(test)]

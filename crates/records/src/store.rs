@@ -2,18 +2,19 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::first::First;
 use crate::queue::{Kind, Lost, Queue};
 use crate::read::{self, Page};
 use crate::segment::{self, Segment};
-use crate::{Clock, Limits, MAX_LINE, TENANT_STREAMS};
+use crate::{Clock, Limits, MAX_LINE, MAX_PAGE, TENANT_STREAMS};
 
 /// What comes within this is written at once.
 const BATCH: Duration = Duration::from_millis(50);
@@ -27,13 +28,42 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// `gateway` or `tenant/<name>`.
+const GATEWAY: &str = "gateway";
+const FIRST: &str = "first";
+/// In the directory of a deleted tenant: since when, in ms.
+const DELETED: &str = "deleted";
+
+/// `gateway` or `tenant/<name>.<id>`.
 type Source = String;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Gone {
+    /// Deleted at (ms, for the order only)
+    Deleted(u64),
+    /// From an earlier run that wrote last at (ms), and may be created again
+    Waiting(u64),
+}
+
 struct SourceState {
+    /// The tenant's name; None for the gateway's own
+    tenant: Option<String>,
     streams: Vec<(&'static str, Arc<Stream>)>,
-    /// None while the tenant is there; else since when it is not (ms, for the order only)
-    gone: Option<u64>,
+    first: Option<Arc<First>>,
+    /// None while the tenant is there
+    gone: Option<Gone>,
+    /// The file that says it is deleted is written
+    marked: bool,
+    /// It is being removed from the disk
+    doomed: bool,
+}
+
+/// The streams of one tenant.
+#[derive(Clone)]
+pub struct Tenant {
+    pub dns: Arc<Stream>,
+    pub conn: Arc<Stream>,
+    pub guard: Arc<Stream>,
+    pub first: Arc<First>,
 }
 
 /// One stream. What is recorded through it goes to that stream and no other.
@@ -43,8 +73,10 @@ pub struct Stream {
     clock: Clock,
     wake: Arc<Wake>,
     queue: Mutex<Queue>,
-    /// Bytes on disk it may have
+    /// Bytes on disk it may have; above it the oldest go, except of `first`, which does not get
+    /// there
     limit: AtomicU64,
+    drops: bool,
     /// Whether each write goes to the disk itself at once. Only for a stream that no tenant fills.
     sync: bool,
     /// Changed by the writer only
@@ -53,7 +85,7 @@ pub struct Stream {
 
 struct Index {
     segs: VecDeque<Segment>,
-    /// The number of the next record
+    /// The number of the next record; 0 until the disk was looked at
     next: u64,
     error: Option<String>,
 }
@@ -99,7 +131,13 @@ struct Inner {
     wake: Arc<Wake>,
     sources: Mutex<BTreeMap<Source, SourceState>>,
     /// The tenants changed: share the room out again
-    share: std::sync::atomic::AtomicBool,
+    share: AtomicBool,
+    /// Why it is not known which tenants have records on the disk
+    unlisted: Mutex<Option<String>>,
+    /// Why old records are not removed
+    kept: Mutex<Option<String>>,
+    /// Records lost by sources that are removed
+    lost_before: AtomicU64,
 }
 
 /// The records of the gateway. Clones are the same one.
@@ -112,9 +150,12 @@ pub struct Records {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     pub source: String,
+    pub tenant: Option<String>,
     pub stream: &'static str,
     /// Whether its tenant is there
     pub live: bool,
+    /// And will not be again
+    pub deleted: bool,
     /// Numbers of the first and last record on the disk; `oldest` is above `newest` when there is
     /// none
     pub oldest: u64,
@@ -144,8 +185,14 @@ impl Stream {
             clock: inner.clock.clone(),
             wake: inner.wake.clone(),
             queue: Mutex::new(Queue::new(Instant::now())),
-            limit: AtomicU64::new(inner.limits.fair()),
-            sync: source == "gateway",
+            limit: AtomicU64::new(match (source, stream) {
+                (GATEWAY, _) => inner.limits.manage(),
+                (_, FIRST) => inner.limits.first(),
+                _ => inner.limits.fair(),
+            }),
+            drops: stream != FIRST,
+            // no tenant makes many of these
+            sync: source == GATEWAY || stream == FIRST,
             index: Mutex::new(index),
         })
     }
@@ -154,21 +201,36 @@ impl Stream {
     /// fails: what has no room is counted. `fields` runs only if there is room.
     pub fn push(&self, kind: Kind, event: &str, fields: impl FnOnce() -> Value) {
         let at = (self.clock)();
-        let first = lock(&self.queue).push(kind, Instant::now(), at, || {
-            let head = format!("\"at_unix_ms\":{at},\"event\":{}", Value::from(event));
-            let rest = fields().to_string();
-            // `{"a":1}` without its opening brace, or just the closing one
-            let rest = rest.strip_prefix('{').unwrap_or("}");
-            let line = match rest {
-                "}" => format!("{head}}}"),
-                r if head.len() + r.len() < MAX_LINE - 64 => format!("{head},{r}"),
-                _ => format!("{head},\"cut\":true}}"),
-            };
-            line.into_bytes()
-        });
+        let first = lock(&self.queue).push(kind, Instant::now(), at, || line(at, event, &fields()));
         if first {
             self.wake.work();
         }
+    }
+
+    pub(crate) fn line(&self, event: &str, fields: &Value) -> Vec<u8> {
+        line((self.clock)(), event, fields)
+    }
+
+    pub(crate) fn push_sure(&self, line: Vec<u8>) {
+        if lock(&self.queue).push_sure(line) {
+            self.wake.work();
+        }
+    }
+
+    pub(crate) fn count_lost(&self, n: u64) {
+        lock(&self.queue).lost_in_all += n;
+    }
+
+    /// All of it.
+    fn whole(&self) -> io::Result<Vec<Value>> {
+        let segs: Vec<Segment> = lock(&self.index).segs.iter().copied().collect();
+        let (mut all, mut after) = (Vec::new(), Some(0));
+        while let Some(a) = after {
+            let p = read::page(&self.dir, &segs, a, MAX_PAGE)?;
+            all.extend(p.records);
+            after = p.next;
+        }
+        Ok(all)
     }
 
     fn bytes(&self) -> u64 {
@@ -196,7 +258,7 @@ impl Stream {
     /// Makes room so that `more` bytes still fit in the limit.
     fn make_room(&self, w: &mut Writing, more: u64) -> io::Result<()> {
         let limit = self.limit.load(Ordering::Relaxed);
-        while self.bytes() + more > limit && self.drop_oldest(w)? {}
+        while self.drops && self.bytes() + more > limit && self.drop_oldest(w)? {}
         Ok(())
     }
 
@@ -221,8 +283,8 @@ impl Stream {
             let l = json!({
                 "at_unix_ms": (self.clock)(),
                 "event": "lost",
-                "passed_or_done": lost.done,
-                "refused": lost.refused,
+                "passed": lost.done,
+                "stayed": lost.refused,
                 "first_unix_ms": lost.first_ms,
                 "last_unix_ms": lost.last_ms,
             });
@@ -300,10 +362,7 @@ impl Stream {
                 buf.push(b'\n');
                 n += 1;
             }
-            let written = file
-                .write_all(&buf)
-                .and_then(|()| if self.sync { file.sync_data() } else { Ok(()) });
-            if let Err(e) = written {
+            if let Err(e) = segment::append(file, &buf, self.sync) {
                 // a part of it may be there: the next line must not go on where it stops
                 w.torn = file.set_len(seg.len).is_err();
                 w.file = None;
@@ -342,48 +401,142 @@ fn written_ms(dir: &Path, i: &Index) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn is_name(n: &str) -> bool {
-    !n.is_empty()
-        && n.len() <= 64
-        && n.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+fn line(at: u64, event: &str, fields: &Value) -> Vec<u8> {
+    let head = format!("\"at_unix_ms\":{at},\"event\":{}", Value::from(event));
+    let rest = fields.to_string();
+    // `{"a":1}` without its opening brace, or just the closing one
+    let line = match rest.strip_prefix('{').unwrap_or("}") {
+        "}" => format!("{head}}}"),
+        r if head.len() + r.len() < MAX_LINE - 64 => format!("{head},{r}"),
+        _ => format!("{head},\"cut\":true}}"),
+    };
+    line.into_bytes()
+}
+
+/// The tenant of a directory `<name>.<id>`.
+fn tenant_of(dir: &str) -> Option<&str> {
+    let (name, id) = dir.split_once('.')?;
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    (ok(name) && ok(id)).then_some(name)
+}
+
+/// Different each time; nobody has to be unable to guess it.
+fn new_id() -> String {
+    let n = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0);
+    format!("{:08x}", n >> 32)
 }
 
 impl Inner {
-    /// A source with what is on the disk of it. What cannot be read is an error of that stream,
-    /// and a reason not to write to it: the numbers would start again.
-    fn found(&self, source: &str, names: &[&'static str]) -> (SourceState, u64) {
-        let mut last = 0;
-        let streams = names
-            .iter()
-            .map(|n| {
-                let dir = self.dir.join(source).join(n);
-                let index = match segment::scan(&dir) {
-                    Ok((segs, next)) => Index {
-                        segs: segs.into(),
-                        next,
-                        error: None,
-                    },
-                    Err(e) => Index {
-                        segs: VecDeque::new(),
-                        next: 0,
-                        error: Some(format!("{}: {e}", dir.display())),
-                    },
-                };
-                last = last.max(written_ms(&dir, &index));
-                (*n, Stream::new(self, source, n, index))
-            })
-            .collect();
-        let state = SourceState {
-            streams,
-            gone: Some(last),
+    /// The streams of a source, as they are on the disk if `look`.
+    fn make(&self, source: &str, tenant: Option<&str>, look: bool) -> SourceState {
+        let stream = |n: &'static str| {
+            let s = Stream::new(self, source, n, Index::unknown());
+            if look {
+                self.look(&s);
+            }
+            (n, s)
         };
-        (state, last)
+        let (names, first): (&[&'static str], _) = match tenant {
+            None => (&["manage"], None),
+            Some(_) => (&TENANT_STREAMS, Some(stream(FIRST).1)),
+        };
+        let mut streams: Vec<_> = names.iter().map(|n| stream(n)).collect();
+        streams.extend(first.iter().map(|s| (FIRST, s.clone())));
+        SourceState {
+            tenant: tenant.map(str::to_string),
+            streams,
+            first: first.map(|s| First::new(s, self.limits.caps())),
+            gone: None,
+            marked: false,
+            doomed: false,
+        }
+    }
+
+    /// The tenants of earlier runs. One whose streams cannot be read is among them, with the
+    /// error at the stream.
+    fn found(&self) -> io::Result<Vec<(Source, SourceState)>> {
+        let dir = self.dir.join("tenant");
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            r => r?,
+        };
+        let mut out = Vec::new();
+        for e in entries {
+            let e = e?;
+            let name = e.file_name();
+            let Some((dir_name, tenant)) = name.to_str().and_then(|n| Some((n, tenant_of(n)?)))
+            else {
+                continue;
+            };
+            let source = format!("tenant/{dir_name}");
+            let mut s = self.make(&source, Some(tenant), true);
+            s.gone = Some(match std::fs::read_to_string(e.path().join(DELETED)) {
+                Ok(at) => {
+                    s.marked = true;
+                    Gone::Deleted(at.trim().parse::<u64>().unwrap_or(0).min(u64::MAX / 2))
+                }
+                Err(_) => Gone::Waiting(
+                    s.streams
+                        .iter()
+                        .map(|(_, s)| written_ms(&s.dir, &lock(&s.index)))
+                        .max()
+                        .unwrap_or(0),
+                ),
+            });
+            out.push((source, s));
+        }
+        Ok(out)
+    }
+
+    /// Takes in what `found` finds. Of several of one name that are not deleted (it could not be
+    /// written, or a tenant came while the disk was not readable) the newest one counts.
+    fn list_disk(&self) {
+        let found = match self.found() {
+            Ok(f) => f,
+            Err(e) => {
+                let dir = self.dir.join("tenant");
+                *lock(&self.unlisted) = Some(format!("{}: {e}", dir.display()));
+                return;
+            }
+        };
+        let mut sources = lock(&self.sources);
+        for (source, s) in found {
+            // one that came in the meantime is there with what it has
+            sources.entry(source).or_insert(s);
+        }
+        let mut newest: BTreeMap<String, (bool, u64, Source)> = BTreeMap::new();
+        for (n, s) in sources.iter() {
+            let at = match s.gone {
+                None => (true, 0),
+                Some(Gone::Waiting(at)) => (false, at),
+                Some(Gone::Deleted(_)) => continue,
+            };
+            if let Some(t) = &s.tenant {
+                let this = (at.0, at.1, n.clone());
+                let e = newest.entry(t.clone()).or_insert_with(|| this.clone());
+                *e = this.max(e.clone());
+            }
+        }
+        for (n, s) in sources.iter_mut() {
+            if let (Some(Gone::Waiting(at)), Some(t)) = (s.gone, &s.tenant) {
+                if newest.get(t).is_some_and(|(_, _, newest)| newest != n) {
+                    s.gone = Some(Gone::Deleted(at));
+                }
+            }
+        }
+        *lock(&self.unlisted) = None;
+        self.share.store(true, Ordering::Relaxed);
     }
 
     fn all(&self) -> Vec<Arc<Stream>> {
         lock(&self.sources)
             .values()
+            .filter(|s| !s.doomed)
             .flat_map(|s| s.streams.iter().map(|(_, s)| s.clone()))
             .collect()
     }
@@ -391,74 +544,140 @@ impl Inner {
     /// Shares the room out among the tenants that are there: see `Limits`.
     fn share_out(&self, writing: &mut BTreeMap<String, Writing>) -> io::Result<()> {
         loop {
-            let sources = lock(&self.sources);
+            let mut sources = lock(&self.sources);
             let live = sources
-                .iter()
-                .filter(|(n, s)| s.gone.is_none() && n.starts_with("tenant/"))
+                .values()
+                .filter(|s| s.gone.is_none() && s.tenant.is_some())
                 .count() as u64;
-            let mut gone: Vec<(u64, &Source, u64)> = sources
+            // the longest deleted first, and those that may come back last
+            let mut gone: Vec<(Gone, Source, u64, u64)> = sources
                 .iter()
                 .filter_map(|(n, s)| {
-                    let bytes = s.streams.iter().map(|(_, s)| s.bytes()).sum();
-                    Some((s.gone?, n, bytes))
+                    let of = |first: bool| {
+                        let some = s.streams.iter().filter(|(n, _)| (*n == FIRST) == first);
+                        some.map(|(_, s)| s.bytes()).sum::<u64>()
+                    };
+                    Some((s.gone?, n.clone(), of(false), of(true)))
                 })
                 .collect();
             gone.sort();
-            let deleted: u64 = gone.iter().map(|g| g.2).sum();
-            let need = self.limits.fair() * live * TENANT_STREAMS.len() as u64;
-            let over = deleted + need > self.limits.for_tenants();
-            if !over && gone.len() <= self.limits.deleted {
+            let deleted: u64 = gone.iter().map(|g| g.2 + g.3).sum();
+            let too_many = gone.len() > self.limits.deleted;
+            let over = deleted + live * self.limits.tenant() > self.limits.for_tenants();
+            // where a tenant went is kept longer than the rest of what it did
+            let victim = match (too_many, over) {
+                (true, _) => gone.first().map(|g| (g, true)),
+                (_, true) => gone
+                    .iter()
+                    .find(|g| g.2 > 0)
+                    .map(|g| (g, false))
+                    .or_else(|| gone.first().map(|g| (g, true))),
+                _ => None,
+            };
+            let Some(((_, name, ..), whole)) = victim else {
                 let share = self.limits.share(live, deleted);
-                for (n, s) in sources.iter() {
-                    let limit = if n == "gateway" {
-                        self.limits.manage()
-                    } else {
-                        share
-                    };
-                    for (_, s) in &s.streams {
-                        s.limit.store(limit, Ordering::Relaxed);
+                for (n, s) in sources.values().flat_map(|s| {
+                    let is_tenant = s.tenant.is_some();
+                    s.streams.iter().filter(move |_| is_tenant)
+                }) {
+                    if *n != FIRST {
+                        s.limit.store(share, Ordering::Relaxed);
                     }
                 }
                 return Ok(());
-            }
-            let Some((_, name, _)) = gone.first() else {
+            };
+            let Some(s) = sources.get_mut(name) else {
                 return Ok(());
             };
-            let name = name.to_string();
-            let streams: Vec<_> = sources
-                .get(&name)
-                .map(|s| s.streams.iter().map(|(_, s)| s.clone()).collect())
-                .unwrap_or_default();
-            drop(sources);
-            let mut dropped = false;
-            for s in &streams {
-                let w = writing.entry(s.name.clone()).or_default();
-                dropped |= s.drop_oldest(w)?;
+            // from here on a tenant of that name gets streams of its own
+            if whole && !s.doomed {
+                let lost = s.streams.iter().map(|(_, s)| lock(&s.queue).lost_in_all);
+                self.lost_before.fetch_add(lost.sum(), Ordering::Relaxed);
+                s.doomed = true;
             }
-            if !dropped {
-                let mut sources = lock(&self.sources);
-                // it may have come back in the meantime
-                if sources.get(&name).is_some_and(|s| s.gone.is_some()) {
-                    sources.remove(&name);
-                    for s in &streams {
-                        writing.remove(&s.name);
-                        let _ = std::fs::remove_dir(&s.dir);
-                    }
-                    let _ = std::fs::remove_dir(self.dir.join(&name));
+            let streams = s.streams.clone();
+            drop(sources);
+            if whole {
+                for (_, s) in &streams {
+                    writing.remove(&s.name);
+                }
+                match std::fs::remove_dir_all(self.dir.join(name)) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+                lock(&self.sources).remove(name);
+                continue;
+            }
+            for (_, s) in streams.iter().filter(|(n, _)| *n != FIRST) {
+                s.drop_oldest(writing.entry(s.name.clone()).or_default())?;
+            }
+        }
+    }
+
+    /// Writes down which tenants are deleted, for the next run.
+    fn mark_deleted(&self) {
+        let new: Vec<_> = lock(&self.sources)
+            .iter()
+            .filter_map(|(n, s)| match s.gone {
+                Some(Gone::Deleted(at)) if !s.marked && !s.doomed => Some((n.clone(), at)),
+                _ => None,
+            })
+            .collect();
+        for (n, at) in new {
+            let dir = self.dir.join(&n);
+            let r = segment::create_dir(&dir).and_then(|()| {
+                let f = dir.join(DELETED);
+                std::fs::write(&f, at.to_string())?;
+                File::open(&f)?.sync_all()
+            });
+            // else at the next look
+            if r.is_ok() {
+                if let Some(s) = lock(&self.sources).get_mut(&n) {
+                    s.marked = true;
                 }
             }
         }
     }
 
-    fn write_all(&self, writing: &mut BTreeMap<String, Writing>, now: Option<Instant>) {
-        if self.share.swap(false, Ordering::Relaxed) && self.share_out(writing).is_err() {
-            // what cannot be deleted now is tried again; the streams keep their limits
-            self.share.store(true, Ordering::Relaxed);
+    /// Reads back what `first` of the tenants that are there holds.
+    fn load_first(&self) {
+        let new: Vec<_> = lock(&self.sources)
+            .values()
+            .filter(|s| s.gone.is_none())
+            .filter_map(|s| {
+                let of = s.streams.iter().find(|(n, _)| *n == FIRST)?;
+                Some((s.first.clone()?, of.1.clone()))
+            })
+            .filter(|(f, _)| !f.is_loaded())
+            .collect();
+        for (f, s) in new {
+            if lock(&s.index).next == 0 && !self.look(&s) {
+                continue;
+            }
+            match s.whole() {
+                Ok(v) => f.load(v),
+                Err(e) => f.unread(format!("{}: {e}", s.dir.display())),
+            }
         }
+    }
+
+    fn write_all(&self, writing: &mut BTreeMap<String, Writing>, now: Option<Instant>) {
+        if self.share.swap(false, Ordering::Relaxed) {
+            let r = self.share_out(writing);
+            // what cannot be removed now is tried again; the streams keep their limits
+            self.share.fetch_or(r.is_err(), Ordering::Relaxed);
+            *lock(&self.kept) = r
+                .err()
+                .map(|e| format!("{}: removing: {e}", self.dir.display()));
+        }
+        if lock(&self.unlisted).is_some() {
+            self.list_disk();
+        }
+        self.load_first();
         for s in self.all() {
             lock(&self.wake.state).beat = Some(Instant::now());
             let w = writing.entry(s.name.clone()).or_default();
-            if lock(&s.index).next == 0 && !self.look_again(&s) {
+            if lock(&s.index).next == 0 && !self.look(&s) {
                 continue;
             }
             let over = s.bytes() > s.limit.load(Ordering::Relaxed);
@@ -466,10 +685,12 @@ impl Inner {
                 s.flush(&self.limits, w, now);
             }
         }
+        self.mark_deleted();
     }
 
-    /// For a stream that could not be read at first.
-    fn look_again(&self, s: &Stream) -> bool {
+    /// What there is of a stream. Until this worked nothing is written to it: its numbers would
+    /// start again.
+    fn look(&self, s: &Stream) -> bool {
         match segment::scan(&s.dir) {
             Ok((segs, next)) => {
                 let mut i = lock(&s.index);
@@ -525,21 +746,13 @@ impl Records {
             wake: Arc::default(),
             sources: Mutex::default(),
             share: true.into(),
+            unlisted: Mutex::default(),
+            kept: Mutex::default(),
+            lost_before: AtomicU64::new(0),
         });
-        let mut sources = BTreeMap::new();
-        let (mut gateway, _) = inner.found("gateway", &["manage"]);
-        gateway.gone = None;
-        sources.insert("gateway".to_string(), gateway);
-        if let Ok(dir) = std::fs::read_dir(inner.dir.join("tenant")) {
-            for e in dir.flatten() {
-                if let Some(n) = e.file_name().to_str().filter(|n| is_name(n)) {
-                    let source = format!("tenant/{n}");
-                    let (s, _) = inner.found(&source, &TENANT_STREAMS);
-                    sources.insert(source, s);
-                }
-            }
-        }
-        *lock(&inner.sources) = sources;
+        let gateway = inner.make(GATEWAY, None, true);
+        lock(&inner.sources).insert(GATEWAY.into(), gateway);
+        inner.list_disk();
         let i = inner.clone();
         std::thread::Builder::new()
             .name("records".into())
@@ -549,65 +762,104 @@ impl Records {
 
     /// The stream of what is done to the tenants.
     pub fn manage(&self) -> Arc<Stream> {
-        self.stream("gateway", "manage")
+        let sources = lock(&self.inner.sources);
+        let of = sources.get(GATEWAY).and_then(|s| s.streams.first());
+        // there from the start
+        of.map(|(_, s)| s.clone())
+            .unwrap_or_else(|| Stream::new(&self.inner, GATEWAY, "manage", Index::unknown()))
     }
 
-    fn stream(&self, source: &str, stream: &str) -> Arc<Stream> {
-        let found = lock(&self.inner.sources).get(source).and_then(|s| {
-            let of = s.streams.iter().find(|(n, _)| *n == stream);
-            of.map(|(_, s)| s.clone())
-        });
-        // there from the start, or made just before
-        found.unwrap_or_else(|| Stream::new(&self.inner, source, stream, Index::empty()))
-    }
-
-    /// The streams of a tenant that is there now: `dns`, `conn` and `guard`. They go on where
-    /// those of an earlier tenant of that name stopped.
-    pub fn tenant(&self, name: &str) -> [Arc<Stream>; 3] {
-        let source = format!("tenant/{name}");
-        {
-            let mut sources = lock(&self.inner.sources);
-            let s = sources.entry(source.clone()).or_insert_with(|| {
-                let of = |n| Stream::new(&self.inner, &source, n, Index::empty());
-                SourceState {
-                    streams: TENANT_STREAMS.map(|n| (n, of(n))).into(),
-                    gone: None,
-                }
-            });
-            s.gone = None;
-        }
+    /// The streams of a tenant that is there now. They go on where those of the tenant of that
+    /// name stopped, unless it was deleted.
+    pub fn tenant(&self, name: &str) -> Tenant {
+        let mut sources = lock(&self.inner.sources);
+        let known = sources
+            .iter()
+            .filter(|(_, s)| s.tenant.as_deref() == Some(name) && !s.doomed)
+            .find(|(_, s)| !matches!(s.gone, Some(Gone::Deleted(_))))
+            .map(|(n, _)| n.clone());
+        let source = known.unwrap_or_else(|| format!("tenant/{name}.{}", new_id()));
+        let s = sources
+            .entry(source.clone())
+            .or_insert_with(|| self.inner.make(&source, Some(name), false));
+        s.gone = None;
+        let of = |n: &str| {
+            let s = s.streams.iter().find(|(x, _)| *x == n);
+            s.map(|(_, s)| s.clone())
+                .unwrap_or_else(|| Stream::new(&self.inner, &source, n, Index::unknown()))
+        };
+        let t = Tenant {
+            dns: of("dns"),
+            conn: of("conn"),
+            guard: of("guard"),
+            first: s
+                .first
+                .clone()
+                .unwrap_or_else(|| First::new(of(FIRST), self.inner.limits.caps())),
+        };
+        drop(sources);
         self.inner.share.store(true, Ordering::Relaxed);
         self.inner.wake.work();
-        TENANT_STREAMS.map(|n| self.stream(&source, n))
+        t
     }
 
-    /// The tenant is deleted. Its records stay.
+    /// The tenant is deleted. Its records stay; one that comes later under its name has its own.
     pub fn deleted(&self, name: &str) {
-        let at = (self.inner.clock)();
-        if let Some(s) = lock(&self.inner.sources).get_mut(&format!("tenant/{name}")) {
-            s.gone.get_or_insert(at);
+        let mut sources = lock(&self.inner.sources);
+        // the last one has the highest, also after the clock was set back
+        let before = sources.values().filter_map(|s| match s.gone {
+            Some(Gone::Deleted(at)) if s.tenant.as_deref() == Some(name) => Some(at + 1),
+            _ => None,
+        });
+        let at = before.max().unwrap_or(0).max((self.inner.clock)());
+        for s in sources.values_mut() {
+            let this = s.tenant.as_deref() == Some(name);
+            if this && !matches!(s.gone, Some(Gone::Deleted(_))) {
+                s.gone = Some(Gone::Deleted(at));
+                if let Some(f) = &s.first {
+                    f.close();
+                }
+            }
         }
+        drop(sources);
         self.inner.share.store(true, Ordering::Relaxed);
         self.inner.wake.work();
+    }
+
+    /// The source of a tenant of that name: the one that is there, or else the last one.
+    pub fn source_of(&self, name: &str) -> Option<String> {
+        lock(&self.inner.sources)
+            .iter()
+            .filter(|(_, s)| s.tenant.as_deref() == Some(name) && !s.doomed)
+            .max_by_key(|(_, s)| match s.gone {
+                None => (2, 0),
+                Some(Gone::Waiting(at)) => (1, at),
+                Some(Gone::Deleted(at)) => (0, at),
+            })
+            .map(|(n, _)| n.clone())
     }
 
     pub fn list(&self) -> Vec<Listed> {
         let sources = lock(&self.inner.sources);
         let mut out = Vec::new();
-        for (source, st) in sources.iter() {
+        for (source, st) in sources.iter().filter(|(_, s)| !s.doomed) {
             for (stream, s) in &st.streams {
                 let lost = lock(&s.queue).lost_in_all;
+                let unread = st.first.as_ref().filter(|_| *stream == FIRST);
+                let unread = unread.and_then(|f| f.why_unread());
                 let i = lock(&s.index);
                 out.push(Listed {
                     source: source.clone(),
+                    tenant: st.tenant.clone(),
                     stream,
                     live: st.gone.is_none(),
+                    deleted: matches!(st.gone, Some(Gone::Deleted(_))),
                     oldest: i.segs.front().map_or(i.next.max(1), |s| s.first),
                     newest: i.next.saturating_sub(1),
                     bytes: i.segs.iter().map(|s| s.len).sum(),
                     limit: s.limit.load(Ordering::Relaxed),
                     lost,
-                    error: i.error.clone(),
+                    error: i.error.clone().or(unread),
                 });
             }
         }
@@ -616,8 +868,8 @@ impl Records {
 
     pub fn health(&self) -> Health {
         let mut h = Health {
-            error: None,
-            lost: 0,
+            error: lock(&self.inner.unlisted).clone(),
+            lost: self.inner.lost_before.load(Ordering::Relaxed),
             bytes: 0,
         };
         for l in self.list() {
@@ -625,6 +877,7 @@ impl Records {
             h.bytes += l.bytes;
             h.error = h.error.or(l.error);
         }
+        h.error = h.error.or_else(|| lock(&self.inner.kept).clone());
         let s = lock(&self.inner.wake.state);
         if s.beat.is_some_and(|b| b.elapsed() > STUCK) {
             h.error = Some("the disk does not answer".into());
@@ -641,7 +894,8 @@ impl Records {
         limit: usize,
     ) -> Option<io::Result<Page>> {
         let s = lock(&self.inner.sources)
-            .get(source)?
+            .get(source)
+            .filter(|s| !s.doomed)?
             .streams
             .iter()
             .find(|(n, _)| *n == stream)?
@@ -649,6 +903,15 @@ impl Records {
             .clone();
         let segs: Vec<Segment> = lock(&s.index).segs.iter().copied().collect();
         Some(read::page(&s.dir, &segs, after, limit))
+    }
+
+    /// Records that are not on the disk yet, and lost ones of which nothing on it says so.
+    pub fn waiting(&self) -> u64 {
+        let sources = lock(&self.inner.sources);
+        let first = sources.values().filter_map(|s| s.first.as_ref());
+        let queued = sources.values().flat_map(|s| &s.streams);
+        first.map(|f| f.waiting()).sum::<u64>()
+            + queued.map(|(_, s)| lock(&s.queue).waiting()).sum::<u64>()
     }
 
     /// Writes what waits and stops writing; waits at most `max` for that. True if it was done.
@@ -667,10 +930,10 @@ impl Records {
 }
 
 impl Index {
-    fn empty() -> Index {
+    fn unknown() -> Index {
         Index {
             segs: VecDeque::new(),
-            next: 1,
+            next: 0,
             error: None,
         }
     }
@@ -680,6 +943,7 @@ impl Index {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::{Target, Verdict};
     use std::io::Read;
     use std::sync::atomic::AtomicU32;
 
@@ -695,8 +959,26 @@ mod tests {
             Dir(d)
         }
 
-        fn of(&self, stream: &str) -> Vec<PathBuf> {
-            let mut v: Vec<_> = std::fs::read_dir(self.0.join(stream))
+        /// The directories of the tenants of that name.
+        fn tenants(&self, name: &str) -> Vec<PathBuf> {
+            let all = std::fs::read_dir(self.0.join("tenant"));
+            let of = |p: &PathBuf| tenant_of(p.file_name()?.to_str()?).map(|n| n == name);
+            all.map(|d| d.map(|e| e.unwrap().path()).filter(|p| of(p) == Some(true)))
+                .map(Iterator::collect)
+                .unwrap_or_default()
+        }
+
+        /// The segments of the gateway or of the only tenant of that name.
+        fn of(&self, name: &str, stream: &str) -> Vec<PathBuf> {
+            let dir = match name {
+                "gateway" => self.0.join(name),
+                _ => match self.tenants(name).as_slice() {
+                    [] => return Vec::new(),
+                    [one] => one.clone(),
+                    more => panic!("{more:?}"),
+                },
+            };
+            let mut v: Vec<_> = std::fs::read_dir(dir.join(stream))
                 .map(|d| d.map(|e| e.unwrap().path()).collect())
                 .unwrap_or_default();
             v.sort();
@@ -730,8 +1012,23 @@ mod tests {
         s.push(Kind::Done, "x", || json!({"n": n}));
     }
 
+    /// `tenant/a` is the last one of that name.
+    fn source(r: &Records, src: &str) -> String {
+        match src.strip_prefix("tenant/") {
+            Some(n) => r.source_of(n).unwrap_or(src.into()),
+            None => src.into(),
+        }
+    }
+
     fn page(r: &Records, src: &str, stream: &str, after: u64, limit: usize) -> Page {
-        r.read(src, stream, after, limit).unwrap().unwrap()
+        r.read(&source(r, src), stream, after, limit)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn three(r: &Records, name: &str) -> [Arc<Stream>; 3] {
+        let t = r.tenant(name);
+        [t.dns, t.conn, t.guard]
     }
 
     fn seqs(p: &Page) -> Vec<u64> {
@@ -741,7 +1038,8 @@ mod tests {
             .collect()
     }
 
-    fn listed(r: &Records, source: &str, stream: &str) -> Listed {
+    fn listed(r: &Records, src: &str, stream: &str) -> Listed {
+        let source = source(r, src);
         r.list()
             .into_iter()
             .find(|l| l.source == source && l.stream == stream)
@@ -752,7 +1050,7 @@ mod tests {
     fn pages_none_exactly_one_more_and_the_last() {
         let d = Dir::new();
         let r = open(&d);
-        let [dns, conn, _] = r.tenant("a");
+        let [dns, conn, _] = three(&r, "a");
         assert_eq!(page(&r, "tenant/a", "dns", 0, 10), Page::default());
         assert!(r.read("tenant/b", "dns", 0, 10).is_none());
         assert!(r.read("tenant/a", "manage", 0, 10).is_none());
@@ -791,13 +1089,14 @@ mod tests {
         };
         let r = open_with(&d, limits, Arc::new(|| 0));
         let s = r.manage();
+        lock(&s.queue).unlimited();
         for n in 0..1100u64 {
             s.push(Kind::Done, "x", || json!({"t": "y".repeat(3000), "n": n}));
             if n % 100 == 99 {
                 until("written", || r.list()[0].newest == n + 1);
             }
         }
-        assert!(d.of("gateway/manage").len() > 40);
+        assert!(d.of("gateway", "manage").len() > 40);
         let mut got = Vec::new();
         let mut after = Some(0);
         while let Some(a) = after {
@@ -826,18 +1125,374 @@ mod tests {
                 let l = listed(&r, "tenant/a", "dns");
                 assert_eq!((l.live, l.oldest, l.newest), (false, 1, 10 * round as u64));
             }
-            let [dns, ..] = r.tenant("a");
+            let [dns, ..] = three(&r, "a");
             (0..5).for_each(|n| say(&dns, n));
             // back within one run, too
             now.store(at / 2, Ordering::Relaxed);
             (0..5).for_each(|n| say(&dns, n));
-            r.deleted("a");
             assert!(r.finish(Duration::from_secs(10)));
             let p = page(&r, "tenant/a", "dns", 0, 100);
             assert_eq!(seqs(&p), (1..=10 * (round as u64 + 1)).collect::<Vec<_>>());
             assert_eq!(p.records.last().unwrap()["at_unix_ms"], at / 2);
-            assert!(!listed(&r, "tenant/a", "dns").live);
         }
+        assert_eq!(d.tenants("a").len(), 1);
+    }
+
+    #[test]
+    fn a_tenant_that_takes_over_a_name_has_records_of_its_own() {
+        let d = Dir::new();
+        let r = open(&d);
+        let t = r.tenant("a");
+        (1..=5).for_each(|n| say(&t.dns, n));
+        t.first.see(name("x.example"), Some("x.example"));
+        // stopped and started: the same
+        assert!(Arc::ptr_eq(&r.tenant("a").dns, &t.dns));
+        r.deleted("a");
+        t.first.see(name("late.example"), None);
+        let old = source(&r, "tenant/a");
+        let new = r.tenant("a");
+        say(&new.dns, 1);
+        new.first.see(name("x.example"), Some("x.example"));
+        let source2 = source(&r, "tenant/a");
+        assert_ne!(old, source2);
+        assert!(r.finish(Duration::from_secs(10)));
+        assert_eq!(seqs(&page(&r, &old, "dns", 0, 10)), [1, 2, 3, 4, 5]);
+        assert_eq!(seqs(&page(&r, &source2, "dns", 0, 10)), [1]);
+        for src in [&old, &source2] {
+            assert_eq!(names(&page(&r, src, "first", 0, 10)), ["x.example"]);
+        }
+        // which is which holds after a restart, and which one goes on
+        let r = open(&d);
+        assert_eq!(source(&r, "tenant/a"), source2);
+        r.tenant("a");
+        assert_eq!(source(&r, "tenant/a"), source2);
+        r.deleted("a");
+        assert!(r.finish(Duration::from_secs(10)));
+        // deleted later is the last one, whatever the clock said
+        let r = open_with(&d, Limits::default(), Arc::new(|| 5));
+        assert_eq!(source(&r, "tenant/a"), source2);
+        r.tenant("a");
+        assert!(![&old, &source2].contains(&&source(&r, "tenant/a")));
+        r.deleted("a");
+        assert!(![&old, &source2].contains(&&source(&r, "tenant/a")));
+        assert!(![old, source2].contains(&source(&r, "tenant/a")));
+    }
+
+    fn name(n: &str) -> Target<'_> {
+        Target {
+            verdict: Verdict::Allowed,
+            kind: Some("dns"),
+            name: Some(n),
+            address: None,
+            port: None,
+        }
+    }
+
+    fn refused(n: &str) -> Target<'_> {
+        Target {
+            verdict: Verdict::Refused,
+            ..name(n)
+        }
+    }
+
+    fn names(p: &Page) -> Vec<String> {
+        let of = |v: &Value| v["name"].as_str().map(str::to_string);
+        p.records.iter().filter_map(of).collect()
+    }
+
+    #[test]
+    fn where_a_tenant_went_is_kept_once_whatever_it_does() {
+        let d = Dir::new();
+        // room for 1120 lines: 560 allowed, 280 refused, 181 of rules
+        let limits = Limits {
+            stream: 8 << 20,
+            total: 64 << 20,
+            ..Limits::default()
+        };
+        assert_eq!(limits.caps().allowed, 560);
+        let r = open_with(&d, limits, Arc::new(|| 0));
+        let t = r.tenant("a");
+        t.first.see(name("early.example"), Some("early.example"));
+        for i in 0..3000 {
+            t.first
+                .see(refused(&format!("{i}.{}", "\"".repeat(300))), None);
+        }
+        // refusals have not used what is for the rest
+        for i in 0..559 {
+            t.first
+                .see(name(&format!("{i}.w.example")), Some(".w.example"));
+        }
+        for _ in 0..50 {
+            t.first.see(name("early.example"), None);
+            t.first.see(
+                Target {
+                    port: Some(443),
+                    kind: Some("tls"),
+                    ..refused("0.\"")
+                },
+                None,
+            );
+        }
+        let l = |r: &Records| listed(r, "tenant/a", "first");
+        assert_eq!(l(&r).lost, 3000 - 280 + 50);
+        // over it now: which rule, and about how many
+        for i in 0..5000 {
+            let n = format!("{i}.over.w.example");
+            t.first.see(name(&n), Some(".w.example"));
+            t.first.add(".w.example", 1, 0, n.len() as u64, 0);
+        }
+        assert_eq!(l(&r).lost, 3000 - 280 + 50 + 5000);
+        for _ in 0..40 {
+            (0..50).for_each(|_| {
+                t.dns
+                    .push(Kind::Done, "x", || json!({"t": "y".repeat(3000)}))
+            });
+            until("written", || {
+                lock(&t.dns.queue).bytes == 0 || !lock(&t.dns.queue).is_empty()
+            });
+        }
+        assert!(r.finish(Duration::from_secs(10)));
+
+        let all = |r: &Records| {
+            let (mut all, mut after) = (Vec::new(), Some(0));
+            while let Some(a) = after {
+                let p = page(r, "tenant/a", "first", a, 1000);
+                all.extend(p.records);
+                after = p.next;
+            }
+            all
+        };
+        let v = all(&r);
+        let n = |f: &dyn Fn(&Value) -> bool| v.iter().filter(|v| f(v)).count();
+        assert_eq!(v[0]["name"], "early.example");
+        assert_eq!(
+            n(&|v| v["verdict"] == "allowed" && v["event"] == "first"),
+            560
+        );
+        assert_eq!(
+            n(&|v| v["verdict"] == "refused" && v["event"] == "first"),
+            280
+        );
+        assert_eq!(n(&|v| v["cut"] == true), 280);
+        let last = v.iter().rfind(|v| v["event"] == "rule").unwrap();
+        assert_eq!(last["rule"], ".w.example");
+        let about = |k: &str| last[k].as_u64().unwrap();
+        assert!((1250..=8000).contains(&about("unlisted_names")), "{last}");
+        assert!(about("sent") >= 40_000, "{last}");
+        assert!(n(&|v| v["event"] == "rule") < 20);
+        let of = |v: &Value| (v["of"].clone(), v["count"].as_u64().unwrap());
+        let over: Vec<_> = v.iter().filter(|v| v["event"] == "over").map(of).collect();
+        assert!(
+            over.contains(&("refused".into(), 1024)) && over.contains(&("allowed".into(), 4096))
+        );
+        assert!(over.len() < 20);
+        assert!(l(&r).bytes <= limits.first(), "{:?}", l(&r));
+        assert!(v.iter().all(|v| v.to_string().len() < 512));
+
+        // the next run knows them, at once and later
+        let r = open_with(&d, limits, Arc::new(|| 0));
+        let t = r.tenant("a");
+        t.first.see(name("early.example"), Some("early.example"));
+        t.first.see(refused("new.example"), None);
+        until("loaded", || t.first.is_loaded());
+        t.first.see(name("5.w.example"), Some(".w.example"));
+        t.first.see(name("new.example"), Some("new.example"));
+        t.first.add(".w.example", 0, 1, 1 << 30, 7);
+        assert!(r.finish(Duration::from_secs(10)));
+        let v2 = all(&r);
+        let added: Vec<_> = v2[v.len()..].iter().map(|v| v["event"].clone()).collect();
+        assert_eq!(added, ["rule", "rule"], "{:?}", &v2[v.len()..]);
+        let w = v2.last().unwrap();
+        assert_eq!(
+            (&w["rule"], &w["received"]),
+            (&json!(".w.example"), &json!(7))
+        );
+        assert!(w["sent"].as_u64().unwrap() >= (1 << 30) + about("sent"));
+        assert_eq!(l(&r).lost, 2);
+    }
+
+    #[test]
+    fn the_last_sums_are_written_when_a_tenant_is_deleted() {
+        let d = Dir::new();
+        let r = open(&d);
+        let t = r.tenant("a");
+        t.first.see(name("x.example"), Some("x.example"));
+        t.first.add("x.example", 1, 2, 300, 4000);
+        r.deleted("a");
+        assert!(r.finish(Duration::from_secs(10)));
+        let p = page(&r, "tenant/a", "first", 0, 10);
+        assert_eq!(names(&p), ["x.example"]);
+        assert_eq!(
+            (&p.records[1]["sent"], &p.records[1]["received"]),
+            (&json!(300), &json!(4000))
+        );
+    }
+
+    #[test]
+    fn tenants_that_cannot_be_listed_at_the_start_are_reported_and_found_later() {
+        let d = Dir::new();
+        let r = open(&d);
+        (1..=5).for_each(|n| say(&r.tenant("a").conn, n));
+        (1..=5).for_each(|n| say(&r.tenant("b").conn, n));
+        assert!(r.finish(Duration::from_secs(10)));
+        let old = source(&r, "tenant/a");
+        let (dir, aside) = (d.0.join("tenant"), d.0.join("aside"));
+        std::fs::rename(&dir, &aside).unwrap();
+        std::os::unix::fs::symlink("tenant", &dir).unwrap();
+
+        let r = open(&d);
+        let e = r.health().error.unwrap();
+        assert!(e.contains("/tenant: "), "{e}");
+        say(&r.tenant("a").conn, 6);
+        until("still", || {
+            r.health().error.is_some_and(|e| e.contains("/tenant: "))
+        });
+        // at once, as a disk that comes back
+        std::os::unix::fs::symlink("aside", d.0.join("link")).unwrap();
+        std::fs::rename(d.0.join("link"), &dir).unwrap();
+        until("found", || r.health().error.is_none());
+        // the one that came meanwhile has a source of its own; nothing is numbered twice
+        until("written", || listed(&r, "tenant/a", "conn").newest == 1);
+        assert_ne!(source(&r, "tenant/a"), old);
+        assert_eq!(seqs(&page(&r, &old, "conn", 0, 10)), [1, 2, 3, 4, 5]);
+        say(&r.tenant("b").conn, 6);
+        assert!(r.finish(Duration::from_secs(10)));
+        assert_eq!(listed(&r, "tenant/b", "conn").newest, 6);
+    }
+
+    #[test]
+    fn where_a_tenant_went_is_not_written_twice_when_it_cannot_be_read_back() {
+        let d = Dir::new();
+        let r = open(&d);
+        r.tenant("a").first.see(name("x.example"), None);
+        assert!(r.finish(Duration::from_secs(10)));
+        let f = d.of("a", "first").remove(0);
+        let aside = d.0.join("aside");
+        let r = open(&d);
+        // a directory in its place cannot be read, not even by root
+        std::fs::rename(&f, &aside).unwrap();
+        std::fs::create_dir(&f).unwrap();
+        let t = r.tenant("a");
+        t.first.see(name("x.example"), None);
+        t.first.see(name("y.example"), None);
+        until("reported", || r.health().error.is_some());
+        std::thread::sleep(TICK + BATCH * 4);
+        assert!(r.health().error.is_some());
+        std::fs::remove_dir(&f).unwrap();
+        std::fs::rename(&aside, &f).unwrap();
+        until("read", || r.health().error.is_none());
+        assert!(r.finish(Duration::from_secs(10)));
+        let p = page(&r, "tenant/a", "first", 0, 10);
+        assert_eq!(names(&p), ["x.example", "y.example"]);
+    }
+
+    #[test]
+    fn a_tenant_does_not_get_streams_that_are_being_removed() {
+        let d = Dir::new();
+        let r = open(&d);
+        say(&r.tenant("a").dns, 1);
+        assert!(r.finish(Duration::from_secs(10)));
+        let r = open(&d);
+        let old = source(&r, "tenant/a");
+        lock(&r.inner.sources).get_mut(&old).unwrap().doomed = true;
+        r.tenant("a");
+        assert!(r.source_of("a").is_some_and(|s| s != old));
+        assert!(r.read(&old, "dns", 0, 1).is_none());
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_read_at_the_start_does_not_begin_again() {
+        let d = Dir::new();
+        let r = open(&d);
+        (1..=5).for_each(|n| say(&r.tenant("a").conn, n));
+        assert!(r.finish(Duration::from_secs(10)));
+        let conn = d.tenants("a").remove(0).join("conn");
+        let aside = d.0.join("aside");
+        std::fs::rename(&conn, &aside).unwrap();
+        std::os::unix::fs::symlink("conn", &conn).unwrap();
+        let r = open(&d);
+        assert!(r.health().error.is_some_and(|e| e.contains("/conn: ")));
+        say(&r.tenant("a").conn, 6);
+        std::thread::sleep(BATCH * 4);
+        std::os::unix::fs::symlink("../../aside", d.0.join("link")).unwrap();
+        std::fs::rename(d.0.join("link"), &conn).unwrap();
+        until("again", || r.health().error.is_none());
+        assert!(r.finish(Duration::from_secs(10)));
+        let p = page(&r, "tenant/a", "conn", 0, 10);
+        assert_eq!(seqs(&p), [1, 2, 3, 4, 5, 6]);
+    }
+
+    fn full(p: &Path, takes: Option<usize>) {
+        use std::os::unix::fs::MetadataExt;
+        let ino = std::fs::metadata(p).unwrap().ino();
+        let mut m = lock(&segment::faults::FULL);
+        let m = m.get_or_insert_default();
+        match takes {
+            Some(n) => m.insert(ino, n),
+            None => m.remove(&ino),
+        };
+    }
+
+    #[test]
+    fn half_a_line_on_a_full_disk_is_taken_back() {
+        let d = Dir::new();
+        let r = open(&d);
+        let s = r.tenant("a").conn;
+        say(&s, 1);
+        until("written", || listed(&r, "tenant/a", "conn").newest == 1);
+        let f = d.of("a", "conn").remove(0);
+        let before = std::fs::read(&f).unwrap();
+        full(&f, Some(20));
+        (0..3000).for_each(|n| say(&s, n));
+        until("reported", || r.health().error.is_some());
+        // tried again and again
+        std::thread::sleep(TICK * 2 + BATCH * 4);
+        assert_eq!(std::fs::read(&f).unwrap(), before);
+        // what was lost meanwhile is still known
+        let lost = listed(&r, "tenant/a", "conn").lost;
+        assert!(lost > 400 && r.waiting() > lost);
+        full(&f, None);
+        until("again", || r.health().error.is_none());
+        assert!(r.finish(Duration::from_secs(10)));
+        assert_eq!(r.waiting(), 0);
+        let end = listed(&r, "tenant/a", "conn").newest;
+        let p = page(&r, "tenant/a", "conn", 0, 1000);
+        assert_eq!((seqs(&p), p.damaged), ((1..=1000).collect(), 0));
+        let p = page(&r, "tenant/a", "conn", end - 1, 10);
+        assert_eq!(
+            (&p.records[0]["event"], &p.records[0]["passed"]),
+            (&json!("lost"), &json!(lost))
+        );
+    }
+
+    #[test]
+    fn what_no_tenant_floods_is_synced_at_each_write() {
+        let d = Dir::new();
+        let r = open(&d);
+        let t = r.tenant("a");
+        for n in 1..=3 {
+            say(&r.manage(), n);
+            say(&t.dns, n);
+            t.first.see(name(&format!("{n}.example")), None);
+            until("written", || {
+                [
+                    ("gateway", "manage"),
+                    ("tenant/a", "dns"),
+                    ("tenant/a", "first"),
+                ]
+                .iter()
+                .all(|(a, b)| listed(&r, a, b).newest == n)
+            });
+        }
+        let times = |a: &str, b: &str| segment::faults::times_synced(&d.of(a, b)[0]);
+        assert_eq!(
+            [
+                times("gateway", "manage"),
+                times("a", "first"),
+                times("a", "dns")
+            ],
+            [3, 3, 0]
+        );
     }
 
     #[test]
@@ -855,7 +1510,7 @@ mod tests {
             let r = open(&d);
             (1..=3).for_each(|n| say(&r.manage(), n));
             assert!(r.finish(Duration::from_secs(10)));
-            let f = d.of("gateway/manage").remove(0);
+            let f = d.of("gateway", "manage").remove(0);
             let whole = std::fs::read(&f).unwrap();
             std::fs::write(&f, [&whole, tail].concat()).unwrap();
 
@@ -877,7 +1532,7 @@ mod tests {
         let r = open(&d);
         (1..=3).for_each(|n| say(&r.manage(), n));
         assert!(r.finish(Duration::from_secs(10)));
-        let f = d.of("gateway/manage").remove(0);
+        let f = d.of("gateway", "manage").remove(0);
         let t = std::fs::read_to_string(&f).unwrap();
         // the middle is broken; one line claims an older number, one a number far ahead
         let t = t.replacen("{\"seq\":2,", "{\"seq\":18446744073709551615}\n{\"seq\"", 1)
@@ -897,17 +1552,18 @@ mod tests {
         let d = Dir::new();
         let limits = Limits {
             stream: 64 << 10,
-            total: 640 << 10,
+            total: 1088 << 10,
             tenants: 2,
             ..Limits::default()
         };
         let r = open_with(&d, limits, Arc::new(|| 0));
-        let [dns, conn, guard] = r.tenant("a");
-        let [b_dns, ..] = r.tenant("b");
+        let [dns, conn, guard] = three(&r, "a");
+        let [b_dns, ..] = three(&r, "b");
         for s in [&conn, &guard, &b_dns, &r.manage()] {
             (1..=5).for_each(|n| say(s, n));
         }
         let mut most = 0;
+        lock(&dns.queue).unlimited();
         for i in 0..40u64 {
             for _ in 0..50 {
                 dns.push(Kind::Done, "x", || json!({"t": "y".repeat(400)}));
@@ -916,7 +1572,7 @@ mod tests {
                 lock(&dns.queue).is_empty() && lock(&dns.queue).bytes == 0
             });
             let on_disk: u64 = d
-                .of("tenant/a/dns")
+                .of("a", "dns")
                 .iter()
                 .filter_map(|p| p.metadata().ok())
                 .map(|m| m.len())
@@ -941,6 +1597,7 @@ mod tests {
             );
             assert_eq!(listed(&r, src, stream).lost, 0);
         }
+        *lock(&dns.queue) = Queue::new(Instant::now());
         // more at once than there is room for: said in the stream itself, and counted
         (0..3000).for_each(|n| dns.push(Kind::Refused, "x", || json!({"n": n})));
         let lost = listed(&r, "tenant/a", "dns").lost;
@@ -957,7 +1614,7 @@ mod tests {
             said += p
                 .records
                 .iter()
-                .filter_map(|v| v["refused"].as_u64())
+                .filter_map(|v| v["stayed"].as_u64())
                 .sum::<u64>();
             after = p.next;
         }
@@ -969,7 +1626,8 @@ mod tests {
         let d = Dir::new();
         let limits = Limits {
             stream: 64 << 10,
-            total: 256 << 10,
+            // two tenants take 1184 KiB of it, `manage` 64: 96 are left for deleted ones
+            total: 1344 << 10,
             tenants: 2,
             deleted: 3,
             ..Limits::default()
@@ -982,7 +1640,7 @@ mod tests {
             Arc::new(move || c.fetch_add(1, Ordering::Relaxed)),
         );
         let fill = |name: &str| {
-            for s in r.tenant(name) {
+            for s in three(&r, name) {
                 for _ in 0..4 {
                     (0..60).for_each(|_| s.push(Kind::Done, "x", || json!({"t": "y".repeat(400)})));
                     until("written", || lock(&s.queue).bytes == 0);
@@ -998,15 +1656,17 @@ mod tests {
         // two there: what the deleted ones have is needed
         fill("c");
         fill("e");
-        until("shared out", || total() <= limits.total);
         let n = |s: &str| {
             r.list()
                 .iter()
-                .filter(|l| l.source == s)
+                .filter(|l| l.source == source(&r, s))
                 .map(|l| l.bytes)
                 .sum::<u64>()
         };
-        assert!(n("tenant/old") < n("tenant/mid") || n("tenant/old") == 0);
+        until("shared out", || {
+            n("tenant/old") == 0 && (1..=96 << 10).contains(&n("tenant/mid"))
+        });
+        assert!(total() <= limits.total);
         for t in ["tenant/c", "tenant/e"] {
             for s in TENANT_STREAMS {
                 let l = listed(&r, t, s);
@@ -1019,22 +1679,25 @@ mod tests {
         // and there are not more of them than may be
         for i in 0..6 {
             let name = format!("t{i}");
-            say(&r.tenant(&name)[0], 1);
+            let t = r.tenant(&name);
+            say(&t.dns, 1);
+            t.dns.count_lost(1);
             r.deleted(&name);
         }
-        until("few", || r.list().iter().filter(|l| !l.live).count() <= 9);
-        assert!(r.read("tenant/t5", "dns", 0, 1).is_some());
-        assert!(!d.0.join("tenant/old").exists());
+        until("few", || r.list().iter().filter(|l| !l.live).count() <= 12);
+        assert!(r.source_of("t0").is_none() && r.source_of("t5").is_some());
+        assert_eq!(r.health().lost, 6);
+        assert!(d.tenants("old").is_empty());
     }
 
     #[test]
     fn a_disk_that_refuses_is_reported_counted_and_tried_again() {
         let d = Dir::new();
-        std::fs::create_dir_all(d.0.join("tenant/a")).unwrap();
+        std::fs::create_dir_all(d.0.join("tenant/a.x1")).unwrap();
         // a file where the directory of the stream should be
-        std::fs::write(d.0.join("tenant/a/conn"), "").unwrap();
+        std::fs::write(d.0.join("tenant/a.x1/conn"), "").unwrap();
         let r = open(&d);
-        let [dns, conn, _] = r.tenant("a");
+        let [dns, conn, _] = three(&r, "a");
         let t0 = Instant::now();
         (0..3000).for_each(|n| say(&conn, n));
         assert!(t0.elapsed() < Duration::from_secs(5));
@@ -1047,30 +1710,30 @@ mod tests {
         let lost = listed(&r, "tenant/a", "conn").lost;
         // 2000 at once, and 100 for each second this took
         assert!((400..=1000).contains(&lost), "{lost}");
-        assert!(d.0.join("tenant/a/conn").is_file());
+        assert!(d.0.join("tenant/a.x1/conn").is_file());
 
-        std::fs::remove_file(d.0.join("tenant/a/conn")).unwrap();
+        std::fs::remove_file(d.0.join("tenant/a.x1/conn")).unwrap();
         until("again", || r.health().error.is_none());
         assert!(r.finish(Duration::from_secs(10)));
         let end = listed(&r, "tenant/a", "conn").newest;
         assert_eq!(end, 3000 - lost + 1);
         let p = page(&r, "tenant/a", "conn", end - 1, 10);
-        assert_eq!(p.records[0]["passed_or_done"], lost);
+        assert_eq!(p.records[0]["passed"], lost);
     }
 
     #[test]
     fn a_disk_that_does_not_answer_holds_up_nobody() {
         let d = Dir::new();
         let r = open(&d);
-        say(&r.tenant("a")[1], 1);
+        say(&r.tenant("a").conn, 1);
         assert!(r.finish(Duration::from_secs(10)));
         let r = open(&d);
         // opening a FIFO to write waits until someone reads it
-        let f = d.of("tenant/a/conn").remove(0);
+        let f = d.of("a", "conn").remove(0);
         std::fs::remove_file(&f).unwrap();
         let made = std::process::Command::new("mkfifo").arg(&f).status();
         assert!(made.unwrap().success());
-        let [dns, conn, _] = r.tenant("a");
+        let [dns, conn, _] = three(&r, "a");
         say(&conn, 2);
         until("waits", || lock(&conn.queue).is_empty());
 
@@ -1111,7 +1774,7 @@ mod tests {
         );
         assert_eq!(p.records[1]["cut"], true);
         let mut t = String::new();
-        File::open(d.of("gateway/manage").remove(0))
+        File::open(d.of("gateway", "manage").remove(0))
             .unwrap()
             .read_to_string(&mut t)
             .unwrap();

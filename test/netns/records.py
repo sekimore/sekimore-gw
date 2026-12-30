@@ -26,8 +26,24 @@ def page(stream, **q):
     return api("GET", "/v1/records/" + stream + ("?" + q if q else ""))
 
 
+def source(z):
+    """The tenant of that name that is there, or the last one."""
+    return page("tenant/%s/dns" % z, limit=1)[1]["source"]
+
+
 def streams():
-    return {"%s/%s" % (s["source"], s["stream"]): s for s in api("GET", "/v1/records")[1]["streams"]}
+    """By `tenant/<name>/<stream>`, of the source above."""
+    out, last = {}, {}
+    for s in api("GET", "/v1/records")[1]["streams"]:
+        z = s["tenant"]
+        if z and s["source"] != last.setdefault(z, source(z)):
+            continue
+        out["%s/%s" % ("tenant/" + z if z else s["source"], s["stream"])] = s
+    return out
+
+
+def seen(z, verdict):
+    return [r for r in every("tenant/%s/first" % z) if r.get("verdict") == verdict]
 
 
 def every(stream):
@@ -71,15 +87,15 @@ def status():
 FLOOD = """import socket,sys,struct,time
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
 for i in range(int(sys.argv[2])):
-    n=b"n%06d.flood-7f3a.example"%i
+    n=sys.argv[3].encode()%i
     q=b"".join(bytes([len(x)])+x for x in n.split(b"."))+b"\\0"
     s.sendto(struct.pack(">6H",i&65535,256,1,0,0,0)+q+b"\\0\\1\\0\\1",(sys.argv[1],53))
-    if i%20==0: time.sleep(0.004)
+    if i%20==0: time.sleep(float(sys.argv[4]))
 """
 
 
-def flood(z, n):
-    subprocess.run(["ip", "netns", "exec", "zone-" + z, "python3", "-c", FLOOD, GW[z], str(n)], check=True)
+def flood(z, n, name="n%06d.flood-7f3a.example", pause=0.004):
+    subprocess.run(["ip", "netns", "exec", "zone-" + z, "python3", "-c", FLOOD, GW[z], str(n), name, str(pause)], check=True)
 
 
 # --- a first start
@@ -123,16 +139,23 @@ probe("a", "tcp", GOOD, "8443")
 conns = until(lambda: (lambda v: v if sum(r["event"] in ("deny", "end") for r in v) >= 8 else None)(every("tenant/a/conn"))) or every("tenant/a/conn")
 c("start", pick(conns[0], "event", "instance"), ("start", inst))
 al = [r for r in conns if r["event"] == "allow"]
+c("where to, once", [pick(r, "verdict", "kind", "name", "address", "port") for r in every("tenant/a/first")],
+  [("allowed", "dns", "allowed.example", None, None), ("refused", "dns", "denied.example", None, None),
+   ("allowed", "tls", "allowed.example", None, 443), ("refused", "tls", "denied.example", None, 443),
+   ("allowed", "http", "allowed.example", None, 80), ("refused", "http", "denied.example", None, 80),
+   ("refused", "http", None, GOOD, 80), ("refused", "http", 'x\\u{202e}\\u{2066}y"z.example', None, 80),
+   ("refused", None, None, GOOD, 8443)])
 c("allowed", [pick(r, "kind", "name", "orig", "to") for r in al],
   [("tls", "allowed.example", GOOD + ":443", GOOD + ":443"), ("http", "allowed.example", GOOD + ":80", GOOD + ":80")])
 ends = {r["conn"]: r for r in conns if r["event"] == "end"}
+c("ends have a destination", [pick(ends.get(r["conn"], {}), "kind", "name", "orig", "to") == pick(r, "kind", "name", "orig", "to") for r in al], [True, True])
 c("their ends", [(ends.get(r["conn"], {}).get("up") or 0) > 0 and ends[r["conn"]]["seq"] > r["seq"] for r in al], [True, True])
 c("denied", [pick(r, "kind", "name", "reason") for r in conns if r["event"] == "deny"],
   [("tls", "denied.example", "denied.example is not in allow_domains"), ("http", "denied.example", "denied.example is not in allow_domains"),
    ("http", None, "not a host name"), ("http", None, "bad Host"), ("http", 'x\\u{202e}\\u{2066}y"z.example', "not a host name"),
    (None, None, "port 8443 is not allowed")])
 q = [r for r in every("tenant/a/dns") if r["event"] == "query"]
-c("dns", [pick(r, "name", "rcode", "answers") for r in q], [("allowed.example", 0, [GOOD]), ("denied.example", 3, [])])
+c("dns", [pick(r, "name", "rcode", "forwarded", "answers") for r in q], [("allowed.example", 0, True, [GOOD]), ("denied.example", 3, False, [])])
 c("others", [r["event"] for r in every("tenant/b/conn") + every("tenant/b/dns")], ["start", "start"])
 hits = subprocess.run(["grep", "-rlaF", SECRET, DIR], capture_output=True, text=True).stdout
 c("secrets on disk", hits, "")
@@ -200,27 +223,31 @@ b = page("tenant/a/dns", limit=n - 1)[1]
 c("more", (len(b["records"]), b["next"]), (n - 1, n - 1))
 l = page("tenant/a/dns", after=b["next"], limit=n - 1)[1]
 c("the last", ([r["seq"] for r in l["records"]], l["next"]), ([n], None))
-c("past the end", page("tenant/a/dns", after=n + 5)[1]["records"], [])
+c("at the end", pick(page("tenant/a/dns", after=n)[1], "records", "next"), ([], None))
+c("beyond it", page("tenant/a/dns", after=n + 1), lambda p: p[0] == 409 and "beyond the newest record, %d" % n in p[1]["error"])
 c("cli over pages", [int(x.split()[0]) for x in cli("records", "tenant/a/dns")[1].splitlines()], list(range(1, n + 1)))
 c.done("%d records: one page of exactly %d has no `next`; of %d has one, and the page after it has the last record" % (n, n, n - 1))
 
 # --- killed in the middle of a line. a's dns gets four segments of old lines: more than a page
 # for the CLI, and what the flood below pushes out
 c = Checks("records.restart")
+a_source, b_source = source("a"), source("b")
 gw.kill()
 gw.wait()
-seg = sorted(glob.glob(DIR + "/tenant/a/conn/*"))[-1]
+A = DIR + "/" + a_source
+seg = sorted(glob.glob(A + "/conn/*"))[-1]
 conn_n = len(open(seg).read().splitlines())
 with open(seg, "a") as f:
     f.write('{"seq":%d,"at_unix_ms":17986' % (conn_n + 1))
 for first in range(n + 1, n + 1201, 300):
-    with open(DIR + "/tenant/a/dns/%012d.jsonl" % first, "w") as f:
+    with open(A + "/dns/%012d.jsonl" % first, "w") as f:
         for i in range(first, first + 300):
             f.write('{"seq":%d,"at_unix_ms":1,"event":"old","t":"%s"}\n' % (i, "o" * 730))
 old_n = n + 1200
 gw = start()
 s = streams()
-c("deleted until created", (s["tenant/a/conn"]["live"], s["tenant/a/conn"]["newest"]), (False, conn_n))
+c("not there until created", pick(s["tenant/a/conn"], "live", "deleted", "newest"), (False, False, conn_n))
+c("cli says which", [l.split(", ")[1:] for l in cli("records")[1].splitlines() if "/conn " in l], [["no tenant"], ["tenant deleted"]])
 c("create", (create("a")[0], create("b")[0], apply("a", SEEN)[0], apply("b", SEEN)[0]), (201, 201, 200, 200))
 tls("a", "allowed.example")
 until(lambda: every("tenant/a/conn")[-1]["event"] == "end")
@@ -228,10 +255,13 @@ v = every("tenant/a/conn")
 c("numbers", [r["seq"] for r in v], list(range(1, len(v) + 1)))
 c("after the restart", [r["event"] for r in v[conn_n:]], ["start", "allow", "end"])
 c("damaged", page("tenant/a/conn", limit=1000)[1]["damaged"], 0)
-c("b goes on", [r["event"] for r in every("tenant/b/dns")], ["start"] * 3)
+c("a goes on", source("a"), a_source)
+c("b, deleted before, begins anew", (source("b") != b_source, [r["event"] for r in every("tenant/b/dns")]), (True, ["start"]))
+c("the earlier b", [r["event"] for r in every(b_source + "/dns")], ["start"] * 2)
+c("where a went, not again", len(seen("a", "allowed")), 3)
 got = [int(x.split()[0]) for x in cli("records", "tenant/a/dns")[1].splitlines()]
 c("cli, two pages", got, lambda g: g == list(range(1, len(g) + 1)) and len(g) > 1200)
-c.done("after kill -9 with half a line at the end of a's conn: %d records, numbered without a gap, none damaged; the streams of the deleted b go on when b is created again" % len(v))
+c.done("after kill -9 with half a line at the end of a's conn: %d records, numbered without a gap, none damaged; b, deleted before, has streams of its own when it is created again, and those of the earlier b are still there" % len(v))
 
 # --- readers that do not take their answers
 c = Checks("records.busy")
@@ -253,7 +283,7 @@ c.done("four callers that do not read their page: a fifth gets 503, an apply goe
 # --- a flood: only its own stream, and it says so
 c = Checks("records.flood")
 before = {k: v for k, v in streams().items()}
-others = {k: every(k) for k in before if k not in ("tenant/a/dns", "tenant/b/dns", "gateway/manage")}
+others = {k: every(k) for k in before if k not in ("tenant/a/dns", "tenant/a/first", "tenant/b/dns", "tenant/b/first", "gateway/manage")}
 t0 = time.time()
 fl = threading.Thread(target=flood, args=("a", 6000))
 fl.start()
@@ -264,7 +294,7 @@ while fl.is_alive():
     slow, asked = max(slow, time.time() - t1), asked + 1
 fl.join()
 c("b's time", slow, lambda x: x < 1)
-said = lambda v: sum(r.get("refused", 0) for r in v if r["event"] == "lost")
+said = lambda v: sum(r.get("stayed", 0) + r.get("passed", 0) for r in v if r["event"] == "lost")
 until(lambda: said(tail("tenant/a/dns")) == streams()["tenant/a/dns"]["lost"])
 s = streams()
 v = tail("tenant/a/dns")
@@ -276,25 +306,117 @@ c("together", floods + lost, lambda x: 5000 < x <= 6000)
 c("limit", s["tenant/a/dns"]["bytes"], lambda x: x <= s["tenant/a/dns"]["limit"] == 1 << 20)
 c("its old lines went", s["tenant/a/dns"]["oldest"], lambda x: n < x <= old_n)
 c("a's other streams and b's", {k: every(k)[:len(o)] for k, o in others.items()}, others)
-c("nothing lost elsewhere", [k for k, x in s.items() if x["lost"] and k != "tenant/a/dns"], [])
+c("nothing lost elsewhere", [k for k, x in s.items() if x["lost"] and k not in ("tenant/a/dns", "tenant/a/first")], [])
 bs = lambda: sum(r.get("name") == "allowed.example" for r in every("tenant/b/dns"))
 until(lambda: bs() == asked)
 c("b's questions", bs(), asked)
-c("status", (status()["state"], status()["records"]["lost"]), ("running", s["tenant/a/dns"]["lost"]))
+c("status", (status()["state"], status()["records"]["lost"]), ("running", s["tenant/a/dns"]["lost"] + s["tenant/a/first"]["lost"]))
 tls("a", "denied.example")
 c("a's conn goes on", until(lambda: every("tenant/a/conn")[-1].get("name") == "denied.example"), True)
 c.done("6000 questions in %.1f s: %d recorded, %d counted as lost in the stream itself; b's %d questions answered (longest %.2f s) and all recorded; a's old lines went to make room, no other stream lost anything" % (time.time() - t0, floods, lost, asked, slow))
 
-gw.terminate()
+# --- what left the gateway is recorded, whatever became of it
+c = Checks("records.left")
+apply("a", "allow_domains: [allowed.example, '*.wild.example', range.example]")
+fl = threading.Thread(target=flood, args=("a", 6000))
+fl.start()
+time.sleep(0.4)
+flood("a", 39, "secret%d.wild.example", 0.1)
+fl.join()
+saw = lambda n: open(OUT + "/servers.log").read().count("dns name=" + n)
+sec = lambda: [r for r in tail("tenant/a/dns") if r.get("name", "").startswith("secret")]
+until(lambda: len(sec()) >= 39)
+c("asked upstream, and recorded", (saw("secret"), len(sec())), (39, 39))
+c("as", {pick(r, "rcode", "forwarded") for r in sec()}, {(3, True)})
+until(lambda: said(tail("tenant/a/dns")) == streams()["tenant/a/dns"]["lost"])
+c("lost of what passed", sum(r.get("passed", 0) for r in tail("tenant/a/dns") if r["event"] == "lost"), 0)
+n0 = every("tenant/a/conn")[-1]["seq"]
+tls("a", "range.example")
+tls("a", "gone.wild.example")
+got = until(lambda: (lambda v: v if len(v) >= 2 else None)(page("tenant/a/conn", after=n0)[1]["records"]), 15) or []
+got.sort(key=lambda r: r["name"])
+c("connections", [pick(r, "event", "kind", "name", "to") for r in got],
+  [("fail", "tls", "gone.wild.example", None), ("fail", "tls", "range.example", "203.0.113.10:443")])
+c("why", [r["reason"] for r in got], lambda w: "does not resolve" in w[0] and w[1].startswith("connect 203.0.113.10:443: "))
+c.done("39 questions for made-up names under a wildcard, answered NXDOMAIN, among 6000 refused ones: all 39 recorded; a connection that is never answered and one whose name has no address are recorded with their name")
+
+# --- where a tenant went, once each: refusals do not use it up, and what is over says which rule
+c = Checks("records.first")
+dns("a", "y.wild.example")
+s = streams()["tenant/a/first"]
+c("refused, up to the limit", (len(seen("a", "refused")), s["lost"]), lambda x: x[0] == 2048 and x[1] >= 6000 - 2048)
+c("allowed after that", until(lambda: seen("a", "allowed")[-1]["name"] == "y.wild.example"), True)
+long = "w%05d." + ".".join(["b" * 60] * 3) + ".wild.example"
+flood("a", 5000, long, 0.02)
+over = lambda: [r for r in every("tenant/a/first") if r["event"] == "over" and r["of"] == "allowed"]
+until(over)
+re = seen("a", "refused")
+al = seen("a", "allowed")
+c("allowed, up to the limit", (len(al), al[0]["name"]), (4096, "allowed.example"))
+ru = [r for r in every("tenant/a/first") if r["event"] == "rule" and r["rule"] == "*.wild.example"]
+sent = saw("w0")
+c("the rule, how much and how many", pick(ru[-1], "rule", "questions", "sent", "unlisted_names"),
+  lambda x: 2000 < x[1] <= sent + 60 and x[2] >= 200 * 2000 and x[3] > (sent - 4096) / 6)
+c("few", len(ru), lambda x: x < 25)
+size = streams()["tenant/a/first"]
+c("its room", size["bytes"], lambda x: x <= size["limit"] == 4 << 20)
+c("each once", len({pick(r, "verdict", "kind", "name", "address", "port") for r in al}), 4096)
+gone = source("a")
+delete("a")
+create("a")
+apply("a", SEEN)
+dns("a", "allowed.example")
+c("a new a", until(lambda: [r["name"] for r in seen("a", "allowed")] == ["allowed.example"]), True)
+old_first = page(gone + "/first", limit=1)[1]
+c("the earlier one", (old_first["records"][0]["name"], old_first["deleted"], old_first["newest"] >= size["newest"]), ("allowed.example", True, True))
+c.done("after 12000 refused names %d are listed and allowed ones still are; of %d made-up names under *.wild.example 4096 lines are kept, then its sums: %d questions, %d bytes, about %d names not listed; a deleted and created again begins its own, the earlier one stays"
+       % (len(re), sent, ru[-1]["questions"], ru[-1]["sent"], ru[-1]["unlisted_names"]))
+
+# --- the service stops with a connection open
 c = Checks("records.stop")
+A = DIR + "/" + source("a")
+x = subprocess.Popen(["ip", "netns", "exec", "zone-a", "python3", "-c", """import socket,ssl,time
+c=ssl.create_default_context(); c.check_hostname=False; c.verify_mode=ssl.CERT_NONE
+s=c.wrap_socket(socket.create_connection(("%s",443)),server_hostname="allowed.example"); s.recv(100)
+s.sendall(b"x"*99999+b"\\n"); s.recv(1); print("open",flush=True); time.sleep(60)""" % GOOD], stdout=subprocess.PIPE)
+x.stdout.readline()
+t1 = time.time()
+gw.terminate()
 c("exit", gw.wait(), 0)
-last = open(sorted(glob.glob(DIR + "/gateway/manage/*"))[-1]).read().splitlines()[-1]
-c("last record", json.loads(last)["event"], "service stopping")
-c.done("the stop of the service is its last record")
+c("in time", time.time() - t1, lambda t: t < 4)
+x.kill()
+lines = lambda d: [json.loads(l) for f in sorted(glob.glob(d + "/*.jsonl")) for l in open(f).read().splitlines()]
+v = lines(A + "/conn")[-2:]
+c("the connection", [pick(r, "event", "name", "to") for r in v], [("allow", "allowed.example", GOOD + ":443"), ("end", "allowed.example", GOOD + ":443")])
+c("its bytes and end", (v[-1].get("up"), v[-1].get("reason")), lambda r: (r[0] or 0) > 99999 and r[1] == "the tenant was stopped")
+c("last record", pick(lines(DIR + "/gateway/manage")[-1], "event", "still_open"), ("service stopping", 0))
+c.done("a TLS connection open when the service is stopped: its end is recorded with %d bytes sent; the last record is the stop of the service, with nothing left open" % (v[-1].get("up") or 0))
+
+# --- the tenants' records cannot be listed when the service starts
+c = Checks("records.unreadable")
+os.rename(DIR + "/tenant", DIR + "/aside")
+os.symlink("tenant", DIR + "/tenant")
+log0 = len(open(LOG).read())
+new = lambda t: until(lambda: t in open(LOG).read()[log0:])
+gw = start()
+c("status", (lambda r: (r["state"], DIR + "/tenant: " in str(r["records"]["error"])))(status()), ("degraded", True))
+c("the log", new("records failing: "), True)
+c("a", (create("a")[0], apply("a", SEEN)[0], dns("a", "allowed.example")), (201, 200, YES))
+time.sleep(1.5)
+os.symlink("aside", DIR + "/link")
+os.rename(DIR + "/link", DIR + "/tenant")
+c("found", until(lambda: status()["state"] == "running"), True)
+c("the log again", new("records work again; lost meanwhile: 0"), True)
+c("a's new source", (source("a") != A[len(DIR) + 1:], until(lambda: [r["event"] for r in every("tenant/a/dns")] == ["start", "query"])), (True, True))
+c("the earlier ones", ([r["seq"] for r in every(A[len(DIR) + 1:] + "/conn")] == [r["seq"] for r in lines(A + "/conn")], len(every(gone + "/first")) >= 4096), (True, True))
+c.done("reported in the status and the log at once; what a did meanwhile is written when the disk is back, to a source of its own; the earlier records are there and no number is used twice")
+gw.terminate()
+gw.wait()
 
 # --- a full disk
 c = Checks("records.disk-full")
 SMALL = "/mnt/small"
+log0 = len(open(LOG).read())
 os.makedirs(SMALL, exist_ok=True)
 subprocess.run(["mount", "-t", "tmpfs", "-o", "size=512k,mode=700", "tmpfs", SMALL], check=True)
 config("managed", "records: {dir: %s/records}\n" % SMALL)
@@ -314,6 +436,7 @@ line = cli("status")[1]
 c("cli status", line, lambda l: l.startswith("degraded ") and "records failing (" in l)
 c("allowed passes", (dns("a", "allowed.example"), tls("a", "allowed.example")), lambda g: g[0] == YES and passes(g[1]))
 c("denied does not", (dns("a", "denied.example"), tls("a", "denied.example")), lambda g: g[0] == NX and refused(g[1]))
+c("the log", until(lambda: "records failing: " in open(LOG).read()[log0:]), True)
 t1 = time.time()
 c("tenants", (create("b")[0], apply("b", SEEN)[0], dns("b", "allowed.example"), stop("b")[0], delete("b")[0]), (201, 200, YES, 200, 200))
 c("at once", time.time() - t1, lambda x: x < 3)
@@ -323,9 +446,10 @@ os.remove(SMALL + "/fill")
 good = until(lambda: status() if status()["records"]["state"] == "ok" else None) or status()
 c("room again", (good["state"], good["records"]["error"]), ("running", None))
 until(lambda: said(every("tenant/a/dns")) == streams()["tenant/a/dns"]["lost"])
+c("the log again", until(lambda: "records work again; lost meanwhile: " in open(LOG).read()[log0:]), True)
 v = every("tenant/a/dns")
 c("whole lines", ([r["seq"] for r in v], page("tenant/a/dns", limit=1000)[1]["damaged"]), (list(range(1, len(v) + 1)), 0))
-c("said", sum(r.get("refused", 0) for r in v if r["event"] == "lost"), streams()["tenant/a/dns"]["lost"])
+c("said", said(v), streams()["tenant/a/dns"]["lost"])
 ev = [pick(r, "event", "tenant") for r in every("gateway/manage")]
 c("what was done meanwhile", ev[-4:], [("create", "b"), ("rules", "b"), ("stop", "b"), ("delete", "b")])
 c.done("the disk of the records full: status '%s'; allowed names pass, others do not, a tenant is created, given rules, stopped and deleted; with room again the waiting records are written, the missing ones counted (%d)" % (line.strip()[:120], good["records"]["lost"]))

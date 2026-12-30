@@ -1,7 +1,7 @@
 //! The files of one stream.
 
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,57 @@ pub fn open(dir: &Path, first: u64, new: bool) -> io::Result<File> {
         .create_new(new)
         .mode(0o600)
         .open(path(dir, first))
+}
+
+/// Adds `buf` at the end, on the disk itself if `sync`. What a failure leaves of it is still there.
+pub fn append(f: &mut File, buf: &[u8], sync: bool) -> io::Result<()> {
+    #[cfg(test)]
+    faults::before_append(f, buf)?;
+    f.write_all(buf)?;
+    if sync {
+        #[cfg(test)]
+        faults::synced(f);
+        f.sync_data()?;
+    }
+    Ok(())
+}
+
+/// A disk that fails when a test says so, and what was synced. By file: tests run side by side.
+#[cfg(test)]
+pub mod faults {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+
+    /// Files that take so many bytes of the next write and then fail, until they are taken out
+    pub static FULL: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
+    static SYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub fn before_append(f: &mut File, buf: &[u8]) -> io::Result<()> {
+        let ino = f.metadata()?.ino();
+        let part = FULL
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&ino).copied());
+        if let Some(n) = part {
+            f.write_all(&buf[..n.min(buf.len())])?;
+            return Err(ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+
+    pub fn synced(f: &File) {
+        use std::os::fd::AsRawFd;
+        let p = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()));
+        SYNCED.lock().unwrap().push(p.unwrap());
+    }
+
+    pub fn times_synced(p: &Path) -> usize {
+        SYNCED.lock().unwrap().iter().filter(|s| *s == p).count()
+    }
 }
 
 /// The record of a line of `s`, if it is one: an object with a number not below `from`, and not

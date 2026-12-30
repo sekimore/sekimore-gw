@@ -160,7 +160,11 @@ fn stream_lines(v: &Value) -> String {
                 None => l.push_str(" empty"),
             }
             if r["live"] == false {
-                l.push_str(", tenant deleted");
+                l.push_str(match r["deleted"] == true {
+                    true => ", tenant deleted",
+                    // after a restart, until it is created again
+                    false => ", no tenant",
+                });
             }
             if r["lost"].as_u64().is_some_and(|n| n > 0) {
                 l.push_str(&format!(", {} lost", r["lost"]));
@@ -180,18 +184,23 @@ fn records(o: &Opts, stream: &str) -> i32 {
         eprintln!("sekimore-gw: {e}");
         1
     };
-    let ok = |b: u8| b.is_ascii_alphanumeric() || b"/-_".contains(&b);
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"/-_.".contains(&b);
     if !stream.bytes().all(ok) {
         return fail("not the name of a stream".into());
     }
-    let page = |after: u64, limit: u64| {
+    let page = |stream: &str, after: u64, limit: u64| {
         let path = format!("/v1/records/{stream}?after={after}&limit={limit}");
         request(&o.socket, &path)
     };
+    // `tenant/a` can become another one between two pages
+    let mut stream = stream.to_string();
     let mut after = 0;
     if let Some(n) = o.last {
-        match page(0, 1) {
-            Ok(v) => after = v["newest"].as_u64().unwrap_or(0).saturating_sub(n),
+        match page(&stream, 0, 1) {
+            Ok(v) => {
+                after = v["newest"].as_u64().unwrap_or(0).saturating_sub(n);
+                stream = format!("{}/{}", s(&v["source"]), s(&v["stream"]));
+            }
             Err(e) => return fail(e),
         }
     }
@@ -199,10 +208,11 @@ fn records(o: &Opts, stream: &str) -> i32 {
     let mut out = std::io::stdout().lock();
     let (mut read_to, mut damaged) = (None, 0);
     let last = loop {
-        let mut v = match page(after, 1000) {
+        let mut v = match page(&stream, after, 1000) {
             Ok(v) => v,
             Err(e) => return fail(e),
         };
+        stream = format!("{}/{}", s(&v["source"]), s(&v["stream"]));
         let rows = match v["records"].take() {
             Value::Array(a) => a,
             _ => Vec::new(),
@@ -376,11 +386,12 @@ mod tests {
     fn streams_in_a_list() {
         let v = json!({"streams": [
             {"source": "gateway", "stream": "manage", "live": true, "oldest": 3, "newest": 9, "bytes": 77, "lost": 0},
-            {"source": "tenant/a", "stream": "dns", "live": false, "oldest": null, "newest": null, "bytes": 0,
+            {"source": "tenant/a.1f", "stream": "conn", "live": false, "deleted": false, "oldest": 1, "newest": 2, "bytes": 9, "lost": 0},
+            {"source": "tenant/a.1e", "stream": "dns", "live": false, "deleted": true, "oldest": null, "newest": null, "bytes": 0,
              "lost": 4, "error": "full"}]});
         assert_eq!(
             stream_lines(&v),
-            "gateway/manage 3-9 77 bytes\ntenant/a/dns empty, tenant deleted, 4 lost, failing (full)"
+            "gateway/manage 3-9 77 bytes\ntenant/a.1f/conn 1-2 9 bytes, no tenant\ntenant/a.1e/dns empty, tenant deleted, 4 lost, failing (full)"
         );
     }
 

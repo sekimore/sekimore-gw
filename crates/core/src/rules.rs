@@ -61,6 +61,20 @@ impl RuleSet {
             })
     }
 
+    /// The entry that allows `name` (normalized) for DNS: the narrowest of the last layer that
+    /// adds it, or a `host:port`.
+    pub fn rule_for(&self, name: &str) -> Option<String> {
+        if self.allows_name(name) {
+            let of = |l: &Layer| {
+                let all = l.add.patterns().iter().filter(|p| p.matches(name));
+                all.max_by_key(|p| p.base().len()).map(|p| p.to_string())
+            };
+            return self.layers.iter().rev().find_map(of);
+        }
+        let tcp = self.tcp.iter().find(|(h, _)| h == name);
+        tcp.map(|(h, p)| format!("{h}:{p}"))
+    }
+
     /// The `(name, port)` pairs in effect.
     pub fn tcp(&self) -> &[(String, u16)] {
         &self.tcp
@@ -134,6 +148,35 @@ mod tests {
         };
         let r = RuleSet::new(vec![base, diff, own], AllowList::default());
         assert!(!r.allows_name("api.example.com") && r.allows_name("www.example.com"));
+    }
+
+    #[test]
+    fn the_entry_that_allows_a_name() {
+        let base = Layer {
+            add: l(&[".example.com", ".b.example.com", "x.example"]),
+            add_tcp: tcp("git.example"),
+            ..Layer::default()
+        };
+        let own = Layer {
+            add: l(&["*.example.com"]),
+            ..Layer::default()
+        };
+        let r = RuleSet::new(vec![base.clone()], AllowList::default());
+        for (name, want) in [
+            ("a.b.example.com", Some(".b.example.com")),
+            ("a.example.com", Some(".example.com")),
+            ("x.example", Some("x.example")),
+            ("git.example", Some("git.example:22")),
+            ("other.example", None),
+        ] {
+            assert_eq!(r.rule_for(name).as_deref(), want);
+        }
+        let r = RuleSet::new(vec![base, own], AllowList::default());
+        assert_eq!(
+            r.rule_for("a.b.example.com").as_deref(),
+            Some("*.example.com")
+        );
+        assert_eq!(r.rule_for("example.com").as_deref(), Some(".example.com"));
     }
 
     #[test]

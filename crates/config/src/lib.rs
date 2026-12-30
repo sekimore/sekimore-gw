@@ -12,7 +12,7 @@
 //!   socket: /run/sekimore-gw/api.sock   # optional
 //! records:                         # optional: what each tenant did, on disk
 //!   dir: /var/lib/sekimore-gw/records
-//!   stream_mib: 8                  # at most, for each stream of a tenant
+//!   stream_mib: 64                 # at most, for each stream of a tenant
 //!   total_mib: 512                 # at most, for all
 //! deny: [203.0.113.7]             # optional; added to the built-in refused ranges
 //! tenants:
@@ -385,7 +385,7 @@ fn records(r: RawRecords) -> Result<Records, ConfigError> {
             RECORDS_TOTAL_MIB.end()
         )));
     }
-    let stream_mib = r.stream_mib.unwrap_or(8);
+    let stream_mib = r.stream_mib.unwrap_or((total_mib / 8).min(64));
     if !(1..=total_mib / 8).contains(&stream_mib) {
         return Err(ConfigError(format!(
             "records.stream_mib: 1 to an eighth of total_mib ({})",
@@ -665,7 +665,7 @@ tenants:
         let r = |t: &str| parse(&format!("mode: managed\n{t}")).map(|c| c.records);
         let d = r("").unwrap();
         assert_eq!(d.dir, PathBuf::from(DEFAULT_RECORDS_DIR));
-        assert_eq!((d.stream_mib, d.total_mib), (8, 512));
+        assert_eq!((d.stream_mib, d.total_mib), (64, 512));
         assert_eq!(r("records: {}").unwrap(), d);
         let c = r("records: {dir: /data/r, stream_mib: 16, total_mib: 128}").unwrap();
         assert_eq!(
@@ -685,7 +685,7 @@ tenants:
             assert!(r(&format!("records: {bad}")).is_err(), "{bad}");
         }
         // the default for a stream fits the smallest total
-        assert!(r("records: {total_mib: 64}").is_ok());
+        assert_eq!(r("records: {total_mib: 64}").unwrap().stream_mib, 8);
     }
 
     #[test]

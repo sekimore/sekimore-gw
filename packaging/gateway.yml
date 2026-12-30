@@ -14,7 +14,7 @@ mode: standalone
 # the tenants, kept on disk; the oldest goes first. Changes take effect on the next start.
 # records:
 #   dir: /var/lib/sekimore-gw/records
-#   stream_mib: 8     # at most, for each of a tenant's three streams
+#   stream_mib: 64    # at most, for each of a tenant's streams; an eighth of total_mib or less
 #   total_mib: 512    # at most, for all; 64 or more
 
 # Addresses no tenant may reach, besides the built-in private, loopback, link-local and other

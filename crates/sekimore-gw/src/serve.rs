@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::log::{error, info, warning};
 use crate::manage::Refused;
-use crate::record::{self, Streams};
+use crate::record;
 use crate::tenant::{Runtime, Shared, TenantRules};
 
 /// Which making of a tenant this is: a new one each time it is created or started again, never
@@ -27,6 +27,8 @@ pub type Instance = Option<Arc<str>>;
 
 /// For the last records to be written when the service stops.
 const FINISH: Duration = Duration::from_secs(3);
+/// Before that, for the connections and questions of all tenants to end.
+const HALT_ALL: Duration = Duration::from_millis(1500);
 
 /// A tenant's listeners.
 pub type Tasks = Vec<JoinHandle<()>>;
@@ -157,6 +159,7 @@ pub fn run(config_path: PathBuf) -> i32 {
             || json!({"version": crate::VERSION, "mode": state.mode.to_string()}),
         );
         tokio::spawn(record::watch_guards(state.clone()));
+        tokio::spawn(record::watch_disk(state.clone()));
         let api = match crate::api::listen(&config.api_socket) {
             Ok(l) => l,
             Err(e) => {
@@ -205,12 +208,20 @@ pub fn run(config_path: PathBuf) -> i32 {
         notify("STOPPING=1");
         // the namespaces and guards stay; the next start adopts them
         info!("stopping");
+        // each connection has an end to record
+        let open = halt_all(&state).await;
         let r = state.records.clone();
-        r.manage()
-            .push(Kind::Done, "service stopping", || json!({}));
-        let done = tokio::task::spawn_blocking(move || r.finish(FINISH)).await;
-        if !matches!(done, Ok(true)) {
-            warning!("the last records were not written");
+        r.manage().push(
+            Kind::Done,
+            "service stopping",
+            || json!({"still_open": open}),
+        );
+        let _ = tokio::task::spawn_blocking(move || r.finish(FINISH)).await;
+        let left = state.records.waiting();
+        if left > 0 || open > 0 {
+            warning!(
+                "stopped with {left} records not written, and {open} connections and questions whose end is not recorded"
+            );
         }
         0
     })
@@ -283,7 +294,7 @@ pub async fn bring_up(
     instance: Instance,
 ) -> std::io::Result<Arc<Runtime>> {
     let (name, wire) = (t.name.clone(), t.clone());
-    let streams = Streams::of(&state.records, &name);
+    let streams = state.records.tenant(&name);
     // setting up the guard sets its counters back
     if state.lock_guards_known().insert(name.clone()) {
         if let Some(left) = record::counters(t.netns()).await {
@@ -293,7 +304,7 @@ pub async fn bring_up(
     let outcome = tokio::task::spawn_blocking(move || netns::bring_up(&wire))
         .await
         .map_err(std::io::Error::other)??;
-    streams.start(instance.as_deref());
+    record::start(&streams, instance.as_deref());
     let rt = Runtime::new(t.clone(), instance, state.shared.clone(), streams);
     let tasks = rt.start()?;
     info!(
@@ -348,6 +359,29 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
         state.lock_tenants().insert(name, st);
     }
     failed
+}
+
+/// Halts every tenant, as the service stops. Returns how many connections and questions were
+/// still there when the time was up.
+async fn halt_all(state: &Arc<State>) -> usize {
+    let up: Vec<_> = state
+        .lock_tenants()
+        .iter()
+        .filter_map(|(n, t)| match t {
+            TenantState::Up(rt) => Some((n.clone(), rt.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut halts = tokio::task::JoinSet::new();
+    for (name, _) in &up {
+        let (state, name) = (state.clone(), name.clone());
+        halts.spawn(async move { halt(&state, &name).await });
+    }
+    let all = async { while halts.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(HALT_ALL, all).await;
+    // one that waits for the slots holds some of them
+    halts.shutdown().await;
+    up.iter().map(|(_, rt)| rt.open()).sum()
 }
 
 /// Nothing of the tenant passes any more: its rules are gone, its listeners and connections

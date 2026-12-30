@@ -16,7 +16,8 @@ use sekimore_gw_dns::wire::{self, Upstream};
 use sekimore_gw_egress::judge::{self, Kind, Rules, Verdict};
 use sekimore_gw_egress::{Peek, host, sni};
 use sekimore_gw_net::sock::{self, Listeners};
-use sekimore_gw_records::Kind::{Done, Refused};
+use sekimore_gw_records::Kind::Refused;
+use sekimore_gw_records::Tenant as Streams;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -25,7 +26,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout};
 
 use crate::log::{info, warning};
-use crate::record::{self, Conn, Streams};
+use crate::record::{self, Conn, Question};
 use crate::serve::Instance;
 
 /// Per tenant, so one tenant's flood does not hold up another's.
@@ -187,7 +188,7 @@ impl Runtime {
 
     fn conn(&self) -> Conn {
         let n = self.conns.fetch_add(1, Ordering::Relaxed);
-        Conn::new(self.records.conn.clone(), n)
+        Conn::new(self.records.clone(), n)
     }
 
     fn no_dns_slot(&self) {
@@ -198,23 +199,10 @@ impl Runtime {
         );
     }
 
-    fn query(&self, name: &str, qtype: u16, rcode: u16, answers: &[String], why: &str) {
-        let kind = if rcode == wire::NOERROR {
-            Done
-        } else {
-            Refused
-        };
-        self.records.dns.push(kind, "query", || {
-            json!({
-                "name": record::text(name),
-                "type": qtype,
-                "rcode": rcode,
-                // some names have hundreds
-                "answers": answers.iter().take(16).collect::<Vec<_>>(),
-                "answer_count": answers.len(),
-                "reason": why,
-            })
-        });
+    /// Questions and connections under way.
+    pub fn open(&self) -> usize {
+        (MAX_DNS_INFLIGHT - self.dns_slots.available_permits())
+            + (MAX_CONNECTIONS - self.conn_slots.available_permits())
     }
 
     pub fn in_force(&self) -> InForce {
@@ -301,7 +289,7 @@ impl Runtime {
 
     /// The A records of an allowed name, from the cache or the upstream, refused addresses
     /// already dropped. The TTL is what is left of the cached one.
-    async fn resolve(&self, name: &str) -> Option<Upstream> {
+    async fn resolve(&self, name: &str, q: &mut Question) -> Option<Upstream> {
         let now = Instant::now();
         if let Some((ips, left)) = self.cache().get(name, now) {
             return Some(Upstream::Addresses(
@@ -309,6 +297,7 @@ impl Runtime {
             ));
         }
         let resolver = read(&self.shared.resolver);
+        q.asking();
         let u = resolver.resolve(name).await?;
         if let Upstream::Addresses(all) = &u {
             let filter = self.filter();
@@ -366,11 +355,20 @@ impl Runtime {
                     rcode,
                     why
                 ));
-                self.query(&name, req.question.qtype, rcode, &[], why);
+                record::not_forwarded(
+                    &self.records,
+                    &name,
+                    req.question.qtype,
+                    rcode,
+                    rcode != wire::NOERROR,
+                    why,
+                );
                 Some(wire::reply(&req, rcode, &[]))
             }
             Plan::Resolve(req, name) => {
-                let up = self.resolve(&name).await;
+                let rule = rules.set.rule_for(&name);
+                let mut q = Question::new(self.records.clone(), &name, rule);
+                let up = self.resolve(&name, &mut q).await;
                 // the rules may have changed while the upstream was asked
                 let rules = self.rules();
                 let (reply, ips, why) = if rules.set.resolves(&name) {
@@ -390,7 +388,7 @@ impl Runtime {
                 }
                 let shown: Vec<String> = ips.iter().map(|i| i.to_string()).collect();
                 let rcode = reply.get(3).map_or(0, |b| b & 0x0F);
-                self.query(&name, wire::TYPE_A, rcode.into(), &shown, why);
+                q.answered(rcode.into(), &shown, why);
                 self.dns_log(format_args!(
                     "dns tenant={} from={} name={:?} type=1 rcode={} answers={} {}",
                     self.cfg.name,
@@ -483,7 +481,7 @@ impl Runtime {
                 if let Ok(orig) = sock::original_dst(&s) {
                     rec.to(orig);
                 }
-                rec.deny("too many connections");
+                rec.no_room();
                 continue;
             };
             let me = self.clone();
@@ -555,6 +553,11 @@ impl Runtime {
             }
             Verdict::Connect { name, port, prefer } => (name, port, prefer),
         };
+        let rule = if kind == Kind::NamedTcp {
+            Some(format!("{name}:{port}"))
+        } else {
+            rules.set.rule_for(&name)
+        };
         // plain HTTP: one request per connection (see egress::host)
         let (first, client_limit) = if kind == Kind::Http {
             match host::request(&buf) {
@@ -572,12 +575,20 @@ impl Runtime {
         } else {
             (std::mem::take(&mut buf), None)
         };
-        let addrs = match self.resolve(&name).await {
+        rec.allowed(&name, rule.clone());
+        let fail = |rec: &mut Conn, why: &str| {
+            log_deny(why);
+            rec.fail(why)
+        };
+        let mut q = Question::new(self.records.clone(), &name, rule);
+        let resolved = self.resolve(&name, &mut q).await;
+        q.of_connection();
+        let addrs = match resolved {
             Some(Upstream::Addresses(a)) => a.into_iter().map(|(ip, _)| ip).collect::<Vec<_>>(),
             _ => vec![],
         };
         let Some(ip) = judge::pick(&addrs, prefer, &self.filter()) else {
-            return deny(
+            return fail(
                 &mut rec,
                 &format!("{name} does not resolve to an address that may be reached"),
             );
@@ -590,20 +601,21 @@ impl Runtime {
                 || self.shared.filter.borrow().is_denied(ip)
         };
         if no_longer() {
-            return deny(&mut rec, &format!("{name} is no longer allowed"));
+            return fail(&mut rec, &format!("{name} is no longer allowed"));
         }
+        rec.connecting(to);
         let mut up = match timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
             Ok(Ok(u)) => u,
-            Ok(Err(e)) => return deny(&mut rec, &format!("connect {to}: {e}")),
-            Err(_) => return deny(&mut rec, &format!("connect {to}: timed out")),
+            Ok(Err(e)) => return fail(&mut rec, &format!("connect {to}: {e}")),
+            Err(_) => return fail(&mut rec, &format!("connect {to}: timed out")),
         };
         if no_longer() {
-            return deny(&mut rec, &format!("{name} is no longer allowed"));
+            return fail(&mut rec, &format!("{name} is no longer allowed"));
         }
-        rec.allow(&name, to);
+        rec.passes();
         if up.write_all(&first).await.is_err() {
             log_deny(&format!("write to {to} failed"));
-            return rec.end(None, None, "upstream write failed");
+            return rec.end(None, "upstream write failed");
         }
         info!(
             "conn tenant={} orig={} allow name={} to={}",
@@ -620,9 +632,13 @@ impl Runtime {
                     break;
                 }
             }
+            match *self.rules.borrow() {
+                InForce::Stopped => "the tenant was stopped",
+                _ => "no longer allowed",
+            }
         };
         let (a, b, end) = pump(&mut s, &mut up, client_limit, IDLE_TIMEOUT, closed).await;
-        rec.end(Some(a + first.len() as u64), Some(b), end);
+        rec.end(Some((a + first.len() as u64, b)), end);
         info!(
             "conn tenant={} orig={} done name={} to={} up={} down={} secs={:.1} end={}",
             self.cfg.name,
@@ -638,7 +654,7 @@ impl Runtime {
 }
 
 /// Copies both ways until both sides are done, no byte moved for `idle`, or `closed` is done (it
-/// is no longer allowed), which ends it at once, also in the middle of a write the other
+/// is no longer allowed, and why), which ends it at once, also in the middle of a write the other
 /// side does not take. `client_limit` (plain HTTP): forward at most this many more client bytes;
 /// what the client sends after that is read and dropped, and once the response is complete the
 /// connection ends. Returns the bytes up, down and why it ended.
@@ -647,12 +663,12 @@ async fn pump(
     upstream: &mut TcpStream,
     client_limit: Option<u64>,
     idle: Duration,
-    closed: impl Future<Output = ()>,
+    closed: impl Future<Output = &'static str>,
 ) -> (u64, u64, &'static str) {
     let (up, down) = (AtomicU64::new(0), AtomicU64::new(0));
     let end = tokio::select! {
         biased;
-        _ = closed => "no longer allowed",
+        why = closed => why,
         end = copy(client, upstream, client_limit, idle, &up, &down) => end,
     };
     (up.into_inner(), down.into_inner(), end)
@@ -834,8 +850,12 @@ mod tests {
     }
 
     /// Done when the rules no longer allow it, as in `egress`.
-    async fn until(rx: &mut watch::Receiver<InForce>, still: impl Fn(&InForce) -> bool) {
+    async fn until(
+        rx: &mut watch::Receiver<InForce>,
+        still: impl Fn(&InForce) -> bool,
+    ) -> &'static str {
         let _ = rx.wait_for(|r| !still(r)).await;
+        "no longer allowed"
     }
 
     fn allows_pypi(r: &InForce) -> bool {

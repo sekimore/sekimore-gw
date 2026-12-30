@@ -3,21 +3,24 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-/// What refusals are kept to is less than what the rest has: a flood of refused attempts does not
-/// take the place of the record of one that passed.
+/// What stays in the gateway is kept to less than the rest: a flood of refused attempts does not
+/// take the place of the record of something that went out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Something passed, or was done
+    /// Something left the gateway, whatever became of it, or was done
     Done,
+    /// The gateway refused it or answered it itself: nothing went out
     Refused,
 }
+
+const UNIT: usize = 256;
 
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_BYTES_REFUSED: usize = MAX_BYTES / 2;
 
-/// So many at once, then so many a second. This bounds what a tenant makes the disk do, and how
-/// soon a flood reaches the oldest records of its own stream: at some 250 bytes a record, 8 MiB
-/// take refusals alone half an hour, and the rest five minutes.
+/// So many at once, then so many a second, each of up to `UNIT` bytes; a longer record counts for
+/// several. This bounds what a tenant makes the disk do, and how soon a flood reaches the oldest
+/// records of its own stream: together 30 KB a second, whatever is in the records.
 const DONE: (f64, f64) = (2000.0, 100.0);
 const REFUSED: (f64, f64) = (1000.0, 20.0);
 
@@ -39,15 +42,11 @@ impl Rate {
         }
     }
 
-    fn take(&mut self, now: Instant) -> bool {
+    fn ready(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.at).as_secs_f64();
         self.at = now;
         self.tokens = (self.tokens + dt * self.per_sec).min(self.burst);
-        let ok = self.tokens >= 1.0;
-        if ok {
-            self.tokens -= 1.0;
-        }
-        ok
+        self.tokens >= 1.0
     }
 }
 
@@ -120,8 +119,9 @@ impl Queue {
             Kind::Done => (&mut self.done, MAX_BYTES),
             Kind::Refused => (&mut self.refused, MAX_BYTES_REFUSED),
         };
-        if self.bytes < max && rate.take(now) {
+        if self.bytes < max && rate.ready(now) {
             let l = line();
+            rate.tokens -= l.len().div_ceil(UNIT).max(1) as f64;
             self.bytes += l.len();
             self.lines.push_back(l);
             return self.lines.len() == 1;
@@ -135,6 +135,24 @@ impl Queue {
             last_ms: at_ms,
         });
         false
+    }
+
+    #[cfg(test)]
+    pub fn unlimited(&mut self) {
+        let now = Instant::now();
+        (self.done, self.refused) = (Rate::new((1e12, 0.0), now), Rate::new((1e12, 0.0), now));
+    }
+
+    /// For what is bounded by its number.
+    pub fn push_sure(&mut self, line: Vec<u8>) -> bool {
+        self.bytes += line.len();
+        self.lines.push_back(line);
+        self.lines.len() == 1
+    }
+
+    /// Lines, and records counted as lost of which no line says so yet.
+    pub fn waiting(&self) -> u64 {
+        self.lines.len() as u64 + self.lost.count()
     }
 
     /// To be written. They keep their room until `settle`.
@@ -179,6 +197,7 @@ mod tests {
         assert_eq!(q.lines.len(), 1000);
         // over the rate and full are two ways to have no room
         let mut full = Queue::new(t0);
+        full.refused = Rate::new((1e9, 0.0), t0);
         for _ in 0..1000 {
             full.push(Kind::Refused, t0, 5, || vec![b'x'; 4000]);
         }
@@ -195,6 +214,18 @@ mod tests {
         // a second later there is room again
         q.push(Kind::Refused, t0 + Duration::from_secs(1), 7, Vec::new);
         assert_eq!((q.take_lost().count(), q.lost_in_all), (0, 4000));
+    }
+
+    #[test]
+    fn a_long_record_counts_for_several() {
+        for (len, n) in [(1, 1000), (256, 1000), (257, 500), (1140, 200)] {
+            let t0 = Instant::now();
+            let mut q = Queue::new(t0);
+            for _ in 0..2000 {
+                q.push(Kind::Refused, t0, 0, || vec![b'x'; len]);
+            }
+            assert_eq!(q.lines.len(), n, "{len}");
+        }
     }
 
     #[test]
@@ -230,6 +261,7 @@ mod tests {
         for i in 0..200 {
             let taken = q.take();
             let now = t0 + Duration::from_secs(i);
+            q.done = Rate::new((1e9, 0.0), now);
             for _ in 0..300 {
                 q.push(Kind::Done, now, 0, || vec![b'x'; 4000]);
             }
