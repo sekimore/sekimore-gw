@@ -45,8 +45,8 @@ const CHECK_PLACES: usize = CHECKS + 6;
 
 pub struct Manage {
     revision: AtomicU64,
-    reads: Semaphore,
-    checks: Semaphore,
+    reads: Readers,
+    checks: Readers,
     check_places: Arc<Semaphore>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -80,8 +80,8 @@ impl Default for Manage {
     fn default() -> Self {
         Manage {
             revision: AtomicU64::new(0),
-            reads: Semaphore::new(READS),
-            checks: Semaphore::new(CHECKS),
+            reads: Readers::new(READS),
+            checks: Readers::new(CHECKS),
             check_places: Arc::new(Semaphore::new(CHECK_PLACES)),
             locks: Mutex::default(),
         }
@@ -445,25 +445,53 @@ pub struct Outcome {
     pub own_section: bool,
 }
 
-/// Runs `work`, which reads documents, off the async workers once one of `slots` is free.
+type Work = Box<dyn FnOnce() + Send>;
+
+/// Threads that read documents, always the same few: the allocator keeps memory for each thread
+/// that ever read one, and the runtime takes another of its hundreds of threads each time.
+struct Readers(std::sync::mpsc::Sender<Work>);
+
+impl Readers {
+    fn new(threads: usize) -> Readers {
+        let (to, from) = std::sync::mpsc::channel::<Work>();
+        let from = Arc::new(Mutex::new(from));
+        for _ in 0..threads {
+            let from = from.clone();
+            // they end with the last sender
+            std::thread::spawn(move || {
+                loop {
+                    let next = from.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(work) = next else { return };
+                    // a panic costs this answer and not the thread
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                    // what one took is given back before the next is read
+                    #[cfg(target_env = "gnu")]
+                    // SAFETY: gives free memory back; may be called at any time from any thread.
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                }
+            });
+        }
+        Readers(to)
+    }
+}
+
+/// Runs `work`, which reads documents, off the async workers once one of `readers` is free.
 async fn reading<T: Send + 'static>(
-    slots: &Semaphore,
+    readers: &Readers,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Refused> {
-    let _slot = slots.acquire().await;
-    tokio::task::spawn_blocking(move || {
-        let done = work();
-        // a costly document takes 100 MB for a moment, which the allocator would keep for each
-        // thread that ever read one
-        #[cfg(target_env = "gnu")]
-        // SAFETY: gives free memory back; may be called at any time from any thread.
-        unsafe {
-            libc::malloc_trim(0);
+    let (tell, done) = tokio::sync::oneshot::channel();
+    let work: Work = Box::new(move || {
+        // nobody waits for it any more: it is not read
+        if !tell.is_closed() {
+            let _ = tell.send(work());
         }
-        done
-    })
-    .await
-    .or_else(|e| refuse(500, format!("reading the documents: {e}")))
+    });
+    let failed = "reading the documents failed";
+    readers.0.send(work).or_else(|_| refuse(500, failed))?;
+    done.await.or_else(|_| refuse(500, failed))
 }
 
 /// The key that signed the request for this tenant as it is here. Any other field, wire, instance
@@ -643,6 +671,27 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[tokio::test]
+    async fn a_reader_outlives_a_panic_and_skips_what_nobody_waits_for() {
+        let readers = Readers::new(1);
+        let e = reading(&readers, || -> u8 { panic!("a document") }).await;
+        assert_eq!(e.err().map(|e| e.0), Some(500));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let busy = reading(&readers, move || wait.recv().is_ok());
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = ran.clone();
+        let gone = async {
+            let one = reading(&readers, move || mark.store(true, Ordering::SeqCst));
+            // it is sent, and then given up
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), one).await;
+            go.send(()).unwrap();
+        };
+        let (first, ()) = tokio::join!(busy, gone);
+        assert!(first.is_ok_and(|f| f));
+        assert!(reading(&readers, || ()).await.is_ok());
+        assert!(!ran.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn a_check_takes_a_forge() {

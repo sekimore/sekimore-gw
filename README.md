@@ -310,9 +310,10 @@ git_signing: { key: "SHA256:..." }  # as `ssh-add -l` shows it
   Each first removes, then adds. The ceiling is judged last.
 - A document that does not read, or has a key the gateway cannot enforce, changes nothing.
   `caller_keys` names the top-level keys the caller reads itself.
-- A document has at most 256 KiB, 2000 entries and 250 of `[` and `{`, also counted in comments
+- A document has at most 256 KiB, 2000 entries, 20,000 signs that can divide values (`,`, and `-`,
+  `?` or `:` before a space or the end of a line) and 250 of `[` and `{`, also counted in comments
   and quotes; YAML anchors, aliases and directives are refused. The costliest document found within
-  that takes about 0.2 s and 100 MB to read. `gateway.yml` has the same limits, with 1 MiB and
+  that takes about 0.02 s and 12 MiB to read. `gateway.yml` has the same limits, with 1 MiB and
   1000 brackets.
 - Rules replace the ones before them at once. Open connections the new rules still allow stay;
   the others are closed.

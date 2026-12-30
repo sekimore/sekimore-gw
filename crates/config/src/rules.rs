@@ -640,7 +640,7 @@ forges:
         let read = |b: &[u8]| Project::read(b, &own).unwrap_err().0;
         assert_eq!(read(b"allow_domains: [\xff]\n"), "not UTF-8");
         assert!(!read(b"allow_domains: [\"a\x00b\"]\n").is_empty());
-        let deep = "- ".repeat(MAX_RULES_BYTES / 2 - 10);
+        let deep = "- ".repeat(9_000);
         assert!(read(format!("ports:\n {deep}").as_bytes()).contains("recursion"));
         assert!(read(format!("ports: {}", "[".repeat(251)).as_bytes()).contains("250"));
         assert!(read(b"ports: [&a [x], *a]").contains("anchors"));
@@ -659,7 +659,8 @@ forges:
     fn the_costliest_documents_are_cheap() {
         for d in costly() {
             let t0 = std::time::Instant::now();
-            let _ = Project::read(d.as_bytes(), &["p".into()]);
+            let e = Project::read(d.as_bytes(), &["p".into()]).err();
+            assert!(!e.is_some_and(|e| e.0.contains("divide values")));
             let t = t0.elapsed();
             assert!(t.as_secs() < 5, "{:?}...: {t:?}", d.get(..40));
         }
@@ -667,8 +668,10 @@ forges:
 
     fn costly() -> Vec<String> {
         let fill = |head: String, unit: &str| {
+            let marks = |t: &str| t.matches([',', '-', '?', ':']).count();
+            let by_marks = (yaml::MAX_MARKS - marks(&head)) / marks(unit).max(1);
             let n = (MAX_RULES_BYTES - head.len()) / unit.len();
-            head + &unit.repeat(n)
+            head + &unit.repeat(n.min(by_marks))
         };
         vec![
             fill(format!("p: {}", "[".repeat(MAX_BRACKETS)), "a,"),
@@ -681,10 +684,10 @@ forges:
             fill("p:\n ".into(), "? "),
             fill("p: \"".into(), "\\n"),
             fill("p: a".into(), "\n\n b"),
-            (0..20_000).map(|i| format!("k{i}: 1\n")).collect(),
+            (0..yaml::MAX_MARKS).map(|i| format!("k{i}: 1\n")).collect(),
             // each level's key is hashed with all that is in it
             "p:\n".to_string()
-                + &(0..2300)
+                + &(0..390)
                     .map(|i| format!(" {}{i}.5\n", "? ".repeat(50)))
                     .collect::<String>(),
         ]
@@ -695,7 +698,7 @@ forges:
     #[test]
     fn keys_cost_the_same_whatever_they_are() {
         let time = |unit: &dyn Fn(usize) -> String| {
-            let d = "p:\n".to_string() + &(0..15_000).map(unit).collect::<String>();
+            let d = "p:\n".to_string() + &(0..6_000).map(unit).collect::<String>();
             assert!(d.len() < MAX_RULES_BYTES);
             let t0 = std::time::Instant::now();
             Project::read(d.as_bytes(), &["p".into()]).unwrap();

@@ -8,7 +8,10 @@
 //! understood on purpose: what this takes for harmless is harmless wherever it stands, and the
 //! price is that a comment can have too many brackets.
 //!
-//! A fourth is in how it keeps a mapping: all numbers with a fraction have the same hash, so `n`
+//! In proportion is still much: the reader keeps every token, and after that every value, with 50 to
+//! 250 times the bytes it had in the document. So their number is bounded too (`MAX_MARKS`).
+//!
+//! A further one is in how it keeps a mapping: all numbers with a fraction have the same hash, so `n`
 //! of them as keys cost `n * n` steps. `read_value` keeps such a key as text instead.
 
 use std::fmt;
@@ -26,6 +29,11 @@ use crate::ConfigError;
 /// Longest key and longest message shown; the rest is cut.
 const MAX_SHOWN: usize = 200;
 const MAX_MESSAGE: usize = 1000;
+/// Most signs that can start or end a value: a comma anywhere, and `-`, `?` and `:` before a space
+/// or the end of a line, also in a text or a comment. Ten times the entries that rules may have.
+/// Each stands for at most a few tokens, and a value without one of them is the only one there is,
+/// or is in brackets, which have a bound of their own.
+pub(crate) const MAX_MARKS: usize = 20_000;
 
 /// Reads `text`, in which at most `max_brackets` `[` and `{` may occur, quoted or not.
 pub fn read<T: DeserializeOwned>(text: &str, max_brackets: usize) -> Result<T, ConfigError> {
@@ -155,8 +163,22 @@ fn check(text: &str, max_brackets: usize) -> Result<(), ConfigError> {
         return err(format!("more than {max_brackets} of [ and {{"));
     }
     let mut before = None;
+    let mut marks = 0;
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let ends = chars
+            .peek()
+            .is_none_or(|n| n.is_whitespace() || matches!(n, ',' | '[' | ']' | '{' | '}'));
+        // in brackets a `:` right after a quoted key needs no space behind it
+        let after_quote = matches!(before, Some('"' | '\''));
+        if c == ',' || (matches!(c, '-' | '?' | ':') && ends) || (c == ':' && after_quote) {
+            marks += 1;
+            if marks > MAX_MARKS {
+                return err(format!(
+                    "too many values: more than {MAX_MARKS} commas, dashes, question marks and colons that can divide values, those in comments included"
+                ));
+            }
+        }
         // An anchor starts a token and has a name. No token starts right after a letter or a
         // digit: that is the middle of a word (`R&D`, `?a=1&b=2`).
         let named = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
@@ -253,6 +275,20 @@ mod tests {
             "a: ['*.example.com', \"50%\"]",
         ] {
             read::<Value>(t, 10).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_can_divide_values_is_counted() {
+        for unit in ["a,", "- a\n", "a: b\n", "? a\n", "\"a\":b ", "a:]", "-\n"] {
+            let marks = |n| check(&unit.repeat(n), usize::MAX);
+            marks(MAX_MARKS).unwrap();
+            let e = marks(MAX_MARKS + 1).unwrap_err().0;
+            assert!(e.contains("more than 20000 commas"), "{unit:?}: {e}");
+        }
+        // inside a word they divide nothing
+        for unit in ["a-b", "https://h?x=y:443/ ", "--x ", "::a"] {
+            check(&unit.repeat(MAX_MARKS + 1), 0).unwrap();
         }
     }
 
