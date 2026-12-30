@@ -186,7 +186,7 @@ c("the CLI", (p.returncode, p.stdout, p.stderr, {n: open(D + "/out/" + n, "rb").
 p = sh("sekimore-gw", "bundle", "a", D + "/out")
 c("not over what is there", (p.returncode, p.stderr.count("\n")), (1, 1))
 c("the CLI, --json", json.loads(sh("sekimore-gw", "bundle", "a", "--json").stdout), ba)
-c.done("four files and no variable, the program for this processor with its version and licences; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
+c.done("the files and the variables, the same for each tenant; the program for this processor with its version and licences; the certificate of `sekimore-gw ca`, no private key; the CLI writes the same files")
 
 # --- bundle.clients
 c = Checks("bundle.clients")
