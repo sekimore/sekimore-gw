@@ -80,6 +80,7 @@ cat > "$d/DEBIAN/postrm" <<'SH'
 #!/bin/sh
 set -e
 if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+if [ "$1" = purge ]; then rm -rf /var/lib/sekimore-gw; fi
 SH
 chmod 0755 "$d/DEBIAN/postinst" "$d/DEBIAN/prerm" "$d/DEBIAN/postrm"
 mkdir -p dist

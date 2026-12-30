@@ -5,6 +5,7 @@ mod cli;
 mod http;
 mod log;
 mod manage;
+mod record;
 mod serve;
 mod tenant;
 

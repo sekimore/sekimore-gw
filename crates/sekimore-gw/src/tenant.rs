@@ -16,6 +16,8 @@ use sekimore_gw_dns::wire::{self, Upstream};
 use sekimore_gw_egress::judge::{self, Kind, Rules, Verdict};
 use sekimore_gw_egress::{Peek, host, sni};
 use sekimore_gw_net::sock::{self, Listeners};
+use sekimore_gw_records::Kind::{Done, Refused};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
@@ -23,6 +25,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout};
 
 use crate::log::{info, warning};
+use crate::record::{self, Conn, Streams};
 use crate::serve::Instance;
 
 /// Per tenant, so one tenant's flood does not hold up another's.
@@ -111,6 +114,11 @@ pub struct Runtime {
     dns_slots: Arc<Semaphore>,
     conn_slots: Arc<Semaphore>,
     dns_log: Mutex<LogBudget>,
+    records: Streams,
+    /// The number of the next connection
+    conns: AtomicU64,
+    /// The guard's counters as recorded last
+    guard_seen: tokio::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
 }
 
 pub fn read<T>(l: &RwLock<Arc<T>>) -> Arc<T> {
@@ -143,7 +151,12 @@ impl LogBudget {
 
 impl Runtime {
     /// Closed until `set_rules`.
-    pub fn new(cfg: Tenant, instance: Instance, shared: Arc<Shared>) -> Arc<Runtime> {
+    pub fn new(
+        cfg: Tenant,
+        instance: Instance,
+        shared: Arc<Shared>,
+        records: Streams,
+    ) -> Arc<Runtime> {
         let (rules, _) = watch::channel(InForce::Closed);
         Arc::new(Runtime {
             rules,
@@ -158,7 +171,50 @@ impl Runtime {
                 at: Instant::now(),
                 suppressed: 0,
             }),
+            records,
+            conns: AtomicU64::new(1),
+            guard_seen: Default::default(),
         })
+    }
+
+    /// Records what the guard dropped since the last look.
+    pub async fn look_at_guard(&self) {
+        let mut seen = self.guard_seen.lock().await;
+        if let Some(now) = record::counters(self.cfg.netns()).await {
+            record::guard_drops(&self.records.guard, &mut seen, now);
+        }
+    }
+
+    fn conn(&self) -> Conn {
+        let n = self.conns.fetch_add(1, Ordering::Relaxed);
+        Conn::new(self.records.conn.clone(), n)
+    }
+
+    fn no_dns_slot(&self) {
+        self.records.dns.push(
+            Refused,
+            "dropped",
+            || json!({"reason": "too many questions at once"}),
+        );
+    }
+
+    fn query(&self, name: &str, qtype: u16, rcode: u16, answers: &[String], why: &str) {
+        let kind = if rcode == wire::NOERROR {
+            Done
+        } else {
+            Refused
+        };
+        self.records.dns.push(kind, "query", || {
+            json!({
+                "name": record::text(name),
+                "type": qtype,
+                "rcode": rcode,
+                // some names have hundreds
+                "answers": answers.iter().take(16).collect::<Vec<_>>(),
+                "answer_count": answers.len(),
+                "reason": why,
+            })
+        });
     }
 
     pub fn in_force(&self) -> InForce {
@@ -291,7 +347,14 @@ impl Runtime {
     async fn answer(&self, query: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
         let rules = self.rules();
         match answer::plan(query, &rules.set) {
-            Plan::Drop => None,
+            Plan::Drop => {
+                self.records.dns.push(
+                    Refused,
+                    "dropped",
+                    || json!({"reason": "not a DNS query", "bytes": query.len()}),
+                );
+                None
+            }
             Plan::Reply(req, rcode, why) => {
                 let name = wire::name_text(&req.question.labels);
                 self.dns_log(format_args!(
@@ -303,6 +366,7 @@ impl Runtime {
                     rcode,
                     why
                 ));
+                self.query(&name, req.question.qtype, rcode, &[], why);
                 Some(wire::reply(&req, rcode, &[]))
             }
             Plan::Resolve(req, name) => {
@@ -325,12 +389,14 @@ impl Runtime {
                     );
                 }
                 let shown: Vec<String> = ips.iter().map(|i| i.to_string()).collect();
+                let rcode = reply.get(3).map_or(0, |b| b & 0x0F);
+                self.query(&name, wire::TYPE_A, rcode.into(), &shown, why);
                 self.dns_log(format_args!(
                     "dns tenant={} from={} name={:?} type=1 rcode={} answers={} {}",
                     self.cfg.name,
                     from.ip(),
                     name,
-                    reply.get(3).map_or(0, |b| b & 0x0F),
+                    rcode,
                     shown.join(","),
                     why
                 ));
@@ -347,6 +413,7 @@ impl Runtime {
                 continue;
             };
             let Ok(permit) = self.dns_slots.clone().try_acquire_owned() else {
+                self.no_dns_slot();
                 continue;
             };
             let q = buf.get(..n).unwrap_or_default().to_vec();
@@ -373,6 +440,7 @@ impl Runtime {
                 continue;
             };
             let Ok(permit) = self.dns_slots.clone().try_acquire_owned() else {
+                self.no_dns_slot();
                 continue;
             };
             let me = self.clone();
@@ -411,25 +479,32 @@ impl Runtime {
                     self.cfg.name,
                     from.ip()
                 );
+                let mut rec = self.conn();
+                if let Ok(orig) = sock::original_dst(&s) {
+                    rec.to(orig);
+                }
+                rec.deny("too many connections");
                 continue;
             };
             let me = self.clone();
+            let rec = self.conn();
             tokio::spawn(async move {
                 let _slot = slot;
-                me.until_stopped(STOP_GRACE, me.egress(s)).await;
+                me.until_stopped(STOP_GRACE, me.egress(s, rec)).await;
             });
         }
     }
 
-    async fn egress(&self, mut s: TcpStream) {
+    async fn egress(&self, mut s: TcpStream, mut rec: Conn) {
         let t0 = Instant::now();
         let Ok(orig) = sock::original_dst(&s) else {
             warning!(
                 "conn tenant={} deny reason=\"no original destination\"",
                 self.cfg.name
             );
-            return;
+            return rec.deny("no original destination");
         };
+        rec.to(orig);
         let mut rules_rx = self.rules.subscribe();
         let mut filter_rx = self.shared.filter.subscribe();
         let rules = self.rules();
@@ -439,16 +514,21 @@ impl Runtime {
             allow: &rules.set,
             filter: &filter,
         };
-        let deny = |why: &str| {
+        let log_deny = |why: &str| {
             info!(
                 "conn tenant={} orig={} deny reason={:?}",
                 self.cfg.name, orig, why
             )
         };
+        let deny = |rec: &mut Conn, why: &str| {
+            log_deny(why);
+            rec.deny(why)
+        };
         let kind = match judge::precheck(orig, &r) {
             Ok(k) => k,
-            Err(why) => return deny(&why),
+            Err(why) => return deny(&mut rec, &why),
         };
+        rec.way(kind);
         let mut buf = Vec::new();
         let verdict = match kind {
             Kind::NamedTcp => {
@@ -460,11 +540,19 @@ impl Runtime {
                     Ok(p) => p,
                     Err(_) => Peek::Invalid("timed out before the name arrived"),
                 };
+                if let Peek::Found(raw) = &peek {
+                    if !rec.asked(raw) {
+                        // the rest of it is not for the log either: it can be a whole URL
+                        return deny(&mut rec, "not a host name");
+                    }
+                }
                 judge::by_name(peek, orig, &r)
             }
         };
         let (name, port, prefer) = match verdict {
-            Verdict::Deny(why) => return deny(&why),
+            Verdict::Deny(why) => {
+                return deny(&mut rec, &why);
+            }
             Verdict::Connect { name, port, prefer } => (name, port, prefer),
         };
         // plain HTTP: one request per connection (see egress::host)
@@ -479,7 +567,7 @@ impl Runtime {
                     first.extend_from_slice(body.get(..have).unwrap_or_default());
                     (first, Some(req.body_len - have as u64))
                 }
-                Err(_) => return deny("bad HTTP request"),
+                Err(_) => return deny(&mut rec, "bad HTTP request"),
             }
         } else {
             (std::mem::take(&mut buf), None)
@@ -489,9 +577,10 @@ impl Runtime {
             _ => vec![],
         };
         let Some(ip) = judge::pick(&addrs, prefer, &self.filter()) else {
-            return deny(&format!(
-                "{name} does not resolve to an address that may be reached"
-            ));
+            return deny(
+                &mut rec,
+                &format!("{name} does not resolve to an address that may be reached"),
+            );
         };
         let to = SocketAddrV4::new(ip, port);
         // rules and refused addresses may have changed while the name was read and resolved, or
@@ -501,18 +590,20 @@ impl Runtime {
                 || self.shared.filter.borrow().is_denied(ip)
         };
         if no_longer() {
-            return deny(&format!("{name} is no longer allowed"));
+            return deny(&mut rec, &format!("{name} is no longer allowed"));
         }
         let mut up = match timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
             Ok(Ok(u)) => u,
-            Ok(Err(e)) => return deny(&format!("connect {to}: {e}")),
-            Err(_) => return deny(&format!("connect {to}: timed out")),
+            Ok(Err(e)) => return deny(&mut rec, &format!("connect {to}: {e}")),
+            Err(_) => return deny(&mut rec, &format!("connect {to}: timed out")),
         };
         if no_longer() {
-            return deny(&format!("{name} is no longer allowed"));
+            return deny(&mut rec, &format!("{name} is no longer allowed"));
         }
+        rec.allow(&name, to);
         if up.write_all(&first).await.is_err() {
-            return deny(&format!("write to {to} failed"));
+            log_deny(&format!("write to {to} failed"));
+            return rec.end(None, None, "upstream write failed");
         }
         info!(
             "conn tenant={} orig={} allow name={} to={}",
@@ -531,6 +622,7 @@ impl Runtime {
             }
         };
         let (a, b, end) = pump(&mut s, &mut up, client_limit, IDLE_TIMEOUT, closed).await;
+        rec.end(Some(a + first.len() as u64), Some(b), end);
         info!(
             "conn tenant={} orig={} done name={} to={} up={} down={} secs={:.1} end={}",
             self.cfg.name,
@@ -928,6 +1020,7 @@ mod tests {
                 resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
                 filter: watch::Sender::new(Arc::default()),
             }),
+            record::test_streams(),
         )
     }
 

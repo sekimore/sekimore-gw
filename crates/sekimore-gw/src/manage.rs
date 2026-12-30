@@ -228,7 +228,10 @@ pub async fn create(state: &Arc<State>, name: &str, req: &[u8]) -> Result<bool, 
         let mut ts = state.lock_tenants();
         match &before {
             Some(b) => ts.insert(name.to_string(), b.clone()),
-            None => ts.remove(name),
+            None => {
+                state.records.deleted(name);
+                ts.remove(name)
+            }
         };
     };
     // it runs `ip`
@@ -314,6 +317,8 @@ pub async fn delete(state: &Arc<State>, name: &str, req: &[u8]) -> Result<(), Re
     // its MACs and addresses stay taken until the interface is parked
     match serve::tear_down(t.clone()).await {
         Ok(()) => {
+            // before the name is free: who takes it next has it as its own
+            state.records.deleted(name);
             state.lock_tenants().remove(name);
             info!("tenant {name} deleted");
             Ok(())

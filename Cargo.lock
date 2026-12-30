@@ -116,6 +116,7 @@ dependencies = [
  "sekimore-gw-dns",
  "sekimore-gw-egress",
  "sekimore-gw-net",
+ "sekimore-gw-records",
  "serde",
  "serde_json",
  "tokio",
@@ -155,6 +156,13 @@ version = "0.5.0-dev"
 dependencies = [
  "libc",
  "sekimore-gw-config",
+ "serde_json",
+]
+
+[[package]]
+name = "sekimore-gw-records"
+version = "0.5.0-dev"
+dependencies = [
  "serde_json",
 ]
 

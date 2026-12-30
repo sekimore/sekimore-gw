@@ -34,7 +34,10 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   sekimore-gw status
   sekimore-gw tenants
   sekimore-gw config check /etc/sekimore-gw/gateway.yml
+  sekimore-gw records
+  sekimore-gw records tenant/sandbox/conn --last 20
   ```
+- Records of what each tenant did, kept on disk (below).
 
 ## Managed mode
 
@@ -160,6 +163,47 @@ POST /v1/requests:check
   Everything else in the answer is plain ASCII and safe to show.
 - `approved_base64` is left out before the first approval. An approved copy that does not read
   any more is reported in `approved_error`, and every entry then counts as new.
+
+## Records
+
+What each tenant did, and what was done to the tenants, as numbered JSON lines under
+`/var/lib/sekimore-gw/records`. Also with `mode: standalone`.
+
+| Stream | |
+|---|---|
+| `tenant/<name>/dns` | names asked for, the answer and why |
+| `tenant/<name>/conn` | connections: `deny`, or `allow` (written before the first byte goes on) and `end` with the bytes |
+| `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
+| `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and reloads of the service |
+
+```
+GET /v1/records
+{"streams": [{"source": "tenant/sandbox", "stream": "conn", "live": true, "oldest": 1, "newest": 7,
+              "bytes": 1204, "limit": 8388608, "lost": 0, "error": null}, ...]}
+
+GET /v1/records/tenant/sandbox/conn?after=5&limit=100
+{"source": "tenant/sandbox", "stream": "conn", ...,
+ "records": [{"seq": 6, "at_unix_ms": 1798675322005, "event": "deny", "conn": 3, "kind": "tls",
+              "orig": "198.51.100.10:443", "name": "denied.example",
+              "reason": "denied.example is not in allow_domains"}, ...],
+ "next": null, "damaged": 0}
+```
+
+- `next` is what to send as `after` for the page that follows, `null` on the last one. A page has
+  at most 1000 records (100 without `limit`) and 1 MiB. Four are read at a time; more get 503.
+- `seq` goes on across restarts and when a deleted tenant's name is used again; order by it, not
+  by the time. `start` marks a new making of the tenant, with its `instance`.
+- Not recorded: HTTP paths, queries, headers and bodies, and the text of rule documents. A `Host`
+  with more in it than a name is recorded as `null`. All text is printable ASCII, the rest escaped.
+- Each stream has at most 8 MiB, all together 512 MiB (`records:` in `gateway.yml`); the oldest
+  segment goes first. A tenant fills only its own streams. The records of a deleted tenant stay
+  until there are more than 192 of them or a new tenant needs the room.
+- Recording never holds up traffic or decides about it. Above 1000 refusals (then 20 a second) or
+  2000 other records (then 100 a second) in a stream, or when the disk is full or does not answer,
+  records are left out. They are counted: in `lost`, in the status, and by a record `lost` in the
+  stream once it can be written. While records cannot be written the status is `degraded`.
+- `gateway/manage` is synced to the disk at each record; of the others a power failure can take
+  the last half minute.
 
 ## Limits
 

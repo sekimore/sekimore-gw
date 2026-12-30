@@ -10,6 +10,10 @@
 //!   upstream: [192.0.2.53]        # optional; default: the IPv4 nameservers of /etc/resolv.conf
 //! api:
 //!   socket: /run/sekimore-gw/api.sock   # optional
+//! records:                         # optional: what each tenant did, on disk
+//!   dir: /var/lib/sekimore-gw/records
+//!   stream_mib: 8                  # at most, for each stream of a tenant
+//!   total_mib: 512                 # at most, for all
 //! deny: [203.0.113.7]             # optional; added to the built-in refused ranges
 //! tenants:
 //!   - name: sandbox
@@ -37,6 +41,9 @@ use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/sekimore-gw/gateway.yml";
 pub const DEFAULT_API_SOCKET: &str = "/run/sekimore-gw/api.sock";
+pub const DEFAULT_RECORDS_DIR: &str = "/var/lib/sekimore-gw/records";
+/// Room for every tenant there can be.
+const RECORDS_TOTAL_MIB: std::ops::RangeInclusive<u64> = 64..=1 << 20;
 /// Larger than any sensible file; a bigger one is refused before it is parsed.
 pub const MAX_BYTES: usize = 1 << 20;
 /// `[` and `{` in it (see `yaml`): room for every tenant written with a few of them.
@@ -81,9 +88,18 @@ pub struct Config {
     pub mode: Mode,
     pub dns_upstream: Vec<Ipv4Addr>,
     pub api_socket: PathBuf,
+    pub records: Records,
     /// Ranges no name may resolve to or be connected to, on top of the built-in ones
     pub deny: Vec<(Ipv4Addr, u8)>,
     pub tenants: Vec<Tenant>,
+}
+
+/// Where what the tenants did is recorded, and how much of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Records {
+    pub dir: PathBuf,
+    pub stream_mib: u64,
+    pub total_mib: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -221,6 +237,8 @@ struct RawConfig {
     #[serde(default)]
     api: Option<RawApi>,
     #[serde(default)]
+    records: Option<RawRecords>,
+    #[serde(default)]
     deny: Vec<String>,
     #[serde(default)]
     tenants: Vec<RawTenant>,
@@ -230,6 +248,17 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawDns {
     upstream: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawRecords {
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    stream_mib: Option<u64>,
+    #[serde(default)]
+    total_mib: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -312,6 +341,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
             PathBuf::from(a.socket)
         }
     };
+    let records = records(raw.records.unwrap_or_default())?;
     let deny = raw
         .deny
         .iter()
@@ -336,8 +366,36 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         mode,
         dns_upstream,
         api_socket,
+        records,
         deny,
         tenants,
+    })
+}
+
+fn records(r: RawRecords) -> Result<Records, ConfigError> {
+    let dir = r.dir.unwrap_or_else(|| DEFAULT_RECORDS_DIR.into());
+    if !dir.starts_with('/') {
+        return Err(ConfigError("records.dir: must be an absolute path".into()));
+    }
+    let total_mib = r.total_mib.unwrap_or(512);
+    if !RECORDS_TOTAL_MIB.contains(&total_mib) {
+        return Err(ConfigError(format!(
+            "records.total_mib: {} to {}",
+            RECORDS_TOTAL_MIB.start(),
+            RECORDS_TOTAL_MIB.end()
+        )));
+    }
+    let stream_mib = r.stream_mib.unwrap_or(8);
+    if !(1..=total_mib / 8).contains(&stream_mib) {
+        return Err(ConfigError(format!(
+            "records.stream_mib: 1 to an eighth of total_mib ({})",
+            total_mib / 8
+        )));
+    }
+    Ok(Records {
+        dir: dir.into(),
+        stream_mib,
+        total_mib,
     })
 }
 
@@ -600,6 +658,34 @@ tenants:
             let e = err(&text);
             assert!(e.contains(want), "{to}: {e}");
         }
+    }
+
+    #[test]
+    fn records_have_a_place_and_limits() {
+        let r = |t: &str| parse(&format!("mode: managed\n{t}")).map(|c| c.records);
+        let d = r("").unwrap();
+        assert_eq!(d.dir, PathBuf::from(DEFAULT_RECORDS_DIR));
+        assert_eq!((d.stream_mib, d.total_mib), (8, 512));
+        assert_eq!(r("records: {}").unwrap(), d);
+        let c = r("records: {dir: /data/r, stream_mib: 16, total_mib: 128}").unwrap();
+        assert_eq!(
+            (c.dir, c.stream_mib, c.total_mib),
+            ("/data/r".into(), 16, 128)
+        );
+        for bad in [
+            "{dir: data}",
+            "{total_mib: 63}",
+            "{total_mib: 2000000}",
+            "{stream_mib: 0}",
+            "{stream_mib: 65}",
+            "{total_mib: 64}, records: {}",
+            "{stream_mib: -1}",
+            "{size: 1}",
+        ] {
+            assert!(r(&format!("records: {bad}")).is_err(), "{bad}");
+        }
+        // the default for a stream fits the smallest total
+        assert!(r("records: {total_mib: 64}").is_ok());
     }
 
     #[test]
