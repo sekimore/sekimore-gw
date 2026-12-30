@@ -27,19 +27,21 @@
 //!     allow_domains: [pypi.org, .pythonhosted.org]
 //!     allow_tcp: ["git.example:22"]  # TCP to these names at the addresses this tenant's DNS
 //!                                  # gave for them; only port 22 in this version
+//!     domain_handlers:             # optional: TLS to these is terminated, each request judged
+//!       api.example: { handler: read-only }   # or forward; also has to be in allow_domains
 //! ```
 
 pub mod request;
 pub mod rules;
 pub mod yaml;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use sekimore_gw_approval::Key;
-use sekimore_gw_core::{AllowList, RuleSet, normalize_host, parse_cidr};
+use sekimore_gw_core::{AllowList, HandlerKind, RuleSet, normalize_host, parse_cidr};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/sekimore-gw/gateway.yml";
@@ -154,6 +156,8 @@ pub struct Tenant {
     /// address for that name". Separate from `allow_domains`: the name is answered, but TLS and
     /// HTTP to it are not allowed unless it is in `allow_domains` as well.
     pub allow_tcp: Vec<(String, u16)>,
+    /// Names whose requests are judged. Each is in `allow_domains` too.
+    pub domain_handlers: BTreeMap<String, HandlerKind>,
     /// What people call it. For display only: nothing is decided by it.
     pub label: Option<String>,
 }
@@ -214,6 +218,7 @@ impl NewTenant {
             peer: self.peer,
             allow_domains: Vec::new(),
             allow_tcp: Vec::new(),
+            domain_handlers: RawHandlers::default(),
         })?;
         t.label = self.label;
         Ok(t)
@@ -293,6 +298,43 @@ struct RawTenant {
     allow_domains: Vec<String>,
     #[serde(default)]
     allow_tcp: Vec<String>,
+    #[serde(default)]
+    domain_handlers: RawHandlers,
+}
+
+/// All of them as written: in a map the last of two with one name would win.
+#[derive(Debug, Default)]
+struct RawHandlers(Vec<(String, RawHandler)>);
+
+impl<'de> Deserialize<'de> for RawHandlers {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<RawHandlers, D::Error> {
+        struct Pairs;
+        impl<'de> serde::de::Visitor<'de> for Pairs {
+            type Value = RawHandlers;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a mapping of names to handlers")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<RawHandlers, A::Error> {
+                let mut all = Vec::new();
+                while let Some(e) = m.next_entry()? {
+                    all.push(e);
+                }
+                Ok(RawHandlers(all))
+            }
+        }
+        d.deserialize_map(Pairs)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHandler {
+    handler: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,8 +534,9 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
     if a == p {
         return Err(e("address and peer.address are the same".into()));
     }
-    AllowList::parse(&r.allow_domains).map_err(|x| e(format!("allow_domains: {x}")))?;
+    let allow = AllowList::parse(&r.allow_domains).map_err(|x| e(format!("allow_domains: {x}")))?;
     let allow_tcp = parse_tcp(&r.allow_tcp, "allow_tcp").map_err(|x| e(x.0))?;
+    let domain_handlers = handlers(r.domain_handlers, &allow).map_err(|x| e(x.0))?;
     Ok(Tenant {
         name: r.name,
         mac,
@@ -503,8 +546,37 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
         peer_address,
         allow_domains: r.allow_domains,
         allow_tcp,
+        domain_handlers,
         label: None,
     })
+}
+
+fn handlers(
+    raw: RawHandlers,
+    allow: &AllowList,
+) -> Result<BTreeMap<String, HandlerKind>, ConfigError> {
+    let e = |m: String| Err(ConfigError(format!("domain_handlers: {m}")));
+    let mut out = BTreeMap::new();
+    for (name, h) in raw.0 {
+        if normalize_host(&name).as_ref() != Some(&name) {
+            return e(format!("{name:?} is not a lower-case host name"));
+        }
+        if !allow.allows_normalized(&name) {
+            return e(format!("{name:?} is not in allow_domains"));
+        }
+        let Some(kind) = HandlerKind::parse(&h.handler) else {
+            let known = HandlerKind::ALL.map(HandlerKind::name).join(", ");
+            return e(format!(
+                "{name}: {:?} is not a handler ({known})",
+                h.handler
+            ));
+        };
+        if out.contains_key(&name) {
+            return e(format!("{name:?} is listed twice"));
+        }
+        out.insert(name, kind);
+    }
+    Ok(out)
 }
 
 /// `host:port` entries; only port 22 in this version.
@@ -773,5 +845,33 @@ tenants:
         }
         assert!(parse_bytes(&vec![b' '; MAX_BYTES + 1]).is_err());
         assert!(parse_bytes(b"mode: \xff\n").is_err());
+    }
+
+    #[test]
+    fn handlers_are_for_names_that_are_allowed() {
+        let own = "allow_domains: [pypi.org, \"*.pythonhosted.org\"]\n";
+        let with = |h: &str| parse(&GOOD.replace(own, &format!("{own}    domain_handlers: {h}\n")));
+        let c = with("{pypi.org: {handler: read-only}, x.pythonhosted.org: {handler: forward}}");
+        let h = &c.unwrap().tenants[0].domain_handlers;
+        assert_eq!(h["pypi.org"], HandlerKind::ReadOnly);
+        assert_eq!(h["x.pythonhosted.org"], HandlerKind::Forward);
+        for (bad, why) in [
+            ("{github.com: {handler: read-only}}", "not in allow_domains"),
+            ("{PyPI.org: {handler: read-only}}", "lower-case"),
+            (
+                "{\"*.pythonhosted.org\": {handler: read-only}}",
+                "lower-case",
+            ),
+            ("{pypi.org: {handler: readonly}}", "read-only, forward"),
+            ("{pypi.org: {}}", "handler"),
+            ("{pypi.org: {handler: forward, x: 1}}", "unknown field"),
+            (
+                "{pypi.org: {handler: forward}, pypi.org: {handler: read-only}}",
+                "twice",
+            ),
+        ] {
+            let e = with(bad).unwrap_err().0;
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 }

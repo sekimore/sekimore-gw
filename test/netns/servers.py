@@ -13,6 +13,8 @@
   request is printed as "http host=<Host>"
 - a banner on 198.51.100.30:22 ("SSH-2.0-git") and 198.51.100.20:22 ("SSH-2.0-elsewhere")
 
+The addresses of read.example and the others at 198.51.100.40 are served by terminate.py.
+
 These shapes are what this test needs, not copies of real services.
 """
 
@@ -36,6 +38,10 @@ ZONE = {
     "linklocal.example": "169.254.169.254",
     "self.example": "198.51.100.1",
     "range.example": "203.0.113.10",
+    "read.example": "198.51.100.40",
+    "all.example": "198.51.100.40",
+    "badcert.example": "198.51.100.40",
+    "plain.example": "198.51.100.40",
 }
 NAMES = {"198.51.100.10": "good", "198.51.100.20": "elsewhere", "198.51.100.30": "git"}
 

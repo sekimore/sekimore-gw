@@ -171,6 +171,7 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
         ("GET", ["v1", "version"]) => Ok((200, version(state))),
         ("GET", ["v1", "status" | "health"]) => Ok((200, status(state))),
         ("GET", ["v1", "tenants"]) => Ok((200, tenants(state).await)),
+        ("GET", ["v1", "tenants", t, "ca"]) => Ok((200, ca(state, t)?)),
         ("PUT", ["v1", "tenants", t]) => {
             let created = manage::create(state, t, &r.body).await?;
             Ok((if created { 201 } else { 200 }, one(state, t).await))
@@ -208,9 +209,21 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
                 "version" | "status" | "health" | "tenants" | "requests:check",
             ]
             | ["v1", "tenants", _]
-            | ["v1", "tenants", _, "stop" | "rules"],
+            | ["v1", "tenants", _, "stop" | "rules" | "ca"],
         ) => refuse(405, "method not allowed"),
         _ => refuse(404, "not found"),
+    }
+}
+
+/// The certificate a zone has to trust for the names with a handler. The key stays here.
+fn ca(state: &State, name: &str) -> Result<Value, Refused> {
+    match state.lock_tenants().get(name) {
+        None => Err(Refused(404, format!("no tenant {name}"))),
+        Some(TenantState::Up(rt)) => match rt.ca() {
+            Ok(ca) => Ok(json!({"name": name, "certificate": ca.pem()})),
+            Err(e) => Err(Refused(500, format!("no CA: {e}"))),
+        },
+        Some(_) => Err(Refused(409, format!("tenant {name} is not running"))),
     }
 }
 
@@ -334,6 +347,15 @@ async fn row(t: &TenantState) -> Value {
         TenantState::Failed(c, _, _) => (c.allow_domains.len(), c.allow_tcp.len()),
         _ => in_force.as_ref().map_or((0, 0), |r| r.set.counts()),
     };
+    let handlers = match t {
+        TenantState::Failed(c, _, _) => Some(&c.domain_handlers),
+        _ => in_force.as_ref().map(|r| &r.handlers),
+    };
+    let handlers: serde_json::Map<_, _> = handlers
+        .into_iter()
+        .flatten()
+        .map(|(n, h)| (n.clone(), json!(h.name())))
+        .collect();
     let applied = in_force.as_ref().and_then(|r| r.applied.as_ref()).map(|a| {
         json!({
             "revision": a.revision,
@@ -361,6 +383,7 @@ async fn row(t: &TenantState) -> Value {
         "applied": applied,
         "allow_domains": names,
         "allow_tcp": tcp,
+        "domain_handlers": handlers,
         "guard": guard,
     })
 }

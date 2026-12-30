@@ -1,0 +1,696 @@
+//! A connection to a name with a handler: TLS ends here, with a certificate of the tenant's CA,
+//! and each request in it is judged and then sent on over a TLS connection of its own to the
+//! real server, whose certificate is checked. Bodies are streamed both ways.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http_body::{Body as _, Frame, SizeHint};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode, Uri, Version, client, server};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use sekimore_gw_core::HandlerKind;
+use sekimore_gw_handler::{self as handler, Body, BoxError, Forward, Refusal, Verdict, full};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::log::info;
+use crate::record::{Conn, Requests};
+use crate::tenant::{CONNECT_TIMEOUT, IDLE_TIMEOUT, PEEK_TIMEOUT, Runtime, UpstreamTls, read};
+
+/// From one request to the end of the head of the next: `git push` packs in between.
+const NEXT_REQUEST: Duration = Duration::from_secs(120);
+/// For the head of a request or a response; also how much of a body is read at once.
+const MAX_BUF: usize = 64 * 1024;
+/// How long the rest of a refused request is read and dropped, so that its client gets to read
+/// the refusal.
+const DRAIN_REFUSED: Duration = Duration::from_secs(30);
+
+/// Headers about one connection, not about the request (RFC 9110, 7.6.1), and those the gateway
+/// answers itself. `Content-Length` is written anew from what the body is.
+const NOT_FORWARDED: [HeaderName; 9] = [
+    header::CONNECTION,
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    header::EXPECT,
+    HeaderName::from_static("keep-alive"),
+];
+
+/// What the connection is, as judged.
+pub struct To<'a> {
+    pub name: &'a str,
+    pub port: u16,
+    pub rule: Option<String>,
+    pub handler: HandlerKind,
+    /// The address of the real server is put here once a request is sent there
+    pub reached: &'a AtomicU32,
+}
+
+struct Session<'a, F> {
+    rt: &'a Runtime,
+    to: &'a To<'a>,
+    rec: Requests,
+    no_longer: F,
+}
+
+/// Why there is no response of the real server.
+enum Stop {
+    Refused(Refusal),
+    /// Permitted, and nothing came of it
+    Failed(String),
+}
+
+impl Runtime {
+    /// `first`: what was read of the connection to judge it. `closed` is done when it is no
+    /// longer allowed, and says why.
+    pub(crate) async fn terminate(
+        &self,
+        s: TcpStream,
+        first: Vec<u8>,
+        to: To<'_>,
+        mut rec: Conn,
+        no_longer: impl Fn(Ipv4Addr) -> bool,
+        closed: impl Future<Output = &'static str>,
+    ) {
+        let name = to.name;
+        rec.handled(to.handler);
+        rec.allowed(name, to.rule.clone());
+        let log = |what: &str| {
+            info!(
+                "conn tenant={} name={name} handler={} {what}",
+                self.cfg.name, to.handler
+            )
+        };
+        let mut fail = |why: String| {
+            log(&format!("fail reason={why:?}"));
+            rec.fail(&why)
+        };
+        let tls = match self.ca().and_then(|ca| ca.server(name)) {
+            Ok(c) => TlsAcceptor::from(c),
+            Err(e) => return fail(format!("no certificate for {name}: {e}")),
+        };
+        let meter = Arc::new(Meter::new());
+        let io = Metered {
+            s,
+            first: first.into(),
+            meter: meter.clone(),
+        };
+        let zone = match timeout(PEEK_TIMEOUT, tls.accept(io)).await {
+            Ok(Ok(z)) => z,
+            // what a client says that does not trust the tenant's CA
+            Ok(Err(e)) => return fail(format!("TLS with the client: {e}")),
+            Err(_) => return fail("TLS with the client: timed out".into()),
+        };
+        rec.passes();
+        log("allow");
+        let session = Session {
+            rt: self,
+            to: &to,
+            rec: rec.requests(),
+            no_longer,
+        };
+        let conn = server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(NEXT_REQUEST)
+            .max_buf_size(MAX_BUF)
+            .serve_connection(
+                TokioIo::new(zone),
+                hyper::service::service_fn(|r| session.answer(r)),
+            );
+        let end = tokio::select! {
+            biased;
+            why = closed => why,
+            () = meter.idle(IDLE_TIMEOUT) => "idle",
+            _ = conn => "closed",
+        };
+        let (up, down) = meter.bytes();
+        rec.end(Some((up, down)), end);
+        log(&format!("done up={up} down={down} end={end}"));
+    }
+}
+
+impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
+    async fn answer(&self, r: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+        let shared = Arc::new(Shared::default());
+        let stop = match self.send(r, &shared).await {
+            Ok(response) => return Ok(response),
+            // the handler refused in the middle of the body: that is why sending failed
+            Err(s) => shared.refusal().map_or(s, Stop::Refused),
+        };
+        let refusal = match stop {
+            Stop::Refused(r) => {
+                self.log(&format!("refuse reason={:?}", r.why));
+                self.rec.refuse(&r.why);
+                r
+            }
+            Stop::Failed(why) => {
+                self.log(&format!("fail reason={why:?}"));
+                self.rec.fail(&why);
+                Refusal::new(StatusCode::BAD_GATEWAY, why)
+            }
+        };
+        if let Some(mut rest) = shared.unread() {
+            // ends with the connection at the latest
+            tokio::spawn(timeout(DRAIN_REFUSED, async move {
+                while let Some(Ok(_)) = rest.frame().await {}
+            }));
+        }
+        Ok(refusal.response.map(full))
+    }
+
+    fn log(&self, what: &str) {
+        info!(
+            "request tenant={} name={} handler={} {what}",
+            self.rt.cfg.name, self.to.name, self.to.handler
+        );
+    }
+
+    async fn send(
+        &self,
+        mut r: Request<Incoming>,
+        shared: &Arc<Shared>,
+    ) -> Result<Response<Body>, Stop> {
+        let name = self.to.name;
+        let checked = handler::target::check(&r, name);
+        end_to_end(r.headers_mut());
+        let r = r.map(|body| {
+            let shared = shared.clone();
+            FromZone {
+                body: Some(body),
+                shared,
+            }
+            .boxed_unsync()
+        });
+        checked.map_err(Stop::Refused)?;
+        let judged = handler::of(self.to.handler).judge(r).await;
+        let Forward { operation, request } = match judged {
+            Verdict::Refuse(why) => return Err(Stop::Refused(why)),
+            Verdict::Forward(f) => f,
+        };
+        let request = upstream_request(name, request, shared).map_err(Stop::Failed)?;
+        let head = *request.method() == Method::HEAD;
+        let mut to = None;
+        let sent = async {
+            let connecting = |addr| {
+                to = Some(addr);
+                self.rec.connecting(addr, &operation);
+            };
+            let (tcp, at) = self
+                .rt
+                .reach(
+                    name,
+                    self.to.port,
+                    None,
+                    self.to.rule.clone(),
+                    &self.no_longer,
+                    connecting,
+                )
+                .await?;
+            self.to.reached.store((*at.ip()).into(), Ordering::Relaxed);
+            let tls = read(&self.rt.shared().upstream_tls);
+            exchange(name, &tls, tcp, request).await
+        };
+        let mut response = sent.await.map_err(Stop::Failed)?;
+        self.log(&format!(
+            "allow operation={operation} to={} status={}",
+            to.map_or_else(String::new, |t: SocketAddrV4| t.to_string()),
+            response.status().as_u16()
+        ));
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(Stop::Failed(format!("{name} changed the protocol")));
+        }
+        end_to_end(response.headers_mut());
+        if !head {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+        }
+        Ok(response.map(|(body, conn)| {
+            FromServer {
+                body,
+                _conn: conn,
+                shared: shared.clone(),
+                rec: self.rec.clone(),
+            }
+            .boxed_unsync()
+        }))
+    }
+}
+
+/// The request as it goes on: to `name`, whatever the handler made of it.
+fn upstream_request(
+    name: &str,
+    r: Request<Body>,
+    shared: &Arc<Shared>,
+) -> Result<Request<Body>, String> {
+    let bad = "the handler made a request that cannot be sent";
+    let (mut p, body) = r.into_parts();
+    let path = p.uri.path_and_query().map_or("/", |p| p.as_str());
+    p.uri = path.parse::<Uri>().map_err(|_| bad)?;
+    p.version = Version::HTTP_11;
+    end_to_end(&mut p.headers);
+    p.headers.remove(header::CONTENT_LENGTH);
+    let host = HeaderValue::from_str(name).map_err(|_| bad)?;
+    p.headers.insert(header::HOST, host);
+    let shared = shared.clone();
+    Ok(Request::from_parts(
+        p,
+        Judged { body, shared }.boxed_unsync(),
+    ))
+}
+
+/// Sends the request on a connection of its own, which ends when its set is dropped.
+async fn exchange(
+    name: &str,
+    tls: &UpstreamTls,
+    tcp: TcpStream,
+    r: Request<Body>,
+) -> Result<Response<(Incoming, JoinSet<()>)>, String> {
+    let tls = match tls {
+        Ok(c) => TlsConnector::from(c.clone()),
+        Err(e) => return Err(format!("no server's certificate can be checked: {e}")),
+    };
+    let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
+    let tls = timeout(CONNECT_TIMEOUT, tls.connect(server, tcp))
+        .await
+        .map_err(|_| format!("TLS with {name}: timed out"))?
+        .map_err(|e| format!("TLS with {name}: {e}"))?;
+    let (mut sender, conn) = client::conn::http1::Builder::new()
+        .max_buf_size(MAX_BUF)
+        .handshake(TokioIo::new(tls))
+        .await
+        .map_err(|e| format!("{name}: {e}"))?;
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        let _ = conn.await;
+    });
+    let response = sender
+        .send_request(r)
+        .await
+        .map_err(|e| format!("no response from {name}: {e}"))?;
+    Ok(response.map(|body| (body, task)))
+}
+
+/// Leaves only the headers that are for the other end.
+fn end_to_end(h: &mut HeaderMap) {
+    let named: Vec<HeaderName> = h
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    for n in named.iter().chain(&NOT_FORWARDED) {
+        h.remove(n);
+    }
+    h.remove("proxy-connection");
+}
+
+/// Of one request: between the bodies, which the handler and the connection upstream own, and
+/// the session.
+#[derive(Default)]
+struct Shared {
+    /// Why the handler ended the body
+    refusal: Mutex<Option<Refusal>>,
+    /// The body, once nobody reads it any more
+    rest: Mutex<Option<Incoming>>,
+}
+
+fn put<T>(m: &Mutex<Option<T>>, v: T) {
+    *m.lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+}
+
+fn take<T>(m: &Mutex<Option<T>>) -> Option<T> {
+    m.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
+
+impl Shared {
+    fn refusal(&self) -> Option<Refusal> {
+        take(&self.refusal)
+    }
+
+    fn unread(&self) -> Option<Incoming> {
+        take(&self.rest).filter(|b| !b.is_end_stream())
+    }
+}
+
+/// The client's body as the handler gets it. Trailers are dropped: nobody judges them.
+struct FromZone {
+    body: Option<Incoming>,
+    shared: Arc<Shared>,
+}
+
+impl http_body::Body for FromZone {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let Some(b) = self.body.as_mut() else {
+            return Poll::Ready(None);
+        };
+        loop {
+            match ready!(Pin::new(&mut *b).poll_frame(cx)) {
+                Some(Ok(f)) if !f.is_data() => continue,
+                other => return Poll::Ready(other.map(|r| r.map_err(Into::into))),
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_none_or(|b| b.is_end_stream())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body
+            .as_ref()
+            .map(|b| b.size_hint())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for FromZone {
+    fn drop(&mut self) {
+        if let Some(b) = self.body.take() {
+            put(&self.shared.rest, b);
+        }
+    }
+}
+
+/// The body as the handler returned it, which may refuse on the way.
+struct Judged {
+    body: Body,
+    shared: Arc<Shared>,
+}
+
+impl http_body::Body for Judged {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let r = ready!(Pin::new(&mut self.body).poll_frame(cx));
+        Poll::Ready(match r {
+            Some(Err(e)) => Some(Err(match e.downcast::<Refusal>() {
+                Ok(r) => {
+                    let why = r.why.clone();
+                    put(&self.shared.refusal, *r);
+                    why.into()
+                }
+                Err(e) => e,
+            })),
+            other => other,
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// The server's body, and the connection it comes on.
+struct FromServer {
+    body: Incoming,
+    _conn: JoinSet<()>,
+    shared: Arc<Shared>,
+    rec: Requests,
+}
+
+impl Drop for FromServer {
+    fn drop(&mut self) {
+        // the server answered before it had the whole body, and then the handler refused it: the
+        // client sees the connection end
+        if let Some(r) = self.shared.refusal() {
+            self.rec.refuse(&r.why);
+        }
+    }
+}
+
+impl http_body::Body for FromServer {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.body)
+            .poll_frame(cx)
+            .map(|o| o.map(|r| r.map_err(Into::into)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Bytes of the client's connection, and when the last one moved.
+struct Meter {
+    t0: Instant,
+    up: AtomicU64,
+    down: AtomicU64,
+    last_ms: AtomicU64,
+}
+
+impl Meter {
+    fn new() -> Meter {
+        Meter {
+            t0: Instant::now(),
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn moved(&self, way: &AtomicU64, n: usize) {
+        if n > 0 {
+            way.fetch_add(n as u64, Ordering::Relaxed);
+            let ms = u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.last_ms.store(ms, Ordering::Relaxed);
+        }
+    }
+
+    fn bytes(&self) -> (u64, u64) {
+        (
+            self.up.load(Ordering::Relaxed),
+            self.down.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Done once no byte has moved for `idle`.
+    async fn idle(&self, idle: Duration) {
+        loop {
+            let last = self.t0 + Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+            if last.elapsed() >= idle {
+                return;
+            }
+            tokio::time::sleep_until((last + idle).into()).await;
+        }
+    }
+}
+
+/// The client's connection, with what was read of it already in front.
+struct Metered {
+    s: TcpStream,
+    first: Bytes,
+    meter: Arc<Meter>,
+}
+
+impl AsyncRead for Metered {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        if self.first.is_empty() {
+            ready!(Pin::new(&mut self.s).poll_read(cx, buf))?;
+        } else {
+            let n = self.first.len().min(buf.remaining());
+            buf.put_slice(&self.first.split_to(n));
+        }
+        self.meter
+            .moved(&self.meter.up, buf.filled().len() - before);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Metered {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.s).poll_write(cx, buf))?;
+        self.meter.moved(&self.meter.down, n);
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.s).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.s).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use sekimore_gw_egress::tls::{self, Ca};
+    use std::collections::VecDeque;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// A body that comes in pieces, as a handler's wrapper returns it.
+    struct Pieces(VecDeque<Result<&'static str, Refusal>>);
+
+    impl http_body::Body for Pieces {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            Poll::Ready(self.0.pop_front().map(|p| match p {
+                Ok(b) => Ok(Frame::data(Bytes::from(b))),
+                Err(r) => Err(r.into()),
+            }))
+        }
+    }
+
+    /// What a server that trusts nobody but answers everybody read, and what became of it.
+    async fn send(
+        pieces: Vec<Result<&'static str, Refusal>>,
+        trusts_it: bool,
+    ) -> (String, Result<StatusCode, String>, Option<Refusal>) {
+        let ca = Ca::new("server").unwrap();
+        let roots = std::env::temp_dir().join(format!(
+            "sekimore-gw-roots-{}-{trusts_it}-{}",
+            std::process::id(),
+            pieces.len()
+        ));
+        let other = Ca::new("other").unwrap();
+        std::fs::write(&roots, if trusts_it { ca.pem() } else { other.pem() }).unwrap();
+        let upstream_tls = tls::client(&roots);
+        std::fs::remove_file(&roots).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let acceptor = TlsAcceptor::from(ca.server("api.example").unwrap());
+        let server = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            if let Ok(mut s) = acceptor.accept(s).await {
+                let mut b = [0u8; 4096];
+                while !got.ends_with(b"0\r\n\r\n") {
+                    match s.read(&mut b).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+            String::from_utf8(got).unwrap()
+        });
+        let shared = Arc::new(Shared::default());
+        let r = Request::post("https://wrong.example/a?b=1")
+            .header("host", "wrong.example")
+            .header("connection", "x-hop")
+            .header("x-hop", "1")
+            .header("content-length", "3")
+            .body(Pieces(pieces.into()).boxed_unsync())
+            .unwrap();
+        let r = upstream_request("api.example", r, &shared).unwrap();
+        let out = exchange("api.example", &upstream_tls, tcp, r).await;
+        let out = out.map(|r| r.status());
+        (server.await.unwrap(), out, shared.refusal())
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_to_the_name_of_the_rules_whatever_the_handler_returns() {
+        let (got, out, refused) = send(vec![Ok("one"), Ok("two")], true).await;
+        assert_eq!(out, Ok(StatusCode::OK));
+        assert!(refused.is_none());
+        assert!(got.starts_with("POST /a?b=1 HTTP/1.1\r\n"), "{got}");
+        assert!(got.contains("host: api.example\r\n"), "{got}");
+        assert!(!got.contains("wrong.example") && !got.contains("x-hop"));
+        assert!(!got.contains("content-length"), "{got}");
+        assert!(got.ends_with("3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_in_the_middle_leaves_the_request_without_its_end() {
+        let no = Refusal::forbidden("not this branch");
+        let (got, out, refused) = send(vec![Ok("one"), Err(no), Ok("two")], true).await;
+        assert!(out.is_err());
+        assert_eq!(refused.unwrap().why, "not this branch");
+        assert!(!got.contains("two") && !got.ends_with("0\r\n\r\n"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_to_a_server_whose_certificate_is_not_good() {
+        let (got, out, _) = send(vec![Ok("secret")], false).await;
+        assert!(out.unwrap_err().contains("certificate"));
+        assert_eq!(got, "");
+    }
+
+    #[test]
+    fn headers_about_the_connection_stay_behind() {
+        let mut h = HeaderMap::new();
+        for (k, v) in [
+            ("connection", "close, X-Mine"),
+            ("x-mine", "1"),
+            ("proxy-connection", "keep-alive"),
+            ("transfer-encoding", "chunked"),
+            ("expect", "100-continue"),
+            ("upgrade", "h2c"),
+            ("accept", "*/*"),
+        ] {
+            h.append(k, v.parse().unwrap());
+        }
+        end_to_end(&mut h);
+        assert_eq!(h.keys().map(|k| k.as_str()).collect::<Vec<_>>(), ["accept"]);
+    }
+
+    #[tokio::test]
+    async fn idle_counts_from_the_last_byte() {
+        let (m, t0) = (Meter::new(), Instant::now());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        m.moved(&m.up, 3);
+        m.idle(Duration::from_millis(100)).await;
+        assert!(t0.elapsed() >= Duration::from_millis(159));
+        assert_eq!(m.bytes(), (3, 0));
+    }
+}

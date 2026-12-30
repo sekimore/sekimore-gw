@@ -26,6 +26,8 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   TCP 22 only to hosts in `allow_tcp` (`["git.example:22"]`), at addresses the gateway's DNS
   gave that tenant for that name. Open connections are closed when new rules no longer allow
   them, when their tenant is removed, and after 10 minutes without traffic.
+- For the names in `domain_handlers`, and no others, TLS is terminated and every request is judged
+  (below).
 - API on a unix socket (`/run/sekimore-gw/api.sock`, for root and the group
   `sekimore-gw-admin`; with `mode: managed` that group can create, stop and delete tenants).
   The CLI reads from it:
@@ -38,6 +40,50 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   sekimore-gw records tenant/sandbox/conn --last 20
   ```
 - Records of what each tenant did, kept on disk (below).
+
+## Judged requests
+
+By default the gateway sees the name of a TLS connection and no more. For a name with a handler it
+answers TLS itself, judges each request and sends it on over a checked TLS connection of its own:
+
+```yaml
+tenants:
+  - name: sandbox
+    ...
+    allow_domains: [pypi.org, github.com]
+    domain_handlers:
+      github.com: { handler: read-only }
+```
+
+| Handler | Lets through |
+|---|---|
+| `read-only` | `GET`, `HEAD`, `OPTIONS`, and `git clone` and `git fetch`; `git push` is refused |
+| `forward` | every request; it only records them |
+
+The zone has to trust the tenant's CA, for these names only:
+
+```
+sekimore-gw ca sandbox > sandbox-ca.crt     # on the gateway; or GET /v1/tenants/sandbox/ca
+```
+
+On Debian, put it in the zone as `/usr/local/share/ca-certificates/sekimore-gw.crt` and run
+`update-ca-certificates`.
+
+- **The CA is new after each start of the service**, and when a tenant is removed and added again: give
+  the zone the new certificate then. The key is in memory only and nothing gives it out. A reload keeps
+  the CA. One tenant's CA is not good for another's names.
+- The names are exact, in lower case, and have to be in `allow_domains` as well. They are not reachable
+  over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers` yet.
+- The real server's certificate is checked against `/etc/ssl/certs/ca-certificates.crt`, read at start
+  and on reload. If it is not good, nothing is sent and the client gets 502 with the reason.
+- HTTP/1.1 only. Bodies are streamed both ways, whatever their size. WebSocket and other upgrades do not
+  work. A connection is closed after 10 minutes without traffic, or 2 minutes without a next request.
+- A refusal is 403 with a line of text. 421: the `Host` is not the name of the TLS connection. 400: not
+  exactly one `Host`, or a path with `.`, `..`, an empty segment, a backslash, or a `/`, `\` or `%`
+  written with `%`. So an API that takes `feature%2Fx` in its path does not work through a handler yet.
+- `Authorization` and other headers the client sends go on as they are. They are not recorded.
+- A handler is a Rust type in [crates/handler](crates/handler/src/lib.rs): a request in, a refusal or
+  the request to send out.
 
 ## Managed mode
 
@@ -88,7 +134,7 @@ GET /v1/tenants
 - `instance` is a new value each time a tenant is created or started again, also after a restart
   of the gateway. `token` stands for the rules in force: a new random value at each create and start
   and after each apply, which returns the next one; a refusal does not change it. `null` while the
-  tenant is not running. If either is not what is there, the answer is 409 and nothing changes: a
+  tenant is not running, and while it is being stopped, when `state` can still be `up`. If either is not what is there, the answer is 409 and nothing changes: a
   request that arrives late does not undo a newer one. Read the tenant again and decide again.
 - `revision` counts the applies, for people to read. Nothing is decided by it. Nor by `label`, which
   is not signed either: whoever creates the tenant can write anything there.
@@ -256,7 +302,7 @@ What each tenant did, and what was done to the tenants, as numbered JSON lines u
 | Stream | |
 |---|---|
 | `tenant/<name>/dns` | names asked for, the answer and why; `forwarded` if an upstream was asked |
-| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes |
+| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes. For names with a handler also `request` with the operation, `request refused` and `request failed` |
 | `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
 | `tenant/<name>/first` | where it went and what it was refused, each once (below) |
 | `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and stops of the service |
@@ -332,7 +378,7 @@ GET /v1/records/tenant/sandbox/conn?after=5&limit=100
 
 ## Limits
 
-- Without terminating TLS the gateway sees only the SNI. A client can send an allowed SNI and a
+- Without terminating TLS (all names without a handler) the gateway sees only the SNI. A client can send an allowed SNI and a
   different `Host` inside TLS (domain fronting) to a service that routes on it; with ECH the
   SNI seen is the outer one. Allow only names whose service you trust not to front for others.
 - A wire interface is unguarded until the gateway moves it. Keep the host's network manager

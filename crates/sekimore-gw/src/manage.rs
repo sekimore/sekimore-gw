@@ -7,8 +7,7 @@
 //! Operations on one tenant run one after the other; those on different tenants do not wait for
 //! each other. Each runs to its end whether or not the caller is still there.
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -148,7 +147,14 @@ struct Target {
 /// 128 random bits.
 fn random() -> std::io::Result<Arc<str>> {
     let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    // waits for the kernel's pool, which may not be ready early at boot; /dev/urandom does not
+    // SAFETY: the pointer and the length are those of `b`.
+    while unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) } != b.len() as isize {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
     let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
     Ok(hex.into())
 }
@@ -578,6 +584,8 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     let (names, tcp) = set.counts();
     let rules = TenantRules {
         set,
+        // the rule documents have no handlers yet
+        handlers: BTreeMap::new(),
         applied: Some(applied.clone()),
     };
     // reading takes a while: the key can have been taken out of the file since
