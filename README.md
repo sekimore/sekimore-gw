@@ -305,7 +305,6 @@ POST /v1/requests:check
 - `approved_base64` is left out before the first approval. An approved copy that does not read
   any more is reported in `approved_error`, and every entry then counts as new.
 
-
 ## Secrets
 
 With `mode: managed` the gateway can add a secret to the requests to a host, so that the zone does not

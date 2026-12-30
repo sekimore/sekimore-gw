@@ -167,10 +167,6 @@ impl Binding {
 }
 
 impl Secrets {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// What there is for one zone, in the order of the document. `allows`: the names the
     /// document opens for that zone.
     pub(crate) fn of_zone(

@@ -33,7 +33,6 @@ use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
-use zeroize::Zeroize;
 
 use crate::events;
 use crate::http::{self, Request};
@@ -141,10 +140,8 @@ async fn handle(s: &mut UnixStream, state: Arc<State>) -> bool {
         Ok(Err(http::Error::Closed)) => return false,
         Ok(Ok(r)) if (r.method.as_str(), r.path.as_str()) == ("GET", events::PATH) => return true,
         Ok(Err(http::Error::Bad(code, why))) => (code, json!({"error": why})),
-        Ok(Ok(mut r)) => {
+        Ok(Ok(r)) => {
             let answer = route(&state, &r).await;
-            // an answer has the value of a secret in it
-            r.body.zeroize();
             if let Some((op, tenant)) = changes(&r) {
                 record::done(&state.records, "api", op, tenant, &answer);
             }
