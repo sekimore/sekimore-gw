@@ -171,39 +171,72 @@ What each tenant did, and what was done to the tenants, as numbered JSON lines u
 
 | Stream | |
 |---|---|
-| `tenant/<name>/dns` | names asked for, the answer and why |
-| `tenant/<name>/conn` | connections: `deny`, or `allow` (written before the first byte goes on) and `end` with the bytes |
+| `tenant/<name>/dns` | names asked for, the answer and why; `forwarded` if an upstream was asked |
+| `tenant/<name>/conn` | connections: `deny` (nothing left the gateway), `fail` (allowed, but not connected), or `allow` (written before the first byte goes on) and `end` with the bytes |
 | `tenant/<name>/guard` | what the wire guard dropped, counted every 10 seconds |
-| `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and reloads of the service |
+| `tenant/<name>/first` | where it went and what it was refused, each once (below) |
+| `gateway/manage` | tenants created, stopped, deleted; rules applied or refused; starts and stops of the service |
 
 ```
 GET /v1/records
-{"streams": [{"source": "tenant/sandbox", "stream": "conn", "live": true, "oldest": 1, "newest": 7,
-              "bytes": 1204, "limit": 8388608, "lost": 0, "error": null}, ...]}
+{"streams": [{"source": "tenant/sandbox.5f3a09c1", "tenant": "sandbox", "stream": "conn", "live": true,
+              "deleted": false, "oldest": 1, "newest": 7, "bytes": 1204, "limit": 67108864,
+              "lost": 0, "error": null}, ...]}
 
 GET /v1/records/tenant/sandbox/conn?after=5&limit=100
-{"source": "tenant/sandbox", "stream": "conn", ...,
+{"source": "tenant/sandbox.5f3a09c1", "stream": "conn", ...,
  "records": [{"seq": 6, "at_unix_ms": 1798675322005, "event": "deny", "conn": 3, "kind": "tls",
               "orig": "198.51.100.10:443", "name": "denied.example",
               "reason": "denied.example is not in allow_domains"}, ...],
  "next": null, "damaged": 0}
 ```
 
+- A tenant that is deleted and created again gets a new `source`; the records of the earlier one
+  stay under theirs. `tenant/<name>` means the one that is there, or else the last one. To read on,
+  use the `source` of the answer. A restart, or a stop without deleting, does not change it.
 - `next` is what to send as `after` for the page that follows, `null` on the last one. A page has
   at most 1000 records (100 without `limit`) and 1 MiB. Four are read at a time; more get 503.
-- `seq` goes on across restarts and when a deleted tenant's name is used again; order by it, not
-  by the time. `start` marks a new making of the tenant, with its `instance`.
+- `seq` goes on across restarts and is used once in a source; order by it, not by the time. An
+  `after` above the newest record gets 409: what you read before is not of this stream.
+  `start` marks a new making of the tenant, with its `instance`.
 - Not recorded: HTTP paths, queries, headers and bodies, and the text of rule documents. A `Host`
   with more in it than a name is recorded as `null`. All text is printable ASCII, the rest escaped.
-- Each stream has at most 8 MiB, all together 512 MiB (`records:` in `gateway.yml`); the oldest
-  segment goes first. A tenant fills only its own streams. The records of a deleted tenant stay
-  until there are more than 192 of them or a new tenant needs the room.
-- Recording never holds up traffic or decides about it. Above 1000 refusals (then 20 a second) or
-  2000 other records (then 100 a second) in a stream, or when the disk is full or does not answer,
-  records are left out. They are counted: in `lost`, in the status, and by a record `lost` in the
-  stream once it can be written. While records cannot be written the status is `degraded`.
-- `gateway/manage` is synced to the disk at each record; of the others a power failure can take
-  the last half minute.
+- Recording never holds up traffic or decides about it. What is over the rate of a stream, or finds
+  the disk full or not answering, is left out and counted: in `lost`, in the status, and by a
+  record `lost` in the stream once it can be written (`passed`: it had left the gateway; `stayed`:
+  refused, or answered from the cache). While records cannot be written the status is `degraded`;
+  the log says when that begins and ends.
+- `gateway/manage` and `first` are synced to the disk at each write; of the others a power failure
+  can take the last half minute.
+
+### How long they last
+
+- `dns`, `conn` and `guard` have up to 64 MiB each, all together 512 MiB (`records:` in
+  `gateway.yml`); the oldest segment goes first. A tenant fills only its own streams.
+- What left the gateway may take 100 records a second (2000 at once), what did not 20 (1000 at
+  once); a record above 256 bytes counts for its length. So a tenant can write 0.75 MiB to a stream
+  at once and then 1 MiB in 34 seconds, whatever it sends:
+
+  | Tenants there | Each stream, at most | if deleted ones left much | A flood pushes that out in |
+  |---|---|---|---|
+  | 1 | 64 MiB | 64 MiB | 35 minutes |
+  | 2 | 64 MiB | 36 MiB | 35 or 20 minutes |
+  | 4 | 36 MiB | 17 MiB | 20 or 9 minutes |
+  | 64 | 1 MiB | 1 MiB | seconds; what stays is `first` |
+
+- `first` is never pushed out by the tenant. It has one record for each verdict, kind, name (or
+  address, without one) and port, for up to 4096 allowed and 2048 refused; refusals do not take
+  room from the others. More are counted in `lost` and by `over` records. With a wildcard a tenant
+  can make up any number of allowed names, so there are also `rule` records, for each entry of the
+  rules: questions, connections, bytes sent and received, and about how many names are not listed.
+  One is written each time the bytes sent (from 64 KiB) or the names not listed have doubled, and
+  when the tenant is deleted, so the last one is right within a factor of two. The bytes of a
+  connection count when it ends. Names once listed are not listed again after a restart or when the
+  rules change; one that was refused and is allowed later is listed as both. `lost` counts here how
+  often something was not listed, not how many names.
+- The records of deleted tenants stay until there are more than 192 of them or the ones that are
+  there need the room: at most half of all of it, and `first` of a deleted one only for the
+  4 MiB and 1 MiB a stream that each of 64 tenants always has.
 
 ## Limits
 
