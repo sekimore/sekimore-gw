@@ -5,7 +5,7 @@ with the certificate of the folder. It remembers what is made. Standard library 
   forge.py DIR GIT_HOST [ADDRESS:PORT [plain]]        plain: without TLS
 
 DIR has server.pem, server.key, bad.pem, bad.key and repos/org/app.git; every other Host than
-GIT_HOST is the API's. Each request is a line of DIR/forge.log:
+GIT_HOST is the API's. A fetch from org/endless never ends. Each request is a line of DIR/forge.log:
   {"host", "method", "path", "auth": whether Authorization was there, and of the API the "body"}
 A request of the API without it is answered with 401. So is every one while there is a file DIR/revoked. A path that is not known: 404, and "unknown": true
 in the log. The replies are written from memory of GitHub's API, not recorded.
@@ -292,6 +292,17 @@ class Forge(Web):
             return self.reply(401, {"message": "Bad credentials"})
         if host == GIT_HOST:
             self.log(note)
+            if path.startswith("/org/endless"):
+                b"".join(self.pieces())
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    while True:
+                        self.wfile.write(b"10000\r\n" + b"x" * 65536 + b"\r\n")
+                except OSError:
+                    self.close_connection = True
+                    return
             return self.git(path, query)
         body = b"".join(self.pieces())
         if host == LOG_HOST:

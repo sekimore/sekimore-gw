@@ -22,9 +22,10 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::room::{Held, busy};
-use crate::stream::{IDLE, Push, kept, timed};
+use crate::stream::{IDLE, Push, kept, placed, timed};
 use crate::{
-    Ask, Unread, beginning, collect, request, response, sign_in_again, status, status_of, unsent,
+    Ask, GIT, Unread, beginning, collect, request, response, sign_in_again, status, status_of,
+    unsent,
 };
 
 const GIT_PROTOCOL: HeaderName = HeaderName::from_static("git-protocol");
@@ -38,6 +39,8 @@ const MAX_ANSWER: usize = 4 << 20;
 const START: usize = 2 << 20;
 /// How much of a push is judged at a time: inflated it is a thousand times as much at most.
 const PIECE: usize = 1 << 10;
+/// How long a request waits for others to end.
+const PLACE: Duration = Duration::from_secs(20);
 /// For the refs, or for the answer to a question.
 const SOON: Duration = Duration::from_secs(60);
 
@@ -73,6 +76,15 @@ pub async fn judge(
             return Err(Refusal::forbidden(why));
         }
         Some(git) => git.map_err(|d| refuse(&d))?,
+    };
+    let place = timeout(PLACE, ask.turns.git.clone().acquire_owned()).await;
+    let Ok(Ok(place)) = place else {
+        return Err(refuse(&Denied {
+            kind: "busy",
+            message: format!(
+                "{GIT} fetches and pushes of this zone are open already. Try it again when one has ended"
+            ),
+        }));
     };
     let sent = |h: &HeaderName| r.headers.get(h).and_then(|v| v.to_str().ok());
     let protocol = git.protocol(sent(&GIT_PROTOCOL));
@@ -120,7 +132,7 @@ pub async fn judge(
     };
     Ok(Verdict::Answer(Answer {
         operation: operation.into(),
-        response,
+        response: response.map(|b| placed(b, place)),
     }))
 }
 

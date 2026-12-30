@@ -1,7 +1,7 @@
 //! What a zone, or a forge that says nothing, can take from the others: time, memory, threads.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -428,6 +428,76 @@ async fn a_zone_that_takes_no_answers_leaves_room_for_others() {
     kept.pop();
     kept.pop();
     assert!(ask(&z).await.is_ok());
+}
+
+/// What passes is not counted as memory, but each connection has buffers.
+#[tokio::test(start_paused = true)]
+async fn so_many_fetches_are_open_at_once_in_a_zone() {
+    let room = Room::new(1 << 30);
+    // begins and does not end
+    let ends = Arc::new(AtomicBool::new(false));
+    let whole = ends.clone();
+    let up = Up::new(move |t| {
+        if t.starts_with("/repos") {
+            return says("[]");
+        }
+        if whole.load(Ordering::Relaxed) {
+            return says("all of it");
+        }
+        let parts = Parts(vec!["some", "more"], None);
+        Some(Response::new(parts.boxed_unsync()))
+    });
+    let (z, other) = (zone(&room), zone(&room));
+    let ask = |z: &Arc<ForgeHandler>, target: &str| {
+        let r = if target.contains("info/refs") {
+            Request::get(target)
+        } else {
+            Request::post(target)
+        };
+        let r = r.header("host", "git.example").body(full(Bytes::new()));
+        let (z, up) = (z.clone(), up.clone());
+        async move {
+            match z.judge(r.unwrap(), up).await {
+                Verdict::Answer(a) => Ok(a.response),
+                Verdict::Refuse(r) => {
+                    let text = String::from_utf8(r.response.body().to_vec()).unwrap();
+                    Err((r.response.status().as_u16(), String::from(r.why), text))
+                }
+                Verdict::Forward(_) => panic!(),
+            }
+        }
+    };
+    let (list, pack) = (
+        "/org/app.git/info/refs?service=git-upload-pack",
+        "/org/app.git/git-upload-pack",
+    );
+    let mut open = Vec::new();
+    for i in 0..64 {
+        open.push(ask(&z, if i % 2 == 0 { list } else { pack }).await.unwrap());
+    }
+    for target in [list, pack, REFS] {
+        let (status, why, text) = ask(&z, target).await.unwrap_err();
+        assert_eq!((status, why.as_str()), (503, "busy"));
+        assert!(
+            text.contains("64 fetches and pushes of this zone"),
+            "{text}"
+        );
+    }
+    // the API of the same zone, and another zone
+    assert_eq!(call(&z, &up, "api.example", PULLS, None).await.0, 200);
+    assert!(ask(&other, pack).await.is_ok());
+    // one that waits gets the place of one that goes
+    let waits = tokio::spawn(ask(&z, pack));
+    sleep(Duration::from_secs(5)).await;
+    assert!(!waits.is_finished());
+    open.pop();
+    open.push(waits.await.unwrap().unwrap());
+    // read to its end, a fetch has its place no longer, even if it is still there
+    open.pop();
+    ends.store(true, Ordering::Relaxed);
+    let mut ended = ask(&z, pack).await.unwrap();
+    while ended.body_mut().frame().await.is_some() {}
+    assert!(ask(&z, pack).await.is_ok());
 }
 
 #[tokio::test]
