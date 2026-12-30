@@ -2274,6 +2274,97 @@ fn an_operation_of_several_steps_keeps_to_what_was_asked() {
 }
 
 /// A program tells a rule's refusal, the forge's and a limit apart by `kind` alone.
+/// A forge that fails at a change can have made it, and a client that sends it again does it twice.
+#[test]
+fn a_change_the_forge_fails_at_may_have_been_made() {
+    let f = forge(
+        "pr:read, pr:create, pr:merge, issue:read, issue:comment, issue:check, project:read, project:update_item, issue:update",
+        "",
+    );
+    let end = |r: Ran| {
+        let v = r.json();
+        let message = v["message"].as_str().unwrap().to_string();
+        let kind = v["kind"].as_str().unwrap().to_string();
+        (r.end.unwrap().status, kind, message)
+    };
+    for status in [500, 502, 504] {
+        let (new, t) = (json!({"body": "x"}), "/repos/org/app/issues/5/comments");
+        let r = http(&f, "POST", t, new.clone(), |what, _| match what {
+            "GET /repos/org/app/issues/5" => ok(issue(5, false)),
+            _ => Canned(status, None, "<html>Bad Gateway</html>".into()),
+        });
+        let (s, kind, message) = end(r);
+        assert_eq!((s, &kind[..]), (status, "maybe_done"), "{message}");
+        assert!(
+            message.contains("look before you send it again"),
+            "{message}"
+        );
+        // the question before it changed nothing, nor does a list
+        let r = http(&f, "POST", t, new, |_, _| {
+            Canned(status, None, String::new())
+        });
+        assert_eq!(end(r).1, "upstream");
+        let r = http(&f, "GET", "/repos/org/app/pulls", Value::Null, |_, _| {
+            Canned(status, None, String::new())
+        });
+        assert_eq!(end(r).1, "upstream");
+        let r = named(
+            &f,
+            "issue.check",
+            json!({"repo": "org/app", "number": 5, "checked": true, "match": "build"}),
+            |what, _| match what {
+                "GET /repos/org/app/issues/5" => {
+                    let mut v = issue(5, false);
+                    v["body"] = "- [ ] build it".into();
+                    ok(v)
+                }
+                _ => Canned(status, None, String::new()),
+            },
+        );
+        assert_eq!(end(r).1, "maybe_done");
+        let r = named(
+            &f,
+            "pr.ready",
+            json!({"repo": "org/app", "number": 7}),
+            |what, _| match what {
+                "GET /repos/org/app/pulls/7" => ok(json!({"number": 7, "node_id": "N"})),
+                _ => Canned(status, None, String::new()),
+            },
+        );
+        assert_eq!(end(r).1, "maybe_done");
+    }
+    // a refusal is one
+    let r = http(
+        &f,
+        "POST",
+        "/repos/org/app/pulls",
+        json!({"title": "t", "head": "me/x", "base": "main"}),
+        |_, _| Canned(422, None, "{\"message\":\"Validation Failed\"}".into()),
+    );
+    assert_eq!(end(r).1, "upstream");
+}
+
+#[test]
+fn how_many_items_match_is_said_in_full() {
+    let f = forge("issue:check", "");
+    for (count, more) in [(2, false), (10, false), (30, true)] {
+        let body = "- [ ] build it\n".repeat(count);
+        let r = named(
+            &f,
+            "issue.check",
+            json!({"repo": "org/app", "number": 5, "checked": true, "match": "build"}),
+            move |_, _| {
+                let mut v = issue(5, false);
+                v["body"] = body.clone().into();
+                ok(v)
+            },
+        );
+        let why = r.end.unwrap_err().message;
+        assert!(why.starts_with(&format!("{count} items match")), "{why}");
+        assert_eq!(why.ends_with('…'), more, "{why}");
+    }
+}
+
 #[test]
 fn every_error_has_a_kind() {
     let f = forge("pr:read, ci:read, project:read", "");
@@ -2293,14 +2384,21 @@ fn every_error_has_a_kind() {
     for (status, body) in [
         (404, text("Not Found")),
         (403, text("Resource not accessible by integration")),
+        (403, text("Must have admin rights to Repository.")),
         (422, text("Validation Failed")),
         (500, String::new()),
         (502, "<html>Bad Gateway</html>".into()),
         (503, "[1]".into()),
     ] {
-        let (s, kind, v) = ask(pulls, status, None, body);
-        assert_eq!((s, &kind[..]), (status, "upstream"), "{v}");
-        assert!(v.get("retry_after").is_none());
+        // also when it was the last answer for this hour
+        for left in [None, Some("retry 9")]
+            .into_iter()
+            .take(1 + usize::from(status == 403))
+        {
+            let (s, kind, v) = ask(pulls, status, left, body.clone());
+            assert_eq!((s, &kind[..]), (status, "upstream"), "{v}");
+            assert!(v.get("retry_after").is_none());
+        }
     }
     let limit = "API rate limit exceeded for user ID 1.";
     let second = "You have exceeded a secondary rate limit.";
@@ -2467,4 +2565,33 @@ fn null_is_as_leaving_it_out() {
     let sent = r.sent.last().unwrap();
     let body = sent.body.as_ref().unwrap();
     assert_eq!((sent.method, body), ("PATCH", &json!({"milestone": null})));
+}
+
+/// The forge refuses a note over several lines that begins where it ends.
+#[test]
+fn a_note_on_one_line_has_no_beginning_of_its_own() {
+    let f = forge("pr:read, pr:review", "");
+    for (more, kept) in [
+        (json!({}), false),
+        (json!({"side": "RIGHT"}), false),
+        (json!({"start_side": "RIGHT"}), false),
+        (json!({"side": "LEFT"}), false),
+        (json!({"side": "LEFT", "start_side": "LEFT"}), false),
+        // from the old line to the new one
+        (json!({"start_side": "LEFT"}), true),
+        (json!({"side": "RIGHT", "start_side": "LEFT"}), true),
+    ] {
+        let mut note = json!({"path": "a", "line": 3, "start_line": 3, "body": "x"});
+        for (k, v) in more.as_object().unwrap() {
+            note[k] = v.clone();
+        }
+        let args = json!({"repo": "org/app", "number": 7, "event": "COMMENT", "comments": [note]});
+        let r = named(&f, "pr.review", args, |_, _| ok(json!({"id": 1})));
+        let sent = r.sent.last().unwrap().body.as_ref().unwrap();
+        assert_eq!(
+            sent["comments"][0].get("start_line").is_some(),
+            kept,
+            "{more}"
+        );
+    }
 }

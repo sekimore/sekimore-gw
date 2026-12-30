@@ -163,6 +163,8 @@ pub struct Exchange {
     wait: Wait,
     /// The branch to delete after the merge; its commit once that is known
     delete: Option<(String, String)>,
+    /// The reply at hand is to the change itself
+    changed: bool,
 }
 
 fn perm(name: &str) -> Result<Permission, Denied> {
@@ -215,6 +217,7 @@ impl Exchange {
                 what: What::Own(own),
                 wait: Wait::Main,
                 delete: None,
+                changed: false,
             };
             return Ok((exchange, Step::Send(first)));
         }
@@ -278,6 +281,7 @@ impl Exchange {
             },
             wait,
             delete: None,
+            changed: false,
         };
         Ok(match (board, issue) {
             (Some(b), None) => {
@@ -459,6 +463,7 @@ impl Exchange {
                 what: What::Rest { call, repo },
                 wait,
                 delete,
+                changed: false,
             },
             step,
         ))
@@ -508,6 +513,7 @@ impl Exchange {
 
     /// Takes the reply to the last step and gives the next one.
     pub fn reply(&mut self, r: Reply<'_>, redactor: &Redactor) -> Result<Step, Denied> {
+        self.changed = self.is_writing();
         let wait = std::mem::replace(&mut self.wait, Wait::Main);
         if let Wait::Fetched(from, hops) = wait {
             return self.fetched(r, redactor, &from, hops);
@@ -949,7 +955,7 @@ impl Exchange {
                 let text = String::from_utf8_lossy(r.body);
                 json!({"message": format!("the forge answers {}: {}", r.status, plain(&text))})
             });
-            return fault(r, v, redactor);
+            return fault(r, v, self.changed, redactor);
         }
         let Ok(mut v) = read else {
             // as text nothing in it could be judged: whose it is, or whether it is all
@@ -1044,7 +1050,7 @@ impl Exchange {
                     ));
                 }
                 if failed {
-                    return fault(Reply { status: 422, ..r }, v, redactor);
+                    return fault(Reply { status: 422, ..r }, v, false, redactor);
                 }
             }
             _ => {}
@@ -1148,7 +1154,8 @@ const OWNERS_HINT: &str = "This may not be possible with a fine-grained token, w
 const BOARD_HINT: &str = "A board of a person may not be reachable with a fine-grained token";
 
 /// The error of a forge as the zone gets it: what it says, with a `kind` like the gateway's own.
-fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> {
+/// `changed`: it is the answer to a change. A forge that fails at one can have made it.
+fn fault(r: Reply<'_>, v: Value, changed: bool, redactor: &Redactor) -> Result<Answer, Denied> {
     let mut v = if v.is_object() {
         v
     } else {
@@ -1166,7 +1173,8 @@ fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> 
     }
     let limited = r.status == 429
         || says("rate limit")
-        || r.status == 403 && r.retry_after.is_some()
+        // every answer counts what is left, also one that refuses for another reason
+        || r.status == 403 && r.retry_after.is_some() && !(says("not accessible") || says("must have"))
         || v.pointer("/errors/0/type").and_then(Value::as_str) == Some("RATE_LIMITED");
     let mut status = r.status;
     let mut kind = "upstream";
@@ -1179,6 +1187,15 @@ fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> 
     if v.get("message").is_none_or(|m| !m.is_string()) {
         let first = v.pointer("/errors/0/message").and_then(Value::as_str);
         v["message"] = first.unwrap_or("the forge refuses this").into();
+    }
+    if changed && status >= 500 {
+        kind = "maybe_done";
+        let says = v.get("message").and_then(Value::as_str);
+        v["message"] = format!(
+            "{} (the forge answers {status}. {MAYBE_DONE})",
+            says.unwrap_or_default()
+        )
+        .into();
     }
     v["kind"] = kind.into();
     redactor.json(&mut v);
