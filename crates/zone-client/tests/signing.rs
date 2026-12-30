@@ -177,6 +177,66 @@ fn commits_and_tags_with_a_message_are_signed_without_a_setting_of_the_person() 
     }
 }
 
+/// A `.gitconfig` that came from the host names what only the host has.
+#[test]
+fn a_persons_own_settings_are_no_obstacle() {
+    let ip = "127.0.0.8";
+    let z = Zone::new(ip, "ed25519");
+    z.gateway(ip);
+    ok(z.cmd("ssh-keygen")
+        .args(["-q", "-N", "", "-t", "ed25519", "-f", "other"]));
+    fs::remove_file(z.dir.join("other")).unwrap();
+    let other = fs::read_to_string(z.dir.join("other.pub")).unwrap();
+    let at = |f: &str| z.dir.join(f).display().to_string();
+    let program = at("sekimore");
+    let last = format!(
+        "[gpg]\nformat = ssh\n[gpg \"ssh\"]\nprogram = {program}\ndefaultKeyCommand = {program} -Y key\n"
+    );
+    fs::write(z.dir.join("last"), last).unwrap();
+    // as the bundle's variables do
+    let last_one = |mut c: Command| {
+        c.env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "include.path")
+            .env("GIT_CONFIG_VALUE_0", at("last"));
+        c
+    };
+    for own in [
+        format!("user.signingKey={}", at("key.pub")),
+        format!("user.signingKey={}", at("other.pub")),
+        format!("user.signingKey={}", at("other")),
+        "user.signingKey=~/.ssh/not_here.pub".into(),
+        "user.signingKey=0123456789ABCDEF".into(),
+        format!("user.signingKey={}", other.trim()),
+        format!("user.signingKey=key::{}", other.trim()),
+        "gpg.format=openpgp".into(),
+        "gpg.ssh.program=/opt/1Password/op-ssh-sign".into(),
+        "gpg.ssh.defaultKeyCommand=false".into(),
+    ] {
+        let (name, value) = own.split_once('=').unwrap();
+        let old = fs::read(z.dir.join(".gitconfig")).unwrap();
+        ok(z.cmd("git").args(["config", "--global", name, value]));
+        ok(&mut last_one(z.commit()));
+        let v = out(&mut last_one(z.git(&["verify-commit", "HEAD"])));
+        assert!(v.status.success(), "{own}: {v:?}");
+        fs::write(z.dir.join(".gitconfig"), old).unwrap();
+    }
+}
+
+/// An agent that the person brought into the container has a key: it is used if git names it.
+#[test]
+fn a_key_of_an_agent_in_the_container_is_the_persons_choice() {
+    let ip = "127.0.0.9";
+    let z = Zone::new(ip, "ed25519");
+    z.gateway(ip);
+    let own = Zone::new("127.0.0.10", "ed25519");
+    let key = own.dir.join("key.pub").display().to_string();
+    ok(&mut z.git(&["config", "user.signingkey", &key]));
+    ok(z.commit().env("SSH_AUTH_SOCK", own.dir.join("agent")));
+    let signers = own.dir.join("signers").display().to_string();
+    let v = format!("gpg.ssh.allowedSignersFile={signers}");
+    ok(&mut z.git(&["-c", &v, "verify-commit", "HEAD"]));
+}
+
 #[test]
 fn a_key_of_the_zones_own_does_not_go_to_the_gateway() {
     let z = Zone::new("127.0.0.4", "ed25519");
@@ -204,6 +264,8 @@ fn what_the_gateway_says_reaches_the_person() {
     let shown = [vec![12, 0, 0, 0, 1], framed(&blob), framed(b"")].concat();
     let empty = Arc::new(AtomicBool::new(false));
     let none = empty.clone();
+    let folders = Arc::new(AtomicUsize::new(0));
+    let (kept, tmp) = (folders.clone(), z.dir.join("tmp"));
     std::thread::spawn(move || {
         for c in l.incoming() {
             let mut c = c.unwrap();
@@ -215,7 +277,13 @@ fn what_the_gateway_says_reaches_the_person() {
                     11 if none.load(Ordering::SeqCst) => vec![12, 0, 0, 0, 0],
                     11 => shown.clone(),
                     27 => [vec![6], framed(b"because\x1b of this")].concat(),
-                    _ => vec![5],
+                    _ => {
+                        // ssh-keygen has the socket and the key: an interrupted one leaves nothing
+                        let left = fs::read_dir(&tmp).unwrap().map(|f| f.unwrap().file_name());
+                        let left = left.filter(|n| n.to_string_lossy().starts_with("sekimore"));
+                        kept.fetch_add(left.count(), Ordering::SeqCst);
+                        vec![5]
+                    }
                 };
                 c.write_all(&framed(&a)).unwrap();
             }
@@ -226,6 +294,7 @@ fn what_the_gateway_says_reaches_the_person() {
         e.contains("sekimore: not signed: because  of this\n"),
         "{e}"
     );
+    assert_eq!(folders.load(Ordering::SeqCst), 0, "a folder while it signs");
     empty.store(true, Ordering::SeqCst);
     let e = fails(&mut z.commit());
     assert!(e.contains("sekimore: because  of this\n"), "{e}");
@@ -235,8 +304,9 @@ fn what_the_gateway_says_reaches_the_person() {
 fn a_commit_that_is_not_signed_fails_and_says_why() {
     let z = Zone::new("127.0.0.5", "ed25519");
     let e = fails(&mut z.commit());
+    assert!(e.contains("does not run now"), "{e}");
     assert!(
-        e.contains("git_signing is not in its approved rules"),
+        e.contains("user.signingKey is missing: do not set it"),
         "{e}"
     );
 
@@ -255,7 +325,7 @@ fn a_commit_that_is_not_signed_fails_and_says_why() {
     ok(&mut z.commit());
     ok(z.host("ssh-add").arg("-q").arg("-D"));
     let e = fails(&mut z.commit());
-    assert!(e.contains("not signed"), "{e}");
+    assert!(e.contains("does not show a key"), "{e}");
     z.nothing_left();
 
     fs::remove_file(z.dir.join("services.json")).unwrap();

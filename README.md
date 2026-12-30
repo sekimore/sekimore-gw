@@ -105,9 +105,11 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
            {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
+           {"path": "gitconfig-signing", "mode": "0444", "content_base64": "..."},
+           {"path": "allowed_signers", "mode": "0444", "content_base64": "..."},
            {"path": "services.json", "mode": "0444", "content_base64": "..."},
            {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
- "env": []}
+ "env": [{"name": "GIT_CONFIG_COUNT", "value": "1"}, ...]}
 ```
 
 DIR is a folder on the gateway's side that no container can write to, itself or above it: a link there
@@ -115,8 +117,10 @@ would be followed.
 
 `sekimore` is [the command for the zone](#the-command-in-a-zones-container), about 4 MB.
 
-No private key and no secret is in it, and nothing in it runs by itself. `env` is for variables the
-approved rules name; they cannot name any yet.
+No private key and no secret is in it, and nothing in it runs by itself. `env` is
+for the container's environment, for every program and shell in it. It is the same for all rules. Its
+three variables have git read `gitconfig-signing` after all other settings (below); a container that sets
+`GIT_CONFIG_COUNT` itself has to add them to its own.
 
 The container gets the files at exactly `folder`, in place of all that was there, read-only, before its
 first program runs. Then, as root (Debian and Ubuntu, with the package `ca-certificates`):
@@ -141,8 +145,10 @@ git config --system --get-all include.path | grep -qxF /opt/sekimore/gateway/git
   - when the tenant has a new `instance`: after a restart of the gateway, or when it was stopped or
     deleted and made again. With `mode: standalone` `instance` is `null`: after each restart
   - after rules that change `domain_handlers`, or port 22 of such a name
+  - after `git_signing` was turned on or off
 
-  Until then exactly the names with a handler fail, with a certificate error.
+  Until then exactly the names with a handler fail, with a certificate error. After `git_signing` was
+  turned off every commit fails, and says so; after it was turned on none is signed.
 - Programs that start later (git, curl) read the new certificate. One that runs on, such as a server or
   an editor, may keep what it read at its start, and has to be started again.
 - Programs that bring their own list of CAs do not look at the system's: Node.js, and Python packages
@@ -411,8 +417,24 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
   and every tag with a message (`git tag -m`; with `-a` git wants `-s` as well). No setting and no variable
   of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian)
   and git 2.34 or later; 2.34 itself (Ubuntu 22.04) signs with Ed25519 and RSA keys only. A repository or a
-  user can turn it off with `commit.gpgSign = false`, or name a key of the zone's own as a file.
-- **When it cannot be signed, `git commit` fails** and says why.
+  user can turn it off with `commit.gpgSign = false`.
+- **A `.gitconfig` that came from the host is no obstacle.** `user.signingKey` often names what the
+  container does not have: a `.pub` file, a GPG key, a key as text. The gateway's key signs then. A key
+  the container does have is used instead: a private key in a file, or one in an agent at
+  `SSH_AUTH_SOCK` there.
+- Without the bundle's `env` three settings of a person still win and make commits fail: take
+  `gpg.format`, `gpg.ssh.program` (1Password sets it) and `gpg.ssh.defaultKeyCommand` out of the
+  container's `~/.gitconfig` then. With `env` a GPG key of the container's own needs
+  `git -c gpg.format=openpgp`.
+- **When it cannot be signed, `git commit` fails** and says why. Git may add that `user.signingKey` is
+  missing: do not set it.
+- `git log --show-signature` says whose key it is, and "No principal matched": neither git nor the gateway
+  knows the person. For `git verify-commit` to succeed, make a list:
+
+  ```
+  echo "me@example.com $(/opt/sekimore/gateway/sekimore -Y key | sed 's/^key:://')" > ~/.allowed_signers
+  git config --global gpg.ssh.allowedSignersFile ~/.allowed_signers
+  ```
 
 The agent is reached over a stream that the host opens: a program there connects to
 `/run/sekimore-gw/signing.sock` (root only), takes one request of the agent protocol at a time and
@@ -424,6 +446,7 @@ its request or came unasked; the program then opens a new one.
 
 Each tenant has
 
+- 16 connections that are served at once; more wait
 - one request at a time with the agent or waiting for it, in turn with the other tenants. When those are
   slow it waits, and is not refused
 - 200 requests at once and then 4 a second (a commit is three), and 2,000 signatures in the 24 hours
