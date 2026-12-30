@@ -38,7 +38,7 @@ class Web(http.server.BaseHTTPRequestHandler):
             while True:
                 n = int(self.rfile.readline(), 16)
                 if n == 0:
-                    self.rfile.readline()
+                    self.trailers = [t.decode().strip() for t in iter(self.rfile.readline, b"\r\n")]
                     return
                 yield self.rfile.read(n)
                 self.rfile.readline()
@@ -71,6 +71,12 @@ class Web(http.server.BaseHTTPRequestHandler):
             for _ in range(BIG >> 16):
                 self.wfile.write(b"10000\r\n" + b"x" * 65536 + b"\r\n")
             return self.wfile.write(b"0\r\n\r\n")
+        if path == "/hop":
+            return self.answer(200, b"x", ("Connection", "X-Hop"), ("X-Hop", "1"), ("Keep-Alive", "timeout=1"), ("X-End", "1"))
+        if path == "/switch":
+            self.send_response(101)
+            self.send_header("Upgrade", "x")
+            return self.end_headers()
         if path == "/redirect":
             return self.answer(302, b"", ("Location", "https://denied.example/x"))
         h, n = hashlib.sha256(), 0
@@ -78,7 +84,7 @@ class Web(http.server.BaseHTTPRequestHandler):
             h.update(b)
             n += len(b)
         self.answer(200, json.dumps({"method": self.command, "path": self.path, "bytes": n, "sha256": h.hexdigest(),
-                                     "headers": dict(self.headers.items())}).encode())
+                                     "headers": dict(self.headers.items()), "trailers": getattr(self, "trailers", [])}).encode())
 
     do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do
 
@@ -213,7 +219,7 @@ def reload():
 
 def raw_tls(z, data, name="read.example"):
     """Sends bytes over TLS as they are; the status lines that came back."""
-    code = ("import socket,ssl,sys\n"
+    code = ("import re,socket,ssl,sys\n"
             "c=ssl.create_default_context(cafile=sys.argv[1])\n"
             "s=c.wrap_socket(socket.create_connection((sys.argv[2],443),5),server_hostname=sys.argv[2])\n"
             "s.settimeout(2); s.sendall(sys.stdin.buffer.read()); b=b''\n"
@@ -223,7 +229,7 @@ def raw_tls(z, data, name="read.example"):
             "    if not r: break\n"
             "    b+=r\n"
             "except OSError: pass\n"
-            "print(','.join(l.split()[1].decode() for l in b.split(b'\\r\\n') if l.startswith(b'HTTP/1.1 ')))\n")
+            "print(','.join(re.findall('HTTP/1.1 ([0-9]+) ', b.decode())))\n")
     p = sh("ip", "netns", "exec", "zone-" + z, "python3", "-c", code, "%s/ca-%s.pem" % (D, z), name, input=data)
     return p.stdout.strip() or p.stderr.strip()[-200:]
 
@@ -314,6 +320,15 @@ m1 = peak()
 c("memory (MiB)", m1 - m0, lambda n: n < 20)
 c.done("clone and push of a pack of 40 MiB each, git's own client and server; the push to a read-only name: refused with 403; the service's peak memory grew from %d to %d MiB" % (m0, m1))
 
+OVERRIDES = ["X-HTTP-Method", "X-HTTP-Method-Override", "X-Method-Override", "X-Original-URL", "X-Rewrite-URL"]
+TRAILERS = ("import socket,ssl,sys\n"
+            "c=ssl.create_default_context(cafile=sys.argv[1])\n"
+            "s=c.wrap_socket(socket.create_connection(('all.example',443),5),server_hostname='all.example')\n"
+            "s.sendall(b'POST /api HTTP/1.1\\r\\nHost: all.example\\r\\nConnection: close\\r\\nTrailer: Authorization\\r\\n'\n"
+            "  b'Transfer-Encoding: chunked\\r\\n\\r\\n3\\r\\nabc\\r\\n0\\r\\nAuthorization: Bearer x\\r\\n\\r\\n')\n"
+            "b=b''.join(iter(lambda: s.recv(65536), b''))\n"
+            "print(b.split(b'\\r\\n\\r\\n',1)[1].decode())\n")
+
 # --- tls.api: what API clients send
 c = Checks("tls.api")
 body = os.urandom(3 << 20)
@@ -334,6 +349,22 @@ c("POST, chunked", got(curl("a", "-H", "Expect:", "-H", "Transfer-Encoding: chun
 t = time.time()
 c("Expect: 100-continue", got(curl("a", "-H", "Expect: 100-continue", "--expect100-timeout", "20", "--data-binary", "@%s/body" % D, "https://all.example/api")), want)
 c("did not wait for it to time out", time.time() - t, lambda s: s < 10)
+for m in ("GET", "DELETE"):
+    for how in ([], ["-H", "Transfer-Encoding: chunked"]):
+        r = curl("a", "-X", m, "-H", "Expect:", *how, "--data-binary", "@%s/body" % D, "https://all.example/api")
+        c("%s with a body %s" % (m, how), got(r), want)
+c("HEAD with a body, chunked", raw_tls("a", "HEAD /headbody HTTP/1.1\r\nHost: all.example\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "all.example"), "200")
+c("HEAD: its body went on", [k.lower() for k, _ in server_saw()[-1][2] if k.lower() == "transfer-encoding"], ["transfer-encoding"])
+code, said = curl("a", "-i", "https://read.example/hop")
+said = said.lower()
+c("headers of the server's connection stay behind", (code, "x-end: 1" in said, [h for h in ("x-hop", "keep-alive") if h in said]), ("200", True, []))
+code, said = curl("a", "https://read.example/switch")
+c("a change of the protocol", (code, "changed the protocol" in said), ("502", True))
+r = zone("a", "python3", "-c", TRAILERS, D + "/ca-a.pem")
+c("trailers are dropped", (json.loads(r.stdout or "{}").get("bytes"), json.loads(r.stdout or "{}").get("trailers")), (3, []))
+r = curl("a", *[x for h in OVERRIDES for x in ("-H", h + ": DELETE")], "https://read.example/api")
+c("nothing that changes the method or the path", [h for h in OVERRIDES if h.lower() in r[1].lower()], [])
+c("a query without a path", raw_tls("a", "GET https://all.example?x=1 HTTP/1.1\r\nHost: all.example\r\nConnection: close\r\n\r\n", "all.example"), "200")
 c("HEAD", curl("a", "-I", "https://read.example/api?x=1")[0], "200")
 c("HTTP/1.0", curl("a", "-0", "https://read.example/api")[0], "200")
 r = zone("a", "curl", "--cacert", D + "/ca-a.pem", "-sS", "-o", "/dev/null", "-w", "%{size_download} %{http_code} %{num_connects} ", "https://read.example/big", "-o", "/dev/null", "https://read.example/api")
@@ -368,6 +399,8 @@ for what, data, want in (
         ("encoded ..", "GET /a/%2e%2e/x HTTP/1.1\r\nHost: read.example\r\n\r\n", "400"),
         ("encoded /", "GET /a%2fx HTTP/1.1\r\nHost: read.example\r\n\r\n", "400"),
         ("empty segment", "GET //x HTTP/1.1\r\nHost: read.example\r\n\r\n", "400"),
+        ("..;", "GET /a/..;/x HTTP/1.1\r\nHost: read.example\r\n\r\n", "400"),
+        ("gzip, chunked", ok + "Transfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "400"),
         ("CONNECT", "CONNECT read.example:443 HTTP/1.1\r\nHost: read.example\r\n\r\n", "400"),
         ("a bare LF in a header", ok + "X: a\nb\r\n\r\n", lambda s: s in ("400", "")),
         ("a folded header", ok + "X: a\r\n b\r\n\r\n", lambda s: s in ("400", "")),
@@ -436,19 +469,42 @@ want = {"git-fetch", "read", "forward"}
 for _ in range(50):
     v = api("GET", "/v1/records/tenant/a/conn?limit=1000")[1]["records"]
     req = [r for r in v if r["event"] == "request"]
-    if want <= {r.get("operation") for r in req} and any(r["event"] == "request failed" for r in v):
+    if want <= {r.get("operation") for r in req} and any(r["event"] == "request failed" and "certificate" in r["reason"] for r in v):
         break
     time.sleep(0.1)
 c("operations", {r.get("operation") for r in req}, want)
 c("where to", {r["to"] for r in req}, {SERVER + ":443"})
 c("refused", {r["reason"] for r in v if r["event"] == "request refused"}, lambda s: any("only reading" in x for x in s) and any("git push" in x for x in s))
-c("failed", [r["reason"] for r in v if r["event"] == "request failed"], lambda s: s and "certificate" in s[0])
+c("failed", [r["reason"] for r in v if r["event"] == "request failed"], lambda s: any("certificate" in x for x in s))
 c("the handler", {(r["name"], r["handler"]) for r in req} >= {("read.example", "read-only"), ("all.example", "forward")}, True)
 c("a client without the CA", [r["reason"] for r in v if r["event"] == "fail"], lambda s: any(x.startswith("TLS with the client") for x in s))
 c("the bytes of the push", max(r["up"] or 0 for r in v if r["event"] == "end"), lambda n: n > BIG)
 everything = json.dumps(v) + open(LOG).read()
 c("no path or query", [w for w in ("/git/", "o/r.git", "/api", "a=b", "X-Mine") if w in everything], [])
 c.done("each request with its operation or why not, never its path or query, in the records and in the log")
+
+# --- tls.flood: many refused requests on one connection
+c = Checks("tls.flood")
+
+
+def lines():
+    return [x for x in open(LOG) if x.startswith("request tenant=a ")]
+
+
+rules_file()
+reload()
+time.sleep(5.5)  # the budget is full again
+n = len(lines())
+many = 3000
+c("all answered", raw_tls("a", "POST /x HTTP/1.1\r\nHost: read.example\r\n\r\n" * many).count("403"), many)
+grown = len(lines()) - n
+c("lines in the log", grown, lambda x: 90 <= x <= 250)
+curl("a", "https://read.example/after")
+c("a permitted one has its line meanwhile", "allow operation=read" in lines()[-1], True)
+time.sleep(1)
+curl("a", "-d", "x", "https://read.example/x")
+c("and how many had none is said", "refused lines suppressed before this one: " in lines()[-1], True)
+c.done("%d refused requests on one connection: %d lines in the log, and the next one says how many had none; a permitted request in between has its line" % (many, grown))
 
 gw.kill()
 gw.wait()
