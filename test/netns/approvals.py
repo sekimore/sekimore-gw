@@ -37,9 +37,18 @@ def narrow(z):
     return r
 
 
+def reloads():
+    """How many the service has ended, as it says in its log."""
+    return sum(l.startswith(("reloaded ", "reload refused")) for l in open(LOG, errors="replace"))
+
+
 def hup():
+    n = reloads()
     gw.send_signal(signal.SIGHUP)
-    time.sleep(0.5)
+    for _ in range(1000):
+        if reloads() > n:
+            break
+        time.sleep(0.01)
     return api("GET", "/v1/status")[1]
 
 
