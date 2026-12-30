@@ -231,6 +231,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -551,6 +552,7 @@ dependencies = [
  "sekimore-gw-core",
  "sekimore-gw-dns",
  "sekimore-gw-egress",
+ "sekimore-gw-forge",
  "sekimore-gw-handler",
  "sekimore-gw-net",
  "sekimore-gw-records",

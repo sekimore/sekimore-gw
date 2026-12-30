@@ -18,6 +18,7 @@ use sekimore_gw_dns::wire::{self, Upstream};
 use sekimore_gw_egress::judge::{self, Kind, Rules, Verdict};
 use sekimore_gw_egress::tls::Ca;
 use sekimore_gw_egress::{Peek, host, sni};
+use sekimore_gw_forge::relay::Relay;
 use sekimore_gw_net::sock::{self, Listeners};
 use sekimore_gw_records::Kind::Refused;
 use sekimore_gw_records::Tenant as Streams;
@@ -49,6 +50,8 @@ const DRAIN: Duration = Duration::from_secs(1);
 /// Log lines of a tenant about questions, as many about requests, and about refused ones: a burst, then this many per second; the rest are counted and the
 /// count is reported on the next line, so one zone cannot push the others out of the journal.
 const LOG_BURST: f64 = 100.0;
+/// A flood is over when no line was wanted for this long.
+const LOG_QUIET: Duration = Duration::from_secs(1);
 const LOG_PER_SEC: f64 = 20.0;
 
 /// A stopped tenant's sockets are given this long to close on their own.
@@ -64,8 +67,33 @@ pub struct TenantRules {
     pub handlers: BTreeMap<String, HandlerKind>,
     /// The secrets the requests to some of those names get
     pub secrets: Secrets,
+    /// The forges whose hosts are judged by `forges`
+    pub forges: Vec<Arc<Relay>>,
     /// Where they came from, when they came through the API
     pub applied: Option<Applied>,
+}
+
+impl TenantRules {
+    /// The forge that has its git or its API at `name`.
+    pub fn forge(&self, name: &str) -> Option<&Arc<Relay>> {
+        self.forges.iter().find(|f| f.host == name || f.api == name)
+    }
+}
+
+/// Why there is no connection.
+pub(crate) struct NoWay {
+    /// What a zone may read: no address
+    pub told: String,
+    pub full: String,
+}
+
+impl NoWay {
+    fn plain(why: String) -> NoWay {
+        NoWay {
+            told: why.clone(),
+            full: why,
+        }
+    }
 }
 
 /// A random number that cannot be foretold.
@@ -105,6 +133,13 @@ impl InForce {
     fn secret(&self, name: &str) -> Option<&Binding> {
         match self {
             InForce::Rules(r) => r.secrets.for_host(name),
+            _ => None,
+        }
+    }
+
+    fn forge(&self, name: &str) -> Option<&Arc<Relay>> {
+        match self {
+            InForce::Rules(r) => r.forge(name),
             _ => None,
         }
     }
@@ -161,10 +196,10 @@ pub struct Runtime {
     shared: Arc<Shared>,
     dns_slots: Arc<Semaphore>,
     conn_slots: Arc<Semaphore>,
-    dns_log: Mutex<LogBudget>,
-    request_log: Mutex<LogBudget>,
+    dns_log: Arc<Mutex<LogBudget>>,
+    request_log: Arc<Mutex<LogBudget>>,
     /// Its own, so that refused requests do not push out the lines of the others
-    refused_log: Mutex<LogBudget>,
+    refused_log: Arc<Mutex<LogBudget>>,
     records: Streams,
     /// Made when it is first asked for
     ca: OnceLock<Result<Ca, String>>,
@@ -187,24 +222,50 @@ struct LogBudget {
 }
 
 impl LogBudget {
-    fn new() -> LogBudget {
-        LogBudget {
+    fn new() -> Arc<Mutex<LogBudget>> {
+        Arc::new(Mutex::new(LogBudget {
             tokens: LOG_BURST,
             at: Instant::now(),
             suppressed: 0,
-        }
+        }))
     }
 
-    fn say(this: &Mutex<LogBudget>, what: &str, line: std::fmt::Arguments<'_>) {
-        let budget = this
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take(Instant::now());
+    fn lock(this: &Mutex<LogBudget>) -> std::sync::MutexGuard<'_, LogBudget> {
+        this.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn say(this: &Arc<Mutex<LogBudget>>, what: &'static str, line: std::fmt::Arguments<'_>) {
+        let (budget, first) = {
+            let mut b = LogBudget::lock(this);
+            (b.take(Instant::now()), b.suppressed == 1)
+        };
+        // so that the number is said also if no other line follows
+        if budget.is_none() && first {
+            let this = this.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(LOG_QUIET).await;
+                    let mut b = LogBudget::lock(&this);
+                    if b.suppressed == 0 {
+                        return;
+                    }
+                    if let Some(n) = b.quiet(Instant::now()) {
+                        return info!("{what} lines suppressed: {n}");
+                    }
+                }
+            });
+        }
         match budget {
             Some(0) => info!("{line}"),
             Some(n) => info!("{line} ({what} lines suppressed before this one: {n})"),
             None => {}
         }
+    }
+
+    /// The number of the suppressed ones, once no line was wanted for a while.
+    fn quiet(&mut self, now: Instant) -> Option<u64> {
+        let quiet = now.saturating_duration_since(self.at) >= LOG_QUIET;
+        if quiet { self.take(now) } else { None }
     }
 
     /// `Some(suppressed so far)` when a line may be written.
@@ -241,9 +302,9 @@ impl Runtime {
             shared,
             dns_slots: Arc::new(Semaphore::new(MAX_DNS_INFLIGHT)),
             conn_slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            dns_log: Mutex::new(LogBudget::new()),
-            request_log: Mutex::new(LogBudget::new()),
-            refused_log: Mutex::new(LogBudget::new()),
+            dns_log: LogBudget::new(),
+            request_log: LogBudget::new(),
+            refused_log: LogBudget::new(),
             records,
             ca: OnceLock::new(),
             conns: AtomicU64::new(1),
@@ -288,6 +349,15 @@ impl Runtime {
             return Err("the rules changed meanwhile".into());
         }
         Ok(value)
+    }
+
+    /// Whether there are rules, and `is` says yes to them.
+    pub(crate) fn under(&self, is: impl FnOnce(&TenantRules) -> bool) -> bool {
+        matches!(&*self.rules.borrow(), InForce::Rules(r) if is(r))
+    }
+
+    pub(crate) fn is_denied(&self, ip: Ipv4Addr) -> bool {
+        self.shared.filter.borrow().is_denied(ip)
     }
 
     pub(crate) fn shared(&self) -> &Shared {
@@ -387,6 +457,13 @@ impl Runtime {
             _ = work => {}
             _ = stopped => {}
         }
+    }
+
+    /// As if a resolver had said so.
+    #[cfg(test)]
+    pub(crate) fn known_for_test(&self, name: &str, ip: Ipv4Addr) {
+        let hour = Duration::from_secs(3600);
+        self.cache().put(name, &[ip], hour, Instant::now());
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -629,7 +706,7 @@ impl Runtime {
         rule: Option<String>,
         no_longer: impl Fn(Ipv4Addr) -> bool,
         connecting: impl FnOnce(SocketAddrV4),
-    ) -> Result<(TcpStream, SocketAddrV4), String> {
+    ) -> Result<(TcpStream, SocketAddrV4), NoWay> {
         let mut q = Question::new(self.records.clone(), name, rule);
         let resolved = self.resolve(name, &mut q).await;
         q.of_connection();
@@ -638,27 +715,38 @@ impl Runtime {
             _ => vec![],
         };
         let Some(ip) = judge::pick(&addrs, prefer, &self.filter()) else {
-            return Err(format!(
+            return Err(NoWay::plain(format!(
                 "{name} does not resolve to an address that may be reached"
-            ));
+            )));
         };
         let to = SocketAddrV4::new(ip, port);
+        let gone = || NoWay::plain(format!("{name} is no longer allowed"));
         if no_longer(ip) {
-            return Err(format!("{name} is no longer allowed"));
+            return Err(gone());
         }
         connecting(to);
         let up = match timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
             Ok(Ok(u)) => u,
-            Ok(Err(e)) => return Err(format!("connect {to}: {e}")),
-            Err(_) => return Err(format!("connect {to}: timed out")),
+            Ok(Err(e)) => {
+                return Err(NoWay {
+                    told: format!("{name} cannot be reached: {}", e.kind()),
+                    full: format!("connect {to}: {e}"),
+                });
+            }
+            Err(_) => {
+                return Err(NoWay {
+                    told: format!("{name} cannot be reached: timed out"),
+                    full: format!("connect {to}: timed out"),
+                });
+            }
         };
         if no_longer(ip) {
-            return Err(format!("{name} is no longer allowed"));
+            return Err(gone());
         }
         Ok((up, to))
     }
 
-    async fn egress(&self, mut s: TcpStream, mut rec: Conn) {
+    async fn egress(self: &Arc<Self>, mut s: TcpStream, mut rec: Conn) {
         let t0 = Instant::now();
         let Ok(orig) = sock::original_dst(&s) else {
             warning!(
@@ -734,6 +822,7 @@ impl Runtime {
             !now.still_allows(kind, &name, port)
                 || (kind != Kind::NamedTcp && now.handler(&name) != handler)
                 || now.secret(&name) != rules.secrets.for_host(&name)
+                || now.forge(&name) != rules.forge(&name)
                 || ip.is_some_and(|ip| self.shared.filter.borrow().is_denied(ip))
         };
         // looks before it waits, so a change since the last look is not missed
@@ -764,6 +853,7 @@ impl Runtime {
                 port,
                 rule,
                 handler,
+                rules: &rules,
                 reached: &reached,
             };
             let no_longer = |ip| no_longer(Some(ip));
@@ -803,7 +893,7 @@ impl Runtime {
             .await;
         let (mut up, to) = match connected {
             Ok(r) => r,
-            Err(why) => return fail(&mut rec, &why),
+            Err(e) => return fail(&mut rec, &e.full),
         };
         reached.store((*to.ip()).into(), Ordering::Relaxed);
         rec.passes();
@@ -1007,6 +1097,21 @@ mod tests {
         assert_eq!(b.take(t0 + Duration::from_secs(1)), Some(0));
     }
 
+    #[test]
+    fn a_flood_is_summed_up_once_it_is_over() {
+        let t0 = Instant::now();
+        let mut b = LogBudget {
+            tokens: 0.0,
+            at: t0,
+            suppressed: 0,
+        };
+        let at = |ms| t0 + Duration::from_millis(ms);
+        assert_eq!((b.take(at(1)), b.take(at(2))), (None, None));
+        assert_eq!(b.quiet(at(900)), None);
+        assert_eq!(b.quiet(at(1002)), Some(2));
+        assert_eq!(b.suppressed, 0);
+    }
+
     /// A connected pair of loopback sockets.
     async fn pair() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1022,6 +1127,7 @@ mod tests {
             applied: None,
             handlers: BTreeMap::new(),
             secrets: Secrets::default(),
+            forges: vec![],
         }))
     }
 
@@ -1235,6 +1341,7 @@ mod tests {
             applied: None,
             handlers: BTreeMap::new(),
             secrets: Secrets::default(),
+            forges: vec![],
         };
         let rt = runtime();
         assert!(!rt.rules().set.allows_name("pypi.org"));

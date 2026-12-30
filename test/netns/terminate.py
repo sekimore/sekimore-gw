@@ -501,10 +501,9 @@ grown = len(lines()) - n
 c("lines in the log", grown, lambda x: 90 <= x <= 250)
 curl("a", "https://read.example/after")
 c("a permitted one has its line meanwhile", "allow operation=read" in lines()[-1], True)
-time.sleep(1)
-curl("a", "-d", "x", "https://read.example/x")
-c("and how many had none is said", "refused lines suppressed before this one: " in lines()[-1], True)
-c.done("%d refused requests on one connection: %d lines in the log, and the next one says how many had none; a permitted request in between has its line" % (many, grown))
+time.sleep(3)
+c("how many had none is said when it is over", "refused lines suppressed: %d\n" % (many - grown) in open(LOG).readlines()[-3:], True)
+c.done("%d refused requests on one connection: %d lines in the log, and when it is over one that says how many had none; a permitted request in between has its line" % (many, grown))
 
 gw.kill()
 gw.wait()

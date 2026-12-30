@@ -28,6 +28,8 @@ const REJECT_PAUSE: Duration = Duration::from_secs(30);
 /// Shorter than that, it would be found in texts that have nothing to do with it.
 const MIN_LEN: usize = 8;
 const MAX_LEN: usize = 8192;
+/// What the handler of a forge has for the user of git.
+const FORGE_USER: &str = "x-access-token";
 const MASK: &[u8] = b"[redacted by the gateway]";
 
 /// Overwritten when dropped; never shown.
@@ -114,8 +116,10 @@ impl Known {
         let mut forms = vec![Zeroizing::new(v.to_vec())];
         let mut add = |s: &str| forms.push(Zeroizing::new(s.as_bytes().to_vec()));
         for h in how {
-            if let As::Basic(user) = h {
-                add(&basic(user, v));
+            match h {
+                As::Basic(user) => add(&basic(user, v)),
+                As::Forge => add(&basic(FORGE_USER, v)),
+                As::Bearer | As::Header(_) => {}
             }
         }
         for before in 0..3 {
@@ -205,6 +209,8 @@ impl Known {
                 header::AUTHORIZATION,
                 Zeroizing::new([b"Basic ", basic(user, v).as_bytes()].concat()),
             ),
+            // that handler says itself how, for each request it sends
+            As::Forge => return Err("only the handler of a forge may send this"),
             As::Header(name) => (
                 name.parse::<HeaderName>().map_err(|_| "bad header name")?,
                 Zeroizing::new(v.to_vec()),

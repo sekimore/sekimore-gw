@@ -12,6 +12,7 @@ mod secrets;
 mod serve;
 mod tenant;
 mod terminate;
+mod upstream;
 mod wipe;
 
 #[global_allocator]

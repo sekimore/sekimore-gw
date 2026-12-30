@@ -19,10 +19,7 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode, Uri, Version, client, server};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use sekimore_gw_core::HandlerKind;
-use sekimore_gw_handler::{
-    self as handler, Body, BoxError, Forward, Outgoing, Refusal, SendError, Sending, Upstream,
-    Verdict, full,
-};
+use sekimore_gw_handler::{self as handler, Body, BoxError, Forward, Refusal, Verdict, full};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
@@ -33,7 +30,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::log::info;
 use crate::record::{Conn, Requests};
 use crate::secrets::Known;
-use crate::tenant::{CONNECT_TIMEOUT, IDLE_TIMEOUT, PEEK_TIMEOUT, Runtime, UpstreamTls, read};
+use crate::tenant::{
+    CONNECT_TIMEOUT, IDLE_TIMEOUT, PEEK_TIMEOUT, Runtime, TenantRules, UpstreamTls, read,
+};
+use crate::upstream::{Answered, Own};
 
 /// From one request to the end of the head of the next: `git push` packs in between.
 const NEXT_REQUEST: Duration = Duration::from_secs(120);
@@ -70,12 +70,14 @@ pub struct To<'a> {
     pub port: u16,
     pub rule: Option<String>,
     pub handler: HandlerKind,
+    /// It was judged under these
+    pub rules: &'a TenantRules,
     /// The address of the real server is put here once a request is sent there
     pub reached: &'a AtomicU32,
 }
 
 struct Session<'a, F> {
-    rt: &'a Runtime,
+    rt: &'a Arc<Runtime>,
     to: &'a To<'a>,
     rec: Requests,
     no_longer: F,
@@ -94,7 +96,7 @@ impl Runtime {
     /// `first`: what was read of the connection to judge it. `closed` is done when it is no
     /// longer allowed, and says why.
     pub(crate) async fn terminate(
-        &self,
+        self: &Arc<Self>,
         s: TcpStream,
         first: Vec<u8>,
         to: To<'_>,
@@ -223,15 +225,40 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             .boxed_unsync()
         });
         checked.map_err(Stop::Refused)?;
-        let judged = handler.judge(r, Arc::new(NoUpstream)).await;
+        let own = Own::new(
+            self.rt.clone(),
+            self.to.rules,
+            name,
+            self.to.port,
+            self.to.handler,
+            self.rec.clone(),
+        );
+        let judged = handler.judge(r, Arc::new(own)).await;
         let Forward { operation, request } = match judged {
             Verdict::Refuse(why) => return Err(Stop::Refused(why)),
             Verdict::Forward(f) => f,
             Verdict::Answer(a) => {
-                self.log(false, &format!("answer operation={}", a.operation));
                 let mut response = a.response;
+                let status = response.status();
+                self.log(
+                    false,
+                    &format!(
+                        "answer operation={} status={}",
+                        a.operation,
+                        status.as_u16()
+                    ),
+                );
                 end_to_end(response.headers_mut());
-                return Ok(response);
+                return Ok(response.map(|body| {
+                    Answered {
+                        body,
+                        rec: self.rec.clone(),
+                        operation: a.operation.into_owned(),
+                        status,
+                        down: 0,
+                    }
+                    .boxed_unsync()
+                }));
             }
         };
         let mut request = upstream_request(name, request, shared).map_err(Stop::Failed)?;
@@ -275,7 +302,8 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                     &self.no_longer,
                     connecting,
                 )
-                .await?;
+                .await
+                .map_err(|e| e.full)?;
             self.to.reached.store((*at.ip()).into(), Ordering::Relaxed);
             let tls = read(&self.rt.shared().upstream_tls);
             exchange(name, &tls, tcp, request).await
@@ -322,20 +350,14 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             };
             match secret {
                 None => body.boxed_unsync(),
-                Some(value) => Cleaned {
-                    body: body.boxed_unsync(),
-                    value,
-                    held: Vec::new(),
-                    done: false,
-                }
-                .boxed_unsync(),
+                Some(value) => Cleaned::new(body.boxed_unsync(), value).boxed_unsync(),
             }
         }))
     }
 }
 
 /// Whether the body is what it says, not something that has to be unpacked first.
-fn is_readable(h: &HeaderMap) -> bool {
+pub(crate) fn is_readable(h: &HeaderMap) -> bool {
     let only = |name: HeaderName, plain: &str| {
         h.get_all(name)
             .iter()
@@ -344,20 +366,8 @@ fn is_readable(h: &HeaderMap) -> bool {
     only(header::CONTENT_ENCODING, "identity") && only(header::TRANSFER_ENCODING, "chunked")
 }
 
-/// Until requests of a handler's own are supported.
-struct NoUpstream;
-
-impl Upstream for NoUpstream {
-    fn send(&self, _: Outgoing) -> Sending<'_> {
-        let why = "requests of a handler's own are not supported in this version";
-        Box::pin(std::future::ready(Err(SendError::Failed(why.into()))))
-    }
-
-    fn mask(&self, _: &mut Vec<u8>) {}
-}
-
 /// The request as it goes on: to `name`, whatever the handler made of it.
-fn upstream_request(
+pub(crate) fn upstream_request(
     name: &str,
     r: Request<Body>,
     shared: &Arc<Shared>,
@@ -392,7 +402,7 @@ fn upstream_request(
 }
 
 /// Sends the request on a connection of its own, which ends when its set is dropped.
-async fn exchange(
+pub(crate) async fn exchange(
     name: &str,
     tls: &UpstreamTls,
     tcp: TcpStream,
@@ -424,7 +434,7 @@ async fn exchange(
 }
 
 /// Leaves only the headers that are for the other end.
-fn end_to_end(h: &mut HeaderMap) {
+pub(crate) fn end_to_end(h: &mut HeaderMap) {
     let named: Vec<HeaderName> = h
         .get_all(header::CONNECTION)
         .iter()
@@ -432,7 +442,15 @@ fn end_to_end(h: &mut HeaderMap) {
         .flat_map(|v| v.split(','))
         .filter_map(|n| n.trim().parse().ok())
         .collect();
-    for n in named.iter().chain(&NOT_FORWARDED) {
+    // CGI and what came after it read `X_Original_URL` as the same header
+    let spelled = |n: &&HeaderName| {
+        n.as_str().contains('_')
+            && NOT_FORWARDED
+                .iter()
+                .any(|f| f.as_str() == n.as_str().replace('_', "-"))
+    };
+    let named = named.into_iter().chain(h.keys().filter(spelled).cloned());
+    for n in named.collect::<Vec<_>>().iter().chain(&NOT_FORWARDED) {
         h.remove(n);
     }
 }
@@ -440,7 +458,7 @@ fn end_to_end(h: &mut HeaderMap) {
 /// Of one request: between the bodies, which the handler and the connection upstream own, and
 /// the session.
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     /// Why the handler ended the body
     refusal: Mutex<Option<Refusal>>,
     /// The body, once nobody reads it any more
@@ -456,7 +474,7 @@ fn take<T>(m: &Mutex<Option<T>>) -> Option<T> {
 }
 
 impl Shared {
-    fn refusal(&self) -> Option<Refusal> {
+    pub(crate) fn refusal(&self) -> Option<Refusal> {
         take(&self.refusal)
     }
 
@@ -588,12 +606,23 @@ impl http_body::Body for FromServer {
 }
 
 /// A response to a request with a secret, without the secret. Trailers are dropped.
-struct Cleaned {
+pub(crate) struct Cleaned {
     body: Body,
     value: Arc<Known>,
     /// What came and may be the beginning of it
     held: Vec<u8>,
     done: bool,
+}
+
+impl Cleaned {
+    pub(crate) fn new(body: Body, value: Arc<Known>) -> Cleaned {
+        Cleaned {
+            body,
+            value,
+            held: Vec::new(),
+            done: false,
+        }
+    }
 }
 
 impl http_body::Body for Cleaned {
@@ -845,9 +874,11 @@ mod tests {
             ("transfer-encoding", "chunked"),
             ("expect", "100-continue"),
             ("upgrade", "h2c"),
+            ("X_HTTP_Method-Override", "DELETE"),
+            ("x_original_url", "/b"),
             ("accept", "*/*"),
         ] {
-            h.append(k, v.parse().unwrap());
+            h.append(k.parse::<HeaderName>().unwrap(), v.parse().unwrap());
         }
         end_to_end(&mut h);
         assert_eq!(h.keys().map(|k| k.as_str()).collect::<Vec<_>>(), ["accept"]);

@@ -16,12 +16,13 @@ use base64::prelude::BASE64_STANDARD;
 use sekimore_gw_approval::{self as approval, Key, Statement};
 use sekimore_gw_config::request::{self, Request};
 use sekimore_gw_config::rules::{self, Project, Settings};
-use sekimore_gw_config::secrets::Binding;
+use sekimore_gw_config::secrets::{As, Binding};
 use sekimore_gw_config::yaml::one_line;
 use sekimore_gw_config::{
     ConfigError, MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
 };
 use sekimore_gw_core::{HandlerKind, RuleSet};
+use sekimore_gw_forge::relay::Relay;
 use sekimore_gw_net::netns;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -513,6 +514,7 @@ fn check_signature(
 struct Signed {
     set: RuleSet,
     secrets: Vec<Binding>,
+    forges: Vec<Arc<Relay>>,
     /// Whether the settings have a section for that project
     own_section: bool,
     key: Key,
@@ -539,9 +541,12 @@ fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refu
     let secrets = p
         .secrets(r.trusted)
         .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
+    let forges = rules::forges_of(&p, &set)
+        .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     Ok(Signed {
         set,
         secrets,
+        forges,
         own_section: s.projects.contains_key(&r.project),
         key,
     })
@@ -584,6 +589,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     let Signed {
         set,
         secrets,
+        forges,
         own_section,
         key,
     } = read?;
@@ -602,9 +608,11 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
         // the other handlers are not in the rule documents yet
         handlers: secrets
             .iter()
+            .filter(|b| b.r#as != As::Forge)
             .map(|b| (b.host.clone(), HandlerKind::ReadOnly))
             .collect(),
         secrets: Secrets::new(secrets),
+        forges,
         applied: Some(applied.clone()),
     };
     // reading takes a while: the key can have been taken out of the file since

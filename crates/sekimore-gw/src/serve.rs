@@ -413,6 +413,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
                     secrets: Default::default(),
+                    forges: t.forges.clone(),
                     applied: None,
                 });
                 TenantState::Up(rt)
@@ -586,13 +587,17 @@ async fn reload(state: &Arc<State>) {
             Some(t) => match st {
                 TenantState::Up(rt) if rt.cfg.same_wire(t) => {
                     let now = rt.rules();
-                    if now.set != t.rule_set() || now.handlers != t.domain_handlers {
+                    if now.set != t.rule_set()
+                        || now.handlers != t.domain_handlers
+                        || now.forges != t.forges
+                    {
                         file_op(state, "rules", name, None);
                     }
                     rt.set_rules(TenantRules {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
                         secrets: Default::default(),
+                        forges: t.forges.clone(),
                         applied: None,
                     });
                 }
