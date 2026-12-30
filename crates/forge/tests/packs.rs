@@ -671,3 +671,18 @@ fn git_reads_the_same_in_the_same_pack() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Whoever gives the memory asks in the middle of an object too.
+#[test]
+fn an_object_counts_while_it_is_unpacked() {
+    let c = commit(&[], false, &"x".repeat(900_000));
+    let p = pack(&[Entry::Whole(COMMIT, c)]);
+    let mut r = PackReader::new(Limits::default(), Check::default());
+    // some of its data is still missing
+    let (most, rest) = p.split_at(p.len() - 100);
+    assert!(most.len() < 10_000);
+    r.feed(most).unwrap();
+    assert!(r.memory() > 500_000, "{}", r.memory());
+    r.feed(rest).unwrap();
+    r.finish().unwrap();
+}

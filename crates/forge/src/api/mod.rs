@@ -1241,7 +1241,7 @@ fn is_refusal(v: &Value) -> bool {
         KINDS.contains(&text("type")) || text("message").to_ascii_lowercase().contains("rate limit")
     };
     let all = v.get("errors").and_then(Value::as_array);
-    !has_data(v) && all.is_some_and(|a| a.iter().all(refused))
+    !has_data(v) && all.is_some_and(|a| !a.is_empty() && a.iter().all(refused))
 }
 
 /// What only an owner of the organization can change.
