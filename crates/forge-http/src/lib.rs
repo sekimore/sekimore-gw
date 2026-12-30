@@ -1,5 +1,8 @@
 //! The forge relay as a handler: what `sekimore_gw_forge` decides, carried out over HTTP.
 //!
+//! The person's credential opens all of the person's repositories, so what is decided here is the
+//! only border around them: what is not known is refused before anything goes out.
+//!
 //! One [`ForgeHandler`] serves both hosts of a forge. On the git host only git's own requests
 //! pass; on the API host only the operations the rules permit. Everything the forge gets is
 //! written here from what was understood, and no header of the zone goes on but `Git-Protocol`
@@ -15,6 +18,8 @@
 
 mod api;
 mod git;
+mod room;
+mod stream;
 
 use std::sync::Arc;
 
@@ -29,8 +34,13 @@ use sekimore_gw_handler::{
 };
 use tokio::sync::Semaphore;
 
+pub use room::Room;
+use room::ZoneRoom;
+
 /// Pushes judged at once.
 const PUSHES: usize = 2;
+/// Lists of refs read at once for a push to come. Not among the pushes: those can take long.
+const REFS: usize = 2;
 /// Calls of the API at once.
 const CALLS: usize = 8;
 
@@ -41,13 +51,18 @@ pub struct ForgeHandler {
 }
 
 struct Turns {
+    room: ZoneRoom,
     pushes: Semaphore,
+    refs: Semaphore,
     calls: Semaphore,
 }
 
 impl ForgeHandler {
-    pub fn new(relay: Arc<Relay>) -> Self {
+    /// `room` is the same for all tenants.
+    pub fn new(relay: Arc<Relay>, room: Arc<Room>) -> Self {
         let turns = Turns {
+            room: ZoneRoom::new(room),
+            refs: Semaphore::new(REFS),
             pushes: Semaphore::new(PUSHES),
             calls: Semaphore::new(CALLS),
         };
@@ -63,7 +78,8 @@ impl Handler for ForgeHandler {
         // held to the connection's server name before this
         let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
         let host = host.unwrap_or_default().to_ascii_lowercase();
-        let is_api = host.strip_suffix(":443").unwrap_or(&host) == self.relay.api;
+        let host = host.strip_suffix(":443").unwrap_or(&host);
+        let (is_api, is_git) = (host == self.relay.api, host == self.relay.host);
         let ask = Ask {
             relay: self.relay.clone(),
             turns: self.turns.clone(),
@@ -72,8 +88,11 @@ impl Handler for ForgeHandler {
         Box::pin(async move {
             let done = if is_api {
                 api::judge(&ask, request).await
-            } else {
+            } else if is_git {
                 git::judge(&ask, request).await
+            } else {
+                let why = "this is no host of the forge in the approved rules";
+                Err(Refusal::new(StatusCode::MISDIRECTED_REQUEST, why))
             };
             done.unwrap_or_else(Verdict::Refuse)
         })
@@ -98,6 +117,7 @@ impl Ask {
         operation: &'static str,
         host: &str,
         auth: Auth,
+        (subject, owner): (&str, Option<&str>),
         request: Request<Body>,
     ) -> Result<Response<Body>, SendError> {
         self.up
@@ -105,6 +125,8 @@ impl Ask {
                 operation: operation.into(),
                 host: host.into(),
                 auth,
+                subject: Some(subject.into()),
+                owner: owner.map(str::to_string),
                 request,
             })
             .await
@@ -165,6 +187,8 @@ fn status(d: &Denied) -> StatusCode {
     match d.kind {
         "bad_request" | "malformed" => StatusCode::BAD_REQUEST,
         "forge_reply" | "forge_silent" | "redirect" | "maybe_done" => StatusCode::BAD_GATEWAY,
+        "busy" => StatusCode::SERVICE_UNAVAILABLE,
+        "failed" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::FORBIDDEN,
     }
 }

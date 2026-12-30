@@ -73,6 +73,10 @@ pub struct Outgoing {
     /// With a credential, one the rules tie that credential to.
     pub host: String,
     pub auth: Auth,
+    /// For the record: what of the rules it is about, a repository or a board by its name there
+    pub subject: Option<String>,
+    /// Whose that is. A person can have a credential for each owner
+    pub owner: Option<String>,
     /// Of its URI only the path and query count
     pub request: Request<Body>,
 }
