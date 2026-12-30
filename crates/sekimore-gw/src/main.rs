@@ -8,6 +8,7 @@ mod log;
 mod manage;
 mod record;
 mod serve;
+mod signing;
 mod tenant;
 mod terminate;
 

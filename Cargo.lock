@@ -546,6 +546,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "ring",
  "sekimore-gw-approval",
  "sekimore-gw-config",
  "sekimore-gw-core",
@@ -554,6 +555,7 @@ dependencies = [
  "sekimore-gw-handler",
  "sekimore-gw-net",
  "sekimore-gw-records",
+ "sekimore-gw-signing",
  "serde",
  "serde_json",
  "tokio",
@@ -576,6 +578,7 @@ dependencies = [
  "sekimore-gw-approval",
  "sekimore-gw-core",
  "sekimore-gw-forge",
+ "sekimore-gw-signing",
  "serde",
  "serde_yaml_ng",
 ]

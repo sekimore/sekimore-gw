@@ -10,7 +10,7 @@ use crate::api::{FAILED, Fail, USAGE, fail};
 use crate::args::{Args, commas};
 use crate::go::{Go, List, Part};
 use crate::show::{self, at, int, raw};
-use crate::text;
+use crate::{board, text, write};
 
 /// Words, options and what it does.
 pub const COMMANDS: [(&str, &str, &str); 14] = [
@@ -94,21 +94,44 @@ pub const CI_LOG: (&str, &str, &str) = (
 pub const GONE: [&str; 2] = ["search", "security"];
 
 pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
-    COMMANDS.iter().chain([&CI_LOG])
+    COMMANDS
+        .iter()
+        .chain([&CI_LOG])
+        .chain(&write::COMMANDS)
+        .chain(&board::COMMANDS)
 }
 
 /// Whether the 0.3 command says a refusal without "denied: ".
 pub fn plain_refusal(words: &str) -> bool {
-    !matches!(words, "ci runs" | "ci jobs" | "pr tasks" | "issue tasks")
-        && all().any(|c| c.0 == words)
+    let says = [
+        "pr view",
+        "pr list",
+        "pr comments",
+        "pr files",
+        "pr diff",
+        "pr status",
+        "issue view",
+        "issue list",
+        "issue comments",
+        "ci log",
+        "milestone list",
+    ];
+    says.contains(&words) || words.starts_with("issue sub ")
 }
 
 const COMMENTS_MAX: u64 = 1000;
 const RUNS_MAX: usize = 1000;
 
-fn needed(args: &mut Args, name: &str) -> Result<u64, Fail> {
+pub fn needed(args: &mut Args, name: &str) -> Result<u64, Fail> {
     match args.number(name)? {
         Some(n) => Ok(n),
+        None => fail(USAGE, format!("--{name} is missing")),
+    }
+}
+
+pub fn needed_text(args: &mut Args, name: &str) -> Result<String, Fail> {
+    match args.text(name)? {
+        Some(t) => Ok(t),
         None => fail(USAGE, format!("--{name} is missing")),
     }
 }
@@ -130,11 +153,73 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
         "ci runs" => ci_runs(go, args).await,
         "ci jobs" => ci_jobs(go, args).await,
         "ci log" => ci_log(go, args).await,
-        _ => return None,
+        "milestone list" => milestones(go, args).await,
+        "repo vocabulary" => vocabulary(go, args).await,
+        w if w.starts_with("project ") => return board::run(go, words, args).await,
+        _ => return write::run(go, words, args).await,
     })
 }
 
-async fn pull(go: &Go<'_, '_>, number: u64) -> Result<Value, Fail> {
+/// The labels, people and milestones there are, so that nobody has to guess.
+async fn vocabulary(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
+    args.end()?;
+    let mut lines = Vec::new();
+    for (what, op, key) in [
+        ("labels:    ", "repo.labels", "/name"),
+        ("assignees: ", "repo.assignees", "/login"),
+        ("milestones:", "issue.milestones", "/title"),
+    ] {
+        let said = match go.every(op, json!({})).await {
+            // it is not the same as none: a label that exists would be made again
+            Err(e) if e.status != 0 => format!("(not read: {})", text::line(&e.why)),
+            Err(e) => return Err(e),
+            Ok(all) if all.is_empty() => "(none)".into(),
+            Ok(all) => all
+                .iter()
+                .map(|v| at(v, key))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        lines.push(format!("{what} {said}"));
+    }
+    go.out.say(lines.join("\n"))
+}
+
+async fn milestones(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
+    let state = state(args)?;
+    let part = Part::read(args, Some(30))?;
+    args.end()?;
+    let brief = |m: &Value| {
+        json!({"number": int(m, "/number"), "title": raw(m, "/title"), "state": raw(m, "/state"), "due_on": m["due_on"].as_str(),
+            "open_issues": int(m, "/open_issues"), "closed_issues": int(m, "/closed_issues"), "html_url": raw(m, "/html_url")})
+    };
+    let line = |m: &Value| {
+        let due: String = at(m, "/due_on").chars().take(10).collect();
+        let due = if due.is_empty() {
+            due
+        } else {
+            format!(" due {due}")
+        };
+        format!(
+            "{} [{}]{due}, {} open / {} closed",
+            at(m, "/title"),
+            at(m, "/state"),
+            int(m, "/open_issues"),
+            int(m, "/closed_issues")
+        )
+    };
+    let list = List {
+        op: "issue.milestones",
+        fields: json!({"state": state}),
+        keep: None,
+        json: &brief,
+        line: &line,
+        none: format!("no {} milestones", text::line(&state)),
+    };
+    go.list(part, list, &|_, _| None).await
+}
+
+pub async fn pull(go: &Go<'_, '_>, number: u64) -> Result<Value, Fail> {
     let v = go.get("pr.view", json!({"number": number})).await?;
     if int(&v, "/number") != number || raw(&v, "/head/sha").is_empty() {
         return fail(
@@ -210,7 +295,7 @@ impl Filter {
 }
 
 /// The number of a milestone by its title.
-async fn milestone(go: &Go<'_, '_>, title: &str) -> Result<u64, Fail> {
+pub async fn milestone(go: &Go<'_, '_>, title: &str) -> Result<u64, Fail> {
     let all = go
         .every("issue.milestones", json!({"state": "all"}))
         .await?;
