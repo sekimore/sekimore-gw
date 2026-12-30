@@ -11,6 +11,7 @@ mod record;
 mod scan;
 mod secrets;
 mod serve;
+mod signing;
 mod tenant;
 mod terminate;
 mod wipe;

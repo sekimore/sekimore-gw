@@ -359,6 +359,9 @@ fn get(o: &Opts, path: &str) -> Result<Value, String> {
     Ok(v)
 }
 
+/// A bundle has a whole program in it.
+const MAX_ANSWER: u64 = 64 << 20;
+
 fn request(socket: &PathBuf, path: &str) -> Result<Value, String> {
     let mut s = UnixStream::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
@@ -368,9 +371,12 @@ fn request(socket: &PathBuf, path: &str) -> Result<Value, String> {
     )
     .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    s.take(4 << 20)
+    s.take(MAX_ANSWER + 1)
         .read_to_end(&mut out)
         .map_err(|e| e.to_string())?;
+    if out.len() as u64 > MAX_ANSWER {
+        return Err("the service's answer is too long".into());
+    }
     let text = String::from_utf8_lossy(&out);
     let (head, body) = text
         .split_once("\r\n\r\n")

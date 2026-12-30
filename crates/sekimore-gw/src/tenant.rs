@@ -21,6 +21,7 @@ use sekimore_gw_egress::{Peek, host, sni};
 use sekimore_gw_net::sock::{self, Listeners};
 use sekimore_gw_records::Kind::Refused;
 use sekimore_gw_records::Tenant as Streams;
+use sekimore_gw_signing::Fingerprint;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -34,6 +35,7 @@ use crate::log::{info, warning};
 use crate::record::{self, Conn, Question};
 use crate::secrets::{Known, Memory, Secrets};
 use crate::serve::Instance;
+use crate::signing;
 use crate::terminate::To;
 
 /// Per tenant, so one tenant's flood does not hold up another's.
@@ -64,6 +66,8 @@ pub struct TenantRules {
     pub handlers: BTreeMap<String, HandlerKind>,
     /// The secrets the requests to some of those names get
     pub secrets: Secrets,
+    /// The key git in the zone can have its commits signed with (`signing`)
+    pub git_signing: Option<Fingerprint>,
     /// Where they came from, when they came through the API
     pub applied: Option<Applied>,
 }
@@ -133,6 +137,8 @@ pub struct Shared {
     /// Where the host is asked for secrets
     pub events: Arc<Events>,
     pub memory: Memory,
+    /// The way to the ssh-agent of the person
+    pub signer: Arc<signing::Signer>,
 }
 
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
@@ -162,10 +168,11 @@ pub struct Runtime {
     dns_slots: Arc<Semaphore>,
     conn_slots: Arc<Semaphore>,
     dns_log: Mutex<LogBudget>,
+    pub(crate) records: Streams,
+    pub(crate) signing: signing::Zone,
     request_log: Mutex<LogBudget>,
     /// Its own, so that refused requests do not push out the lines of the others
     refused_log: Mutex<LogBudget>,
-    records: Streams,
     /// Made when it is first asked for
     ca: OnceLock<Result<Ca, String>>,
     /// The number of the next connection
@@ -245,6 +252,7 @@ impl Runtime {
             request_log: Mutex::new(LogBudget::new()),
             refused_log: Mutex::new(LogBudget::new()),
             records,
+            signing: signing::Zone::default(),
             ca: OnceLock::new(),
             conns: AtomicU64::new(1),
             guard_seen: Default::default(),
@@ -319,6 +327,11 @@ impl Runtime {
     pub fn open(&self) -> usize {
         (MAX_DNS_INFLIGHT - self.dns_slots.available_permits())
             + (MAX_CONNECTIONS - self.conn_slots.available_permits())
+            + self.signing.open()
+    }
+
+    pub(crate) fn watch_rules(&self) -> watch::Receiver<InForce> {
+        self.rules.subscribe()
     }
 
     pub fn in_force(&self) -> InForce {
@@ -372,6 +385,7 @@ impl Runtime {
         let all = async {
             let _ = self.dns_slots.acquire_many(MAX_DNS_INFLIGHT as u32).await;
             let _ = self.conn_slots.acquire_many(MAX_CONNECTIONS as u32).await;
+            self.signing.drained().await;
         };
         timeout(DRAIN_STOPPED, all).await.is_ok()
     }
@@ -411,6 +425,7 @@ impl Runtime {
             tokio::spawn(self.clone().dns_udp_loop(Arc::new(udp))),
             tokio::spawn(self.clone().dns_tcp_loop(tcp)),
             tokio::spawn(self.clone().egress_loop(eg)),
+            tokio::spawn(self.clone().signing_loop()),
         ])
     }
 
@@ -985,7 +1000,7 @@ fn truncate_udp(r: Vec<u8>, q: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use sekimore_gw_core::AllowList;
@@ -1022,6 +1037,7 @@ mod tests {
             applied: None,
             handlers: BTreeMap::new(),
             secrets: Secrets::default(),
+            git_signing: None,
         }))
     }
 
@@ -1209,23 +1225,24 @@ mod tests {
         srv.abort();
     }
 
-    fn runtime() -> Arc<Runtime> {
-        let c = "mode: standalone\ntenants: [{name: a, mac: '02:00:5e:10:01:01', \
-                 address: 10.100.1.1/24, peer: {mac: '02:00:5e:10:01:02', address: 10.100.1.2}}]";
-        let t = sekimore_gw_config::parse(c).unwrap().tenants.remove(0);
-        Runtime::new(
-            t,
-            None,
-            None,
+    impl Shared {
+        pub(crate) fn for_tests() -> Arc<Shared> {
             Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
                 filter: watch::Sender::new(Arc::default()),
                 upstream_tls: RwLock::new(Arc::new(Err("none".into()))),
                 events: Arc::default(),
                 memory: Memory::new(),
-            }),
-            record::test_streams(),
-        )
+                signer: Arc::default(),
+            })
+        }
+    }
+
+    pub(crate) fn runtime_with(shared: Arc<Shared>) -> Arc<Runtime> {
+        let c = "mode: standalone\ntenants: [{name: a, mac: '02:00:5e:10:01:01', \
+                 address: 10.100.1.1/24, peer: {mac: '02:00:5e:10:01:02', address: 10.100.1.2}}]";
+        let t = sekimore_gw_config::parse(c).unwrap().tenants.remove(0);
+        Runtime::new(t, None, None, shared, record::test_streams())
     }
 
     #[tokio::test]
@@ -1235,8 +1252,9 @@ mod tests {
             applied: None,
             handlers: BTreeMap::new(),
             secrets: Secrets::default(),
+            git_signing: None,
         };
-        let rt = runtime();
+        let rt = runtime_with(Shared::for_tests());
         assert!(!rt.rules().set.allows_name("pypi.org"));
         assert!(rt.set_rules(some()));
         assert!(rt.rules().set.allows_name("pypi.org"));

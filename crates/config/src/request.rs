@@ -250,6 +250,21 @@ pub fn changes(
     out.opens |= gone.iter().chain(&come).any(|c| c.effect == Effect::Opens);
     out.removed.extend(gone);
     out.added.extend(come);
+    let (was, is) = (
+        approved.is_some_and(|p| p.git_signing),
+        requested.git_signing,
+    );
+    if was != is {
+        let effect = match s.signing_key()? {
+            None => Effect::None,
+            Some(_) if is => Effect::Opens,
+            Some(_) => Effect::Closes,
+        };
+        out.opens |= effect == Effect::Opens;
+        let line = signing_line();
+        let side = if is { &mut out.added } else { &mut out.removed };
+        side.push(Change { line, effect });
+    }
     secret_changes(approved, requested, &mut out)?;
     Ok(out)
 }
@@ -282,6 +297,13 @@ fn secret_changes(
         out.opens |= out.added.len() > before;
     }
     Ok(())
+}
+
+fn signing_line() -> Line {
+    Line {
+        key: "git_signing",
+        entry: "true".into(),
+    }
 }
 
 /// Names that stand for all: see `changes`.
@@ -365,9 +387,9 @@ pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> 
     Ok(out)
 }
 
-/// The entries of `p` that do less in the trusted zone than they say because of what the person's
-/// settings for `project` remove there. When the person drops that removal they work, without
-/// another approval: who approves the entry approves that.
+/// The entries of `p` that do less than they say because of the person's settings: in the trusted
+/// zone what those for `project` remove, and `git_signing` while they name no key. When the person
+/// changes that they work, without another approval: who approves the entry approves that.
 pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, ConfigError> {
     let own = own_layer(s, project)?;
     let mut without = s.clone();
@@ -425,6 +447,14 @@ pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, C
             whole: !passes,
             by_count: by.len(),
             by: by.into_iter().take(MAX_CUT_BY).collect(),
+        });
+    }
+    if p.git_signing && s.signing_key()?.is_none() {
+        out.push(Cut {
+            line: signing_line(),
+            whole: true,
+            by: vec!["no git_signing.key in the settings".into()],
+            by_count: 1,
         });
     }
     Ok(out)
@@ -983,6 +1013,28 @@ mod tests {
         );
         assert_eq!(Request::read(b"{}", &[]).others_keys, Some(vec![]));
         assert_eq!(Request::read(b"a: [", &[]).others_keys, None);
+    }
+
+    #[test]
+    fn git_signing_is_shown_and_opens_only_with_a_key() {
+        let on = "git_signing: true";
+        let key = "git_signing: { key: \"SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k\" }";
+        let line = |sign: &str, effect: &str| vec![format!("{sign}git_signing true {effect}")];
+        assert_eq!(diff_with("{}", on, key), (true, line("+", "opens")));
+        assert_eq!(diff_with("{}", on, "{}"), (false, line("+", "none")));
+        assert_eq!(diff_with(on, "{}", key), (false, line("-", "closes")));
+        assert_eq!(diff_with(on, on, key), (false, vec![]));
+        assert_eq!(diff_with("{}", "git_signing: false", key), (false, vec![]));
+        let first = changes(None, &p(on), &s(key), "shop").unwrap();
+        assert!(first.opens && first.added.len() == 1);
+
+        let held = held_back(&p(on), &s("{}"), "shop").unwrap();
+        assert_eq!(
+            (held.len(), held[0].line.key, held[0].whole),
+            (1, "git_signing", true)
+        );
+        assert!(held_back(&p(on), &s(key), "shop").unwrap().is_empty());
+        assert!(held_back(&p("{}"), &s("{}"), "shop").unwrap().is_empty());
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! | Message | Answer |
 //! |---|---|
 //! | list the identities | the one permitted key, if the agent has it, without its comment |
-//! | sign | only with that key, only an SSHSIG blob of the namespace `git`, only SHA-256 or SHA-512, only flags that fit the key |
+//! | sign | only with that key, if its signatures can be verified here, only an SSHSIG blob of the namespace `git`, only SHA-256 or SHA-512, only flags that fit the key |
 //! | anything else | `SSH_AGENT_FAILURE`; nothing reaches the agent |
 //!
 //! No IO and no clock: whoever moves the bytes calls [`Filter::request`] with what the zone sent,
@@ -17,13 +17,13 @@
 //! not trust the gateway's virtual machine.
 //!
 //! A signature goes back only if it verifies as one of the permitted key over this very request, so
-//! the record of the request is true for it. Two kinds of key cannot be verified here, ECDSA P-521
-//! and RSA of less than 2048 or more than 8192 bits: there only the form is checked.
+//! the record of the request is true for it. Two kinds of key cannot be verified here and are
+//! refused: ECDSA P-521, and RSA of less than 2048 or more than 8192 bits.
 //!
 //! The answers of the agent have no number that ties them to a request. So whoever moves the bytes
 //! sends one request at a time, and closes the connection to the agent when an answer does not come
 //! in time or does not fit: on the same connection the late answer would be taken for that to the
-//! next request. For the keys above that would be found out, for the other two it would not.
+//! next request, and refused, and so would be all that follow.
 //!
 //! # Why this is no login
 //!
@@ -195,7 +195,10 @@ impl fmt::Display for Refused {
                 write!(f, "message {n} ({what}): only listing and signing")
             }
             Refused::OtherKey => write!(f, "another key than the permitted one"),
-            Refused::KeyType => write!(f, "a type of key that is not supported"),
+            Refused::KeyType => write!(
+                f,
+                "a type of key that is not supported: use Ed25519, ECDSA P-256 or P-384, or RSA of 2048 to 8192 bits"
+            ),
             Refused::Flags(n) => write!(f, "flags {n} do not fit the key"),
             Refused::NotSshsig => write!(f, "not data in the SSH signature format"),
             Refused::Namespace => write!(f, "another namespace than git"),
@@ -400,8 +403,8 @@ impl Filter {
     }
 }
 
-/// The type a key names itself as, if it is one that can sign here. Not DSA (SHA-1 only), and no
-/// certificate.
+/// The type a key names itself as, if it is one that can sign here. Not DSA (SHA-1 only), no
+/// certificate, and none whose signatures cannot be verified.
 fn key_type(key: &[u8]) -> Option<&'static str> {
     let name = Reader(key).string()?;
     [
@@ -409,12 +412,12 @@ fn key_type(key: &[u8]) -> Option<&'static str> {
         "sk-ssh-ed25519@openssh.com",
         "ecdsa-sha2-nistp256",
         "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp521",
         "sk-ecdsa-sha2-nistp256@openssh.com",
         "ssh-rsa",
     ]
     .into_iter()
     .find(|t| t.as_bytes() == name)
+    .filter(|t| *t != "ssh-rsa" || verify::rsa_size_fits(key))
 }
 
 /// The algorithm of the signature. Flags choose the hash for RSA; without one it would be SHA-1.

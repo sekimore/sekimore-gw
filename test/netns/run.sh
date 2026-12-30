@@ -466,6 +466,8 @@ python3 "$here/credentials.py" "$OUT" "$LOG" || fails=$((fails + 1))
 python3 "$here/bundle.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- records.*: what the service records, read through the API and the CLI
 python3 "$here/records.py" "$OUT" "$LOG" || fails=$((fails + 1))
+# --- signing.*: git in a zone signing with a key of an ssh-agent outside
+python3 "$here/signing.py" "$OUT" "$LOG" || fails=$((fails + 1))
 
 pkill -f 'sekimore-gw serve'
 {

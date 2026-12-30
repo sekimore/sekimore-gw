@@ -21,6 +21,7 @@
 //! prefix before them.
 
 mod call;
+mod describe;
 mod graphql;
 mod ops;
 mod own;
@@ -37,6 +38,7 @@ use crate::permission::Permission;
 use crate::push::Question;
 use crate::rules::{Authorized, Board, Denied, Forge, GitAuthorized, Repo, plain};
 use call::{Call, escape, unescape};
+pub use describe::{Arg, Described, guide, operations};
 use graphql::{About, GRAPH_OPS, GraphOp};
 use ops::{Extra, Needs, OPS};
 use own::{OWN_OPS, Own};
@@ -170,119 +172,6 @@ fn bad(why: impl Into<String>) -> Denied {
     Denied::new("bad_request", why)
 }
 
-/// An operation as a client is told of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Described {
-    pub name: &'static str,
-    /// What permits it, in words
-    pub permission: String,
-    pub fields: Vec<Field>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Field {
-    pub name: &'static str,
-    /// `text`, `int`, `flag`, `one_of` (of `values`), `texts` (a list), `int_or_null`, `inputs`
-    /// (names with a text, number or flag each), `notes` (of a review) or `value` (of a field of a
-    /// board)
-    pub kind: &'static str,
-    /// All that a `one_of` can be
-    pub values: &'static [&'static str],
-    /// The gateway refuses the operation without it. The forge may want others too
-    pub required: bool,
-}
-
-/// The kinds without a list of values.
-fn plain_kind(k: ops::Kind) -> &'static str {
-    match k {
-        ops::Kind::Int => "int",
-        ops::Kind::Flag => "flag",
-        ops::Kind::Notes => "notes",
-        _ => "text",
-    }
-}
-
-/// All operations.
-pub fn operations() -> Vec<Described> {
-    use ops::Kind as K;
-    let field = |name, kind, required| Field {
-        name,
-        kind,
-        values: &[],
-        required,
-    };
-    let rest = OPS.iter().map(|o| {
-        let permission = match o.needs {
-            Needs::Any(list) if o.extra == Extra::EditRelease => format!("{}, and release:publish to end a draft or for make_latest", list.join(" or ")),
-            Needs::Any(list) => list.join(" or "),
-            Needs::Numbered(a) => format!("issue:{a} or pr:{a}, by what the number is"),
-            Needs::IssueFields => "by the fields: issue:… or pr:… update (create for a pull request), close, label, assign, milestone".into(),
-            Needs::PrFields => "by the fields: pr:create, pr:close".into(),
-            Needs::NewIssue => "issue:create, and issue:label, issue:assign, issue:milestone for these fields".into(),
-        };
-        let must: &[&str] = match o.extra {
-            Extra::NewPull => &["head", "base"],
-            Extra::NewRelease => &["tag_name"],
-            _ => &[],
-        };
-        let path = call::names(o.path).map(|n| field(n, if call::is_number(n) { "int" } else { "text" }, true));
-        let more = o.query.iter().chain(o.body).map(|(n, kind)| {
-            let (kind, values): (_, &[&str]) = match kind {
-                K::Text => ("text", &[]),
-                K::Int => ("int", &[]),
-                K::Flag => ("flag", &[]),
-                K::OneOf(list) => ("one_of", list),
-                K::Texts => ("texts", &[]),
-                K::IntOrNull => ("int_or_null", &[]),
-                K::Inputs => ("inputs", &[]),
-                K::Notes => ("notes", &[]),
-            };
-            Field { name: n, kind, values, required: must.contains(n) }
-        });
-        let fields = std::iter::once(field("repo", "text", true)).chain(path).chain(more).collect();
-        Described { name: o.name, permission, fields }
-    });
-    let graph = GRAPH_OPS.iter().map(|o| {
-        let about: &[&'static str] = match o.about {
-            About::Pull | About::PullByName | About::Thread => &["repo", "number"],
-            About::Board => &["board"],
-            About::BoardAndIssue => &["board", "repo", "number"],
-        };
-        let permission = match o.about {
-            About::BoardAndIssue => format!("{}, and issue:read or pr:read", o.needs),
-            _ => o.needs.into(),
-        };
-        let about = about
-            .iter()
-            .map(|n| field(n, if *n == "number" { "int" } else { "text" }, true));
-        let own = o.fields.iter().map(|(n, _)| match *n {
-            "first" => field(n, "int", false),
-            "after" => field(n, "text", false),
-            "archived" => Field {
-                values: &["only", "include"],
-                ..field(n, "one_of", false)
-            },
-            "value" => field(n, "value", true),
-            n => field(n, "text", true),
-        });
-        Described {
-            name: o.name,
-            permission,
-            fields: about.chain(own).collect(),
-        }
-    });
-    let own = OWN_OPS.iter().map(|o| Described {
-        name: o.name,
-        permission: o.permission.into(),
-        fields: o
-            .fields
-            .iter()
-            .map(|(n, k, required)| field(n, plain_kind(*k), *required))
-            .collect(),
-    });
-    rest.chain(graph).chain(own).collect()
-}
-
 impl Exchange {
     /// A request of the forge's REST API as the zone sent it.
     pub fn http(
@@ -306,6 +195,18 @@ impl Exchange {
         name: &str,
         fields: &Map<String, Value>,
     ) -> Result<(Self, Step), Denied> {
+        // null is as leaving it out, but for a field that it clears
+        let mut fields = fields.clone();
+        let clears = |k: &str| {
+            let op = OPS.iter().find(|o| o.name == name);
+            op.is_some_and(|o| {
+                o.body
+                    .iter()
+                    .any(|(n, kind)| *n == k && *kind == ops::Kind::IntOrNull)
+            })
+        };
+        fields.retain(|k, v| !v.is_null() || clears(k));
+        let fields = &fields;
         if let Some(op) = OWN_OPS.iter().find(|o| o.name == name) {
             let (own, first) = Own::new(forge, op, fields)?;
             let exchange = Exchange {
@@ -624,7 +525,7 @@ impl Exchange {
         }
         if r.status == 401 {
             return Err(Denied::new(
-                "forge_sign_in",
+                "upstream_sign_in",
                 format!(
                     "the forge does not accept the person's credential any more: the person has to sign in again. {ASK}"
                 ),
@@ -673,7 +574,7 @@ impl Exchange {
                 Err(_) if writing => return Err(maybe_done()),
                 Err(_) => {
                     return Err(Denied::new(
-                        "forge_reply",
+                        "upstream_reply",
                         "the forge's reply cannot be read",
                     ));
                 }
@@ -728,13 +629,13 @@ impl Exchange {
         }
         if let (Wait::Commit(_), What::Rest { call, .. }) = (&wait, &mut self.what) {
             let sha = Oid::from_hex(r.body.trim_ascii()).ok_or_else(|| {
-                Denied::new("forge_reply", "the forge's reply does not name a commit")
+                Denied::new("upstream_reply", "the forge's reply does not name a commit")
             })?;
             call.set_query("head_sha", sha.to_string());
             return Ok(Step::Send(main(call)));
         }
         let v: Value = serde_json::from_slice(r.body)
-            .map_err(|_| Denied::new("forge_reply", "the forge's reply cannot be read"))?;
+            .map_err(|_| Denied::new("upstream_reply", "the forge's reply cannot be read"))?;
         // an id of nothing is for the question to judge; a limit or a missing right is not
         let failed = v.get("errors").and_then(Value::as_array).is_some_and(|e| {
             e.iter()
@@ -762,7 +663,7 @@ impl Exchange {
         let is_pull = v.get("pull_request").is_some_and(|p| !p.is_null());
         let unread = |what: &str| {
             Denied::new(
-                "forge_reply",
+                "upstream_reply",
                 format!("the forge's reply does not say {what}"),
             )
         };
@@ -1056,7 +957,7 @@ impl Exchange {
             }
             if good && !is_log {
                 return Err(Denied::new(
-                    "forge_reply",
+                    "upstream_reply",
                     "the forge's reply cannot be read",
                 ));
             }
@@ -1102,14 +1003,14 @@ impl Exchange {
                     && self.forge.authorize(&repo.name, perm("pr:read")?).is_err()
                 {
                     let list = v.as_array_mut().ok_or_else(|| {
-                        Denied::new("forge_reply", "the forge's reply is no list")
+                        Denied::new("upstream_reply", "the forge's reply is no list")
                     })?;
                     list.retain(|i| i.get("pull_request").is_none_or(Value::is_null));
                 }
                 match call.op.extra {
                     Extra::SubIssues => {
                         let list = v.as_array_mut().ok_or_else(|| {
-                            Denied::new("forge_reply", "the forge's reply is no list")
+                            Denied::new("upstream_reply", "the forge's reply is no list")
                         })?;
                         // counted and not shown, so that nobody takes the list for all there is
                         list.iter_mut()
@@ -1137,7 +1038,7 @@ impl Exchange {
                     pull.and_then(|p| p.get("number")).and_then(Value::as_u64) != Some(*number);
                 if op.about == About::PullByName && other && (pull.is_some() || !failed) {
                     return Err(Denied::new(
-                        "forge_reply",
+                        "upstream_reply",
                         "the forge's reply does not say which pull request it is",
                     ));
                 }
@@ -1218,7 +1119,7 @@ impl Exchange {
             s => Ok(Step::Answer(Answer {
                 status: if s == 404 || s == 410 { s } else { 502 },
                 content_type: "application/json",
-                body: json!({"kind": "forge", "message": format!("the host that keeps the answer ({}) says {s}", from.host)}).to_string().into_bytes(),
+                body: json!({"kind": "upstream", "message": format!("the host that keeps the answer ({}) says {s}", from.host)}).to_string().into_bytes(),
                 next: None,
             })),
         }
@@ -1267,7 +1168,7 @@ fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> 
         || r.status == 403 && r.retry_after.is_some()
         || v.pointer("/errors/0/type").and_then(Value::as_str) == Some("RATE_LIMITED");
     let mut status = r.status;
-    let mut kind = "forge";
+    let mut kind = "upstream";
     if limited && matches!(status, 403 | 422 | 429) {
         (status, kind) = (429, "rate_limited");
         if let Some(s) = r.retry_after {
@@ -1425,7 +1326,7 @@ fn check_merge(repo: &Repo, pull: &Value, number: &str) -> Result<(), Denied> {
         || text("/base/ref").is_empty()
     {
         return Err(Denied::new(
-            "forge_reply",
+            "upstream_reply",
             "the forge's reply does not say what the pull request is",
         ));
     }
@@ -1595,7 +1496,7 @@ fn next_page(link: Option<&str>) -> Result<Option<(&'static str, String)>, Denie
         .map(|p| ("page", p.to_string()));
     after.or(page).map(Some).ok_or_else(|| {
         Denied::new(
-            "forge_reply",
+            "upstream_reply",
             "the forge has more of this list, and does not say where in a way the gateway reads",
         )
     })
