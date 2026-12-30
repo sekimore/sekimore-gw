@@ -89,7 +89,7 @@ pub async fn judge(ask: &Ask, r: Request<Body>) -> Result<Verdict, Refusal> {
             let room = &ask.turns.room;
             let mut held = room.take(START).await.map_err(|d| refuse(&d))?;
             let (a, _) = advertisement(ask, &git, &mut held).await?;
-            let list = room.work(0, move || a.for_zone()).await;
+            let list = held.work(0, move || a.for_zone()).await;
             let mut list = list.map_err(|d| refuse(&d))?;
             list.shrink_to_fit();
             held.shrink(list.len());
@@ -226,7 +226,7 @@ async fn advertisement(
     .await?;
     let all = START + COPIES * body.len();
     held.grow(all).map_err(|d| refuse(&d))?;
-    let read = ask.turns.room.work(0, move || Advertisement::read(&body));
+    let read = held.work(0, move || Advertisement::read(&body));
     let refs = read.await.map_err(|d| refuse(&d))?.map_err(bad)?;
     Ok((refs, all))
 }
@@ -265,7 +265,7 @@ async fn judged(ask: &Ask, git: &GitRequest, body: &mut Push) -> Result<Response
     };
     let judge = PushJudge::new(&git.auth, refs, limits).map_err(|d| refuse(&d))?;
     let (tx, mut rx) = mpsc::channel(1);
-    let feed = feed(ask, git, judge, (held, base), body, tx);
+    let feed = feed(ask, git, (held, base), judge, body, tx);
     let upload = async {
         // no request before the judge lets something go: a push it refuses by the names of its
         // refs is never seen upstream
@@ -311,8 +311,9 @@ async fn judged(ask: &Ask, git: &GitRequest, body: &mut Push) -> Result<Response
 async fn feed(
     ask: &Ask,
     git: &GitRequest,
-    mut judge: PushJudge,
+    // dropped after the judge, whose memory it counts
     (mut held, base): (Held, usize),
+    mut judge: PushJudge,
     body: &mut Push,
     tx: mpsc::Sender<Piece>,
 ) -> Fed {
@@ -340,7 +341,7 @@ async fn feed(
             }
         };
         // inflating and hashing are work for the processor
-        let fed = tokio::task::spawn_blocking(move || {
+        let fed = held.work(0, move || {
             let mut out = Vec::new();
             let r = judge.feed(&data, &mut out);
             (judge, out, r)
@@ -367,7 +368,7 @@ async fn feed(
     }
     let mut out = Vec::new();
     loop {
-        let finished = tokio::task::spawn_blocking(move || {
+        let finished = held.work(0, move || {
             let mut out = Vec::new();
             let r = judge.finish(&mut out);
             (judge, out, r)
@@ -443,7 +444,7 @@ async fn question<T: Send + 'static>(
             ..Reply::default()
         })
     };
-    let done = ask.turns.room.work(cost, read).await;
+    let done = held.work(cost, read).await;
     done.map_err(|d| d.message)?
 }
 
