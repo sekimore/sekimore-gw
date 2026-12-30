@@ -455,10 +455,23 @@ mod tests {
             "Passphrase: ",
             "credentials: ",
             "AccessKey=",
+            "dbPass: ",
+            "admin_pw=",
+            "pw: ",
+            "管理者パスワード（仮）：",
+            "認証キー (本番) = ",
         ] {
             assert_eq!(log(&format!("{name}a1b2c3d4 x")), format!("{name}{MASK} x"));
         }
+        for name in ["PIN: ", "pin_code=", "暗証番号："] {
+            assert_eq!(log(&format!("{name}4829 x")), format!("{name}{MASK} x"));
+        }
         for s in [
+            "pin: 13",
+            "spin: 4829",
+            "pinned: 4829",
+            "bypass: a1b2c3d4",
+            "gpw=a1b2c3d4",
             "MAX_TOKEN=4096",
             "--- PASS: TestLogin2 (0.00s)",
             "PASS: tests/login_2.sh",

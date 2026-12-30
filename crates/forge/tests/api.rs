@@ -2566,3 +2566,32 @@ fn null_is_as_leaving_it_out() {
     let body = sent.body.as_ref().unwrap();
     assert_eq!((sent.method, body), ("PATCH", &json!({"milestone": null})));
 }
+
+/// The forge refuses a note over several lines that begins where it ends.
+#[test]
+fn a_note_on_one_line_has_no_beginning_of_its_own() {
+    let f = forge("pr:read, pr:review", "");
+    for (more, kept) in [
+        (json!({}), false),
+        (json!({"side": "RIGHT"}), false),
+        (json!({"start_side": "RIGHT"}), false),
+        (json!({"side": "LEFT"}), false),
+        (json!({"side": "LEFT", "start_side": "LEFT"}), false),
+        // from the old line to the new one
+        (json!({"start_side": "LEFT"}), true),
+        (json!({"side": "RIGHT", "start_side": "LEFT"}), true),
+    ] {
+        let mut note = json!({"path": "a", "line": 3, "start_line": 3, "body": "x"});
+        for (k, v) in more.as_object().unwrap() {
+            note[k] = v.clone();
+        }
+        let args = json!({"repo": "org/app", "number": 7, "event": "COMMENT", "comments": [note]});
+        let r = named(&f, "pr.review", args, |_, _| ok(json!({"id": 1})));
+        let sent = r.sent.last().unwrap().body.as_ref().unwrap();
+        assert_eq!(
+            sent["comments"][0].get("start_line").is_some(),
+            kept,
+            "{more}"
+        );
+    }
+}
