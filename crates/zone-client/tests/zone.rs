@@ -806,9 +806,17 @@ fn a_run(n: u64, workflow: &str) -> Value {
 #[tokio::test]
 async fn runs_are_newest_first_and_a_pull_request_has_the_newest_of_each_workflow() {
     let z = zone(None, |op, a| match op {
+        "pr.view" if a["number"] == 6 => {
+            let mut p = pull(6);
+            p["head"]["sha"] = "short".into();
+            ok(p)
+        }
         "pr.view" => ok(pull(5)),
         "ci.runs" if a["ref"] == "none" => page(a, "workflow_runs", &[]),
         "ci.runs" if a["ref"] == "gone" => text(404, &json!({"message": "org/app has no ref gone", "kind": "no_ref"}).to_string()),
+        "ci.runs" if a["ref"] == "short" || a["head_sha"] == "short" => {
+            ok(json!({"total_count": 40, "workflow_runs": [a_run(1, "ci")]}))
+        }
         // the forge counts more than it gives
         "ci.runs" if a["ref"] == "busy" => {
             let all: Vec<Value> = (0..1000).map(|n| a_run(n, "ci")).collect();
@@ -846,6 +854,14 @@ async fn runs_are_newest_first_and_a_pull_request_has_the_newest_of_each_workflo
         z.bad(&format!("github ci runs --ref gone {R}")).await,
         (1, "sekimore: org/app has no ref gone\n".into())
     );
+    // a run that is missing could be the one that failed
+    for line in ["ci runs --ref short", "ci jobs --number 6"] {
+        let (code, err) = z.bad(&format!("github {line} {R}")).await;
+        assert!(
+            code == 1 && err.contains("the forge gave only 1 of 40"),
+            "{line}: {err}"
+        );
+    }
     let (code, out, err) = z.sh(&format!("github ci runs --ref busy {R}")).await;
     assert_eq!(
         (code, out.lines().count(), err.as_str()),
