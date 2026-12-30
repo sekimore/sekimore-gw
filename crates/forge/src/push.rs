@@ -879,7 +879,7 @@ fn section_end(buf: &[u8], at: &mut usize) -> Result<Option<usize>, pktline::Pkt
 }
 
 /// The rules of `git check-ref-format`, for a full name.
-fn check_ref(name: &str) -> Result<(), &'static str> {
+pub(crate) fn check_ref(name: &str) -> Result<(), &'static str> {
     const BAD: &str = "not a name git takes for a ref";
     let bytes_ok = name
         .bytes()
