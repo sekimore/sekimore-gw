@@ -76,6 +76,8 @@ pub struct Reply<'a> {
     pub status: u16,
     pub link: Option<&'a str>,
     pub location: Option<&'a str>,
+    /// Seconds until the forge takes more, if it says so
+    pub retry_after: Option<u64>,
     pub body: &'a [u8],
 }
 
@@ -113,8 +115,8 @@ enum Wait {
     Comment,
     /// The comment to answer
     Answered,
-    /// The commit that a branch or tag is at
-    Commit,
+    /// The commit that a branch or tag, named here, is at
+    Commit(String),
     /// The person; the comment's author and number
     Viewer(String, u64),
     Release,
@@ -463,18 +465,19 @@ impl Exchange {
             )),
             Extra::Runs => match call.take_query("ref") {
                 None => None,
-                Some(_) if call.has_query("head_sha") => {
-                    return Err(bad("ci.runs takes ref or head_sha, not both"));
+                Some(_) if call.has_query("head_sha") || call.has_query("branch") => {
+                    return Err(bad("ci.runs takes one of ref, head_sha and branch"));
                 }
                 Some(name) if Oid::from_hex(name.as_bytes()).is_some() => {
                     call.set_query("head_sha", name);
                     None
                 }
                 Some(name) => {
-                    let name = escape(&call::segment("ref", &name)?);
-                    let mut q = get(repo.owner(), format!("/repos/{}/commits/{name}", repo.name));
+                    let name = call::segment("ref", &name)?;
+                    let target = format!("/repos/{}/commits/{}", repo.name, escape(&name));
+                    let mut q = get(repo.owner(), target);
                     q.accept = NAME_ONLY;
-                    Some((Wait::Commit, Step::Send(q)))
+                    Some((Wait::Commit(name), Step::Send(q)))
                 }
             },
             Extra::Merge => Some((
@@ -639,9 +642,23 @@ impl Exchange {
             ));
         }
         let ok = (200..300).contains(&r.status);
+        if let (Wait::Commit(name), What::Rest { repo, .. }, 404 | 422) =
+            (&wait, &self.what, r.status)
+        {
+            let why = format!(
+                "the forge shows no branch, tag or commit {} in {}",
+                plain(name),
+                repo.name
+            );
+            return Err(Denied::new("no_ref", why));
+        }
         if matches!(r.status, 403 | 404) {
             if let Some(hint) = self.hint() {
-                return Ok(Step::Answer(hinted(self.answer(r, redactor)?, hint)));
+                let answer = self.answer(r, redactor)?;
+                return Ok(Step::Answer(match answer.status {
+                    403 | 404 => hinted(answer, hint),
+                    _ => answer,
+                }));
             }
         }
         if matches!(wait, Wait::Tag) && r.status == 404 {
@@ -709,7 +726,7 @@ impl Exchange {
         if matches!(wait, Wait::Main) || !ok {
             return Ok(Step::Answer(self.answer(r, redactor)?));
         }
-        if let (Wait::Commit, What::Rest { call, .. }) = (&wait, &mut self.what) {
+        if let (Wait::Commit(_), What::Rest { call, .. }) = (&wait, &mut self.what) {
             let sha = Oid::from_hex(r.body.trim_ascii()).ok_or_else(|| {
                 Denied::new("forge_reply", "the forge's reply does not name a commit")
             })?;
@@ -1020,11 +1037,19 @@ impl Exchange {
             What::Graph { .. } => (false, true),
             What::Own(_) => (false, false),
         };
-        // what a deletion or a merge answers with; a read has something to say
-        if r.body.is_empty() && !(good && reads) {
+        // what a deletion answers with; a read has something to say
+        if r.body.is_empty() && good && !reads {
             return Ok(out);
         }
-        let Ok(mut v) = serde_json::from_slice::<Value>(r.body) else {
+        let read = serde_json::from_slice::<Value>(r.body);
+        if !good {
+            let v = read.unwrap_or_else(|_| {
+                let text = String::from_utf8_lossy(r.body);
+                json!({"message": format!("the forge answers {}: {}", r.status, plain(&text))})
+            });
+            return fault(r, v, redactor);
+        }
+        let Ok(mut v) = read else {
             // as text nothing in it could be judged: whose it is, or whether it is all
             if good && self.is_writing() {
                 return Err(maybe_done());
@@ -1117,7 +1142,7 @@ impl Exchange {
                     ));
                 }
                 if failed {
-                    out.status = 422;
+                    return fault(Reply { status: 422, ..r }, v, redactor);
                 }
             }
             _ => {}
@@ -1193,7 +1218,7 @@ impl Exchange {
             s => Ok(Step::Answer(Answer {
                 status: if s == 404 || s == 410 { s } else { 502 },
                 content_type: "application/json",
-                body: json!({"message": format!("the host that keeps the answer ({}) says {s}", from.host)}).to_string().into_bytes(),
+                body: json!({"kind": "forge", "message": format!("the host that keeps the answer ({}) says {s}", from.host)}).to_string().into_bytes(),
                 next: None,
             })),
         }
@@ -1219,6 +1244,52 @@ fn get(owner: &str, target: String) -> Request {
 const CHECKS_HINT: &str = "This may not be possible with a fine-grained token. ci.runs with head_sha, and ci.jobs, show what GitHub Actions did";
 const OWNERS_HINT: &str = "This may not be possible with a fine-grained token, which is for one owner: here two have to permit it";
 const BOARD_HINT: &str = "A board of a person may not be reachable with a fine-grained token";
+
+/// The error of a forge as the zone gets it: what it says, with a `kind` like the gateway's own.
+fn fault(r: Reply<'_>, v: Value, redactor: &Redactor) -> Result<Answer, Denied> {
+    let mut v = if v.is_object() {
+        v
+    } else {
+        json!({"errors": v})
+    };
+    let says = |t: &str| {
+        let text = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default();
+        let has = |s: &str| s.to_ascii_lowercase().contains(t);
+        let of = |e: &Value| e.get("message").and_then(Value::as_str).is_some_and(has);
+        let all = v.get("errors").and_then(Value::as_array);
+        has(text("/message")) || all.is_some_and(|a| a.iter().any(of))
+    };
+    if says("oauth app access restrictions") {
+        return Err(Denied::new("app_not_approved", APP));
+    }
+    let limited = r.status == 429
+        || says("rate limit")
+        || r.status == 403 && r.retry_after.is_some()
+        || v.pointer("/errors/0/type").and_then(Value::as_str) == Some("RATE_LIMITED");
+    let mut status = r.status;
+    let mut kind = "forge";
+    if limited && matches!(status, 403 | 422 | 429) {
+        (status, kind) = (429, "rate_limited");
+        if let Some(s) = r.retry_after {
+            v["retry_after"] = s.into();
+        }
+    }
+    if v.get("message").is_none_or(|m| !m.is_string()) {
+        let first = v.pointer("/errors/0/message").and_then(Value::as_str);
+        v["message"] = first.unwrap_or("the forge refuses this").into();
+    }
+    v["kind"] = kind.into();
+    redactor.json(&mut v);
+    Ok(Answer {
+        status,
+        content_type: "application/json",
+        body: v.to_string().into_bytes(),
+        next: None,
+    })
+}
+
+/// What only an owner of the organization can change.
+pub const APP: &str = "the organization lets only approved apps reach it, and the one the person signed in with is not approved. Signing in again does not help: an owner of the organization has to approve it (organization settings, Third-party access)";
 
 /// The forge's refusal with a hint at the end of its message.
 fn hinted(mut answer: Answer, hint: &str) -> Answer {

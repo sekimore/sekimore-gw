@@ -36,6 +36,8 @@ type Canned = Box<dyn Fn(&str, &Value) -> (u16, Vec<(&'static str, String)>, Str
 
 /// As a status: the gateway has no credential for the forge.
 const NO_SECRET: u32 = 1;
+/// As a status: the organization has not approved the app.
+const APP: u32 = 2;
 
 struct Forge {
     root: PathBuf,
@@ -59,6 +61,11 @@ impl Forge {
         let s = self.git_status.load(Ordering::Relaxed);
         if s == NO_SECRET {
             return Err(SendError::NoCredential("nobody has signed in".into()));
+        }
+        if s == APP {
+            let says = "The 'org' organization has enabled OAuth App access restrictions";
+            let r = Response::builder().status(403);
+            return Ok(r.body(full(says.into())).unwrap());
         }
         if s != 0 {
             let r = Response::builder().status(s as u16);
@@ -594,6 +601,7 @@ async fn what_the_forge_refuses_is_told_and_asks_for_no_password() {
         (NO_SECRET, "the person has to sign in to git.example first"),
         (401, "sign in again"),
         (403, "does not let"),
+        (APP, "an owner of the organization has to approve it"),
         (404, "does not show"),
         (301, "another name"),
         (500, "answers 500"),
@@ -820,6 +828,44 @@ async fn calls_of_the_api() {
         .collect();
     let doc = include_str!("../API.md");
     assert!(doc.contains(&table), "the table in API.md is not:\n{table}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn how_long_to_wait_is_said() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let reset = now.unwrap().as_secs() + 100;
+    let limit = "{\"message\":\"API rate limit exceeded\"}";
+    for (headers, after) in [
+        (vec![("retry-after", "30".to_string())], 30..=30),
+        (
+            vec![
+                ("x-ratelimit-remaining", "0".into()),
+                ("x-ratelimit-reset", reset.to_string()),
+            ],
+            90..=100,
+        ),
+    ] {
+        let w = World::new(move |_, _| (403, headers.clone(), limit.into())).await;
+        let (r, _) = w
+            .call("api.example", "GET", "/repos/org/app/pulls", "")
+            .await;
+        let v: Value = serde_json::from_slice(r.body()).unwrap();
+        assert_eq!(
+            (r.status().as_u16(), &v["kind"]),
+            (429, &json!("rate_limited"))
+        );
+        assert!(after.contains(&v["retry_after"].as_u64().unwrap()), "{v}");
+    }
+    let some = vec![
+        ("x-ratelimit-remaining", "9".to_string()),
+        ("x-ratelimit-reset", reset.to_string()),
+    ];
+    let w = World::new(move |_, _| (403, some.clone(), "{\"message\":\"no\"}".into())).await;
+    let (r, _) = w
+        .call("api.example", "GET", "/repos/org/app/pulls", "")
+        .await;
+    let v: Value = serde_json::from_slice(r.body()).unwrap();
+    assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!("forge")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
