@@ -153,7 +153,17 @@ impl Zone {
 
 #[test]
 fn commits_and_tags_with_a_message_are_signed_without_a_setting_of_the_person() {
-    for (ip, kind) in [("127.0.0.2", "ed25519"), ("127.0.0.3", "ecdsa")] {
+    for (ip, kind) in [
+        ("127.0.0.2", "ed25519"),
+        ("127.0.0.7", "rsa"),
+        ("127.0.0.3", "ecdsa"),
+    ] {
+        // the first git with SSH signatures takes only a key whose text begins with `ssh-`
+        if kind == "ecdsa"
+            && ok(Command::new("git").arg("--version")).starts_with("git version 2.34.")
+        {
+            continue;
+        }
         let z = Zone::new(ip, kind);
         z.gateway(ip);
         ok(&mut z.commit());
@@ -241,8 +251,7 @@ fn a_commit_that_is_not_signed_fails_and_says_why() {
 
     // the key goes between the list and the signature
     let key = fs::read_to_string(z.dir.join("again.pub")).unwrap();
-    let literal = format!("key::{}", key.trim());
-    ok(&mut z.git(&["config", "user.signingkey", &literal]));
+    ok(&mut z.git(&["config", "user.signingkey", key.trim()]));
     ok(&mut z.commit());
     ok(z.host("ssh-add").arg("-q").arg("-D"));
     let e = fails(&mut z.commit());

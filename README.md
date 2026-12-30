@@ -409,7 +409,8 @@ The gateway then answers the ssh-agent protocol on TCP port 15002 of its address
 - A tenant with `trusted: true` does not get the port.
 - In the container the [bundle](#the-bundle-for-a-zones-container) sets git up: every commit is signed,
   and every tag with a message (`git tag -m`; with `-a` git wants `-s` as well). No setting and no variable
-  of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian). A repository or a
+  of the person is needed. The container needs `ssh-keygen` (`openssh-client` on Debian)
+  and git 2.34 or later; 2.34 itself (Ubuntu 22.04) signs with Ed25519 and RSA keys only. A repository or a
   user can turn it off with `commit.gpgSign = false`, or name a key of the zone's own as a file.
 - **When it cannot be signed, `git commit` fails** and says why.
 
