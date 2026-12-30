@@ -54,14 +54,15 @@ use crate::log::{info, warning};
 use crate::tenant::{InForce, Runtime, pause};
 
 const NONE: &str = "the host has opened no stream to the agent";
-/// Connections of a tenant to the port.
+/// Connections of a tenant to the port that are served at once.
 const CONNECTIONS: usize = 16;
 /// Until the next request on a connection, and for one to arrive as a whole.
 const IDLE: Duration = Duration::from_secs(60);
 /// For the host to answer. It gives a person 30 s.
 const ANSWER: Duration = Duration::from_secs(40);
 /// Requests of a tenant at once, and a second after that; below what the host takes from all (400
-/// and 10). A signed commit is two: git's ssh-keygen lists the keys first.
+/// and 10). A signed commit is three: git asks for the key, and its ssh-keygen lists the keys
+/// before it signs.
 const BURST: u32 = 200;
 const RATE: u32 = 4;
 /// Signatures of a tenant in `DAY`, and of all.
@@ -340,11 +341,15 @@ impl Limits {
         (self.full - now).saturating_sub(one * BURST)
     }
 
-    fn may_ask(&self, now: Instant) -> Result<(), &'static str> {
-        if now < self.resume {
-            return Err("a pause after the agent declined or did not answer");
+    fn may_ask(&self, now: Instant) -> Result<(), String> {
+        let left = self.resume.saturating_duration_since(now);
+        if left.is_zero() {
+            return Ok(());
         }
-        Ok(())
+        Err(format!(
+            "a pause after the agent on the host declined or did not answer: try again in {} seconds",
+            left.as_millis().div_ceil(1000)
+        ))
     }
 
     fn signed(&mut self, now: Instant) {
@@ -417,9 +422,9 @@ impl Runtime {
                 pause().await;
                 continue;
             };
-            let Ok(slot) = self.signing.slots.clone().try_acquire_owned() else {
-                self.refused("too many connections at once");
-                continue;
+            // more than that wait in the port's queue: git with many jobs opens many at once
+            let Ok(slot) = self.signing.slots.clone().acquire_owned().await else {
+                return;
             };
             let me = self.clone();
             tokio::spawn(async move {

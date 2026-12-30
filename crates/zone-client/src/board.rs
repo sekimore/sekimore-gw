@@ -115,8 +115,13 @@ async fn update(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
     );
     let value = needed_text(args, "value")?;
     args.end()?;
-    // what is no JSON is a text, as in 0.3
-    let value = serde_json::from_str(&value).unwrap_or_else(|_| json!({"text": value}));
+    let value = match serde_json::from_str(&value) {
+        // the forge takes an object and no bare number
+        Ok(Value::Number(n)) => json!({"number": n}),
+        Ok(v) => v,
+        // what is no JSON is a text, as in 0.3
+        Err(_) => json!({"text": value}),
+    };
     go.send(
         "project.update_item",
         json!({"board": board, "item_id": item, "field_id": field, "value": value}),

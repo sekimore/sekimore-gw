@@ -1,6 +1,6 @@
 //! The client against a stand-in for the gateway, over TLS with a tenant's CA: what a user of the
 //! command sees. The stand-in refuses arguments that the description does not have, and pages as
-//! the service says it does. `github.json` is the service's own description (sekimore/sekimore-gw#59); the
+//! the service says it does. `github.json` is the service's own description (`service.rs` keeps it so); the
 //! answers of the forge are written from memory and have to be compared with the real ones.
 #![allow(clippy::unwrap_used)]
 
@@ -118,6 +118,15 @@ async fn zone(
     shown_ca: Option<Ca>,
     answers: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
 ) -> Zone {
+    zone_of(shown_ca, |s| ok(description(s)), answers).await
+}
+
+/// With what the gateway says when it is asked what a service offers.
+async fn zone_of(
+    shown_ca: Option<Ca>,
+    offer: impl Fn(&str) -> Reply + Send + 'static,
+    answers: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static,
+) -> Zone {
     let ca = Ca::new("sandbox").unwrap();
     static ZONES: AtomicUsize = AtomicUsize::new(0);
     let n = ZONES.fetch_add(1, Ordering::Relaxed);
@@ -172,7 +181,7 @@ async fn zone(
             let path = path.strip_prefix("/sekimore/v1/").unwrap();
             let (service, rest) = path.split_once("/operations").unwrap();
             let r = match rest.strip_prefix('/') {
-                None => ok(description(service)),
+                None => offer(service),
                 Some(name) => {
                     let body: Value = serde_json::from_str(&body).unwrap();
                     log.lock()
@@ -990,9 +999,13 @@ async fn changes_are_sent_as_the_service_takes_them_and_said_as_0_3_did() {
             "1.0 [open] due 2027-01-02, 1 open / 2 closed",
         ),
     ] {
+        let note = match op {
+            "pr.merge" => format!("sekimore: merged at {HEAD}\n"),
+            _ => String::new(),
+        };
         assert_eq!(
-            z.good(&format!("github {line} {R}")).await,
-            format!("{said}\n"),
+            z.sh(&format!("github {line} {R}")).await,
+            (0, format!("{said}\n"), note),
             "{line}"
         );
         let mut sent = sent;
@@ -1045,7 +1058,7 @@ async fn a_change_is_sent_once_and_in_doubt_it_says_so() {
         "project update-item --item-id I --field-id F --value v",
         "project archive --item-id I",
     ];
-    let forge = json!({"message": "Server Error", "kind": "forge"}).to_string();
+    let forge = json!({"message": "Server Error", "kind": "upstream"}).to_string();
     let said = json!({"message": "sekimore-gw: no answer. It may have been carried out: look before you send it again", "kind": "maybe_done"}).to_string();
     for (status, body) in [
         (0, ""),
@@ -1093,8 +1106,79 @@ async fn a_change_is_sent_once_and_in_doubt_it_says_so() {
 }
 
 #[tokio::test]
+async fn a_gateway_of_another_version_needs_a_person() {
+    for (status, kind, said) in [
+        (403, "no_operation", "sekimore-gw: no such operation"),
+        (
+            400,
+            "protocol",
+            "sekimore-gw: this gateway speaks version 2",
+        ),
+    ] {
+        let body = json!({"message": said, "kind": kind}).to_string();
+        let z = zone_of(None, move |_| text(status, &body), |_, _| ok(json!({}))).await;
+        for line in [
+            "whoami".to_string(),
+            format!("github pr view --number 5 {R}"),
+        ] {
+            let (code, err) = z.bad(&line).await;
+            let mine = format!(
+                "sekimore: github: this program ({}) speaks protocol 1",
+                env!("CARGO_PKG_VERSION")
+            );
+            assert!(
+                code == 1
+                    && err.starts_with(&mine)
+                    && err.contains(said)
+                    && err.contains("a person has to start it anew"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_the_rules_do_not_permit_is_marked() {
+    let z = zone(None, |_, _| ok(json!({}))).await;
+    let help = z.good("github --help").await;
+    let every = z.good("github --help --show-unavailable").await;
+    let of = |t: &str, c: &str| {
+        t.lines()
+            .find(|l| l.starts_with(&format!("  github {c}  ")))
+            .map(str::to_string)
+    };
+    for c in description("github")["commands"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap().replace('_', "-");
+        let Some(line) = of(&every, &name) else {
+            continue;
+        };
+        let no = c["allowed"] == false;
+        assert_eq!(line.contains("[not allowed: "), no, "{line}");
+        assert_eq!(of(&help, &name).is_none(), no, "{line}");
+    }
+    // and one whose name is not the service's
+    assert_eq!(
+        of(&every, "pr diff").unwrap().contains("not allowed"),
+        of(&every, "pr files").unwrap().contains("not allowed")
+    );
+    let label = &description("github")["commands"];
+    let label = label
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "issue label")
+        .unwrap();
+    let why = format!("[not allowed: {}]", label["why"].as_str().unwrap());
+    assert!(
+        of(&every, "issue label").unwrap().ends_with(&why),
+        "{every}"
+    );
+}
+
+#[tokio::test]
 async fn a_merge_names_the_commit_it_was_of() {
     let z = zone(None, |op, a| match op {
+        "pr.view" if a["number"] == 8 => text(502, "oh"),
         "pr.view" if a["number"] == 7 => text(
             403,
             &json!({"message": "no", "kind": "not_permitted"}).to_string(),
@@ -1117,7 +1201,7 @@ async fn a_merge_names_the_commit_it_was_of() {
         (
             0,
             "merged #5\n".to_string(),
-            format!("sekimore: merged at {h}, as c0ffee\n"),
+            format!("sekimore: merged at {h} as c0ffee\n"),
         )
     };
     assert_eq!(z.sh(&line("5")).await, note(HEAD));
@@ -1126,6 +1210,20 @@ async fn a_merge_names_the_commit_it_was_of() {
     z.asked.lock().unwrap().clear();
     assert_eq!(z.sh(&line(&format!("5 --sha {other}"))).await, note(&other));
     assert_eq!(sent(), [("pr.merge".to_string(), json!(other))]);
+    // also when the branch goes, for which the pull request is looked at
+    z.asked.lock().unwrap().clear();
+    assert!(
+        z.sh(&line(&format!("5 --delete-branch --sha {other}")))
+            .await
+            .2
+            .contains(&other)
+    );
+    assert_eq!(sent()[1], ("pr.merge".to_string(), json!(other)));
+    // not known for another reason than the rules: nothing is merged
+    z.asked.lock().unwrap().clear();
+    let (code, err) = z.bad(&line("8")).await;
+    assert_eq!((code, err.as_str()), (1, "sekimore: HTTP 502: oh\n"));
+    assert_eq!(sent(), [("pr.view".to_string(), Value::Null)]);
     // half a name of a commit is never the head: said here, not as "it has moved"
     z.asked.lock().unwrap().clear();
     let (code, err) = z.bad(&line("5 --sha bbbbbbb")).await;
@@ -1140,7 +1238,7 @@ async fn a_merge_names_the_commit_it_was_of() {
         (
             0,
             "merged #7\n".into(),
-            "sekimore: merged as c0ffee\n".into()
+            "sekimore: merged as c0ffee; the head was not looked at (pr:read)\n".into()
         )
     );
     let (code, err) = z.bad(&line("6")).await;
@@ -1180,7 +1278,8 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
         (
             0,
             "merged #5\n",
-            "sekimore: b is not deleted: it is protected\n"
+            format!("sekimore: merged at {HEAD}\nsekimore: b is not deleted: it is protected\n")
+                .as_str()
         )
     );
     for (line, code, why) in [
@@ -1223,6 +1322,17 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
         ("issue sub add --number 5 --sub x", 1),
         ("ci dispatch --workflow a --ref b --input k", 2),
         ("issue close --number 0", 2),
+        // a variable that was not set
+        ("pr merge --number 5 --sha=", 2),
+        ("pr merge --number 5 --method=", 2),
+        ("pr merge --number 5 --title=", 2),
+        ("pr merge --number 5 --message=", 2),
+        ("pr update --number 5 --title t --body=", 2),
+        ("pr review --number 5 --body x --event=", 2),
+        ("pr review --number 5 --body x --comments-file=", 2),
+        ("issue check --number 5 --match x --under=", 2),
+        ("issue check --number 5 --match x --parent=", 2),
+        ("issue check --number 5 --match x --id=", 2),
         ("pr comment-delete --number 5 --comment-id 0", 2),
         ("pr review --number 5", 2),
         ("pr review --number 5 --event request_changes", 2),
@@ -1257,6 +1367,14 @@ async fn a_change_that_is_not_made_or_not_known_is_said() {
             .await;
         assert!(code == 1 && err.contains(why), "{name}: {err}");
     }
+    let (code, err) = z.bad("github issue close --number 5 --repo=").await;
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            2,
+            "sekimore: --repo is empty: give it a value or leave it out\n"
+        )
+    );
     assert!(z.asked.lock().unwrap().is_empty());
     // approving needs no words
     z.good(&format!("github pr review --number 5 --event APPROVE {R}"))
@@ -1439,9 +1557,9 @@ async fn a_board_is_read_page_by_page_and_as_a_whole_when_it_is_narrowed() {
         last,
         json!({"board": "orgs/org/projects/3", "item_id": "I", "field_id": "F", "value": {"singleSelectOptionId": "o"}})
     );
-    // as in 0.3: what is JSON goes as it is, all else is a text
+    // as in 0.3, but for a number, which the forge takes only in an object
     for (given, sent) in [
-        ("5", json!(5)),
+        ("5", json!({"number": 5})),
         ("v", json!({"text": "v"})),
         ("{bad", json!({"text": "{bad"})),
     ] {
