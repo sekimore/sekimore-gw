@@ -175,7 +175,7 @@ fn check(text: &str, max_brackets: usize) -> Result<(), ConfigError> {
             marks += 1;
             if marks > MAX_MARKS {
                 return err(format!(
-                    "more than {MAX_MARKS} commas, dashes and colons that can divide values"
+                    "too many values: more than {MAX_MARKS} commas, dashes, question marks and colons that can divide values, those in comments included"
                 ));
             }
         }
