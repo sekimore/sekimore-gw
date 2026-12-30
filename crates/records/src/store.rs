@@ -32,6 +32,8 @@ const GATEWAY: &str = "gateway";
 const FIRST: &str = "first";
 /// In the directory of a deleted tenant: since when, in ms.
 const DELETED: &str = "deleted";
+/// In the directory of a tenant: what `First::save` gives.
+const SUMS: &str = "sums";
 
 /// `gateway` or `tenant/<name>.<id>`.
 type Source = String;
@@ -53,8 +55,28 @@ struct SourceState {
     gone: Option<Gone>,
     /// The file that says it is deleted is written
     marked: bool,
+    /// Nothing is left to do for it when it is deleted
+    closed: bool,
     /// It is being removed from the disk
     doomed: bool,
+}
+
+impl SourceState {
+    /// The disk was not looked at yet for it, or it is empty: it has nothing there.
+    fn is_new(&self) -> bool {
+        let unknown = |s: &Stream| lock(&s.index).next == 0 && lock(&s.index).error.is_none();
+        self.is_empty() || self.streams.iter().any(|(_, s)| unknown(s))
+    }
+
+    /// It has no record, and none waits.
+    fn is_empty(&self) -> bool {
+        self.first.as_ref().is_none_or(|f| f.waiting() == 0)
+            && self.streams.iter().all(|(_, s)| {
+                lock(&s.index).next == 1
+                    && lock(&s.index).segs.is_empty()
+                    && lock(&s.queue).waiting() == 0
+            })
+    }
 }
 
 /// The streams of one tenant.
@@ -138,6 +160,10 @@ struct Inner {
     kept: Mutex<Option<String>>,
     /// Records lost by sources that are removed
     lost_before: AtomicU64,
+    /// Sums that are neither in a record nor in the file for them, when the service stopped
+    unsaved: AtomicU64,
+    /// Deleted while it was not known which tenants have records
+    deleted_unlisted: Mutex<BTreeMap<String, u64>>,
 }
 
 /// The records of the gateway. Clones are the same one.
@@ -453,6 +479,7 @@ impl Inner {
             first: first.map(|s| First::new(s, self.limits.caps())),
             gone: None,
             marked: false,
+            closed: false,
             doomed: false,
         }
     }
@@ -478,6 +505,7 @@ impl Inner {
             s.gone = Some(match std::fs::read_to_string(e.path().join(DELETED)) {
                 Ok(at) => {
                     s.marked = true;
+                    s.closed = !e.path().join(SUMS).exists();
                     Gone::Deleted(at.trim().parse::<u64>().unwrap_or(0).min(u64::MAX / 2))
                 }
                 Err(_) => Gone::Waiting(
@@ -505,7 +533,12 @@ impl Inner {
             }
         };
         let mut sources = lock(&self.sources);
-        for (source, s) in found {
+        let deleted = std::mem::take(&mut *lock(&self.deleted_unlisted));
+        for (source, mut s) in found {
+            let at = s.tenant.as_ref().and_then(|t| deleted.get(t));
+            if let (Some(at), Some(Gone::Waiting(_))) = (at, s.gone) {
+                s.gone = Some(Gone::Deleted(*at));
+            }
             // one that came in the meantime is there with what it has
             sources.entry(source).or_insert(s);
         }
@@ -545,6 +578,20 @@ impl Inner {
     fn share_out(&self, writing: &mut BTreeMap<String, Writing>) -> io::Result<()> {
         loop {
             let mut sources = lock(&self.sources);
+            // one that never got a record is not one of the deleted ones there may be
+            let empty: Vec<Source> = sources
+                .iter()
+                .filter(|(_, s)| s.gone.is_some() && s.is_empty())
+                .map(|(n, _)| n.clone())
+                .collect();
+            if let Some(name) = empty.first() {
+                if let Some(s) = sources.get_mut(name) {
+                    s.doomed = true;
+                }
+                drop(sources);
+                self.remove(name, writing)?;
+                continue;
+            }
             let live = sources
                 .values()
                 .filter(|s| s.gone.is_none() && s.tenant.is_some())
@@ -552,6 +599,7 @@ impl Inner {
             // the longest deleted first, and those that may come back last
             let mut gone: Vec<(Gone, Source, u64, u64)> = sources
                 .iter()
+                .filter(|(_, s)| !s.is_new())
                 .filter_map(|(n, s)| {
                     let of = |first: bool| {
                         let some = s.streams.iter().filter(|(n, _)| (*n == FIRST) == first);
@@ -581,6 +629,13 @@ impl Inner {
                 None
             };
             let Some(((_, name, ..), whole)) = victim else {
+                // one that came and went since the disk was looked at can turn out to be empty
+                let unknown = |s: &SourceState| {
+                    s.gone.is_some() && s.streams.iter().any(|(_, s)| lock(&s.index).next == 0)
+                };
+                if sources.values().any(unknown) {
+                    self.share.store(true, Ordering::Relaxed);
+                }
                 let share = self.limits.share(live, deleted);
                 for (n, s) in sources.values().flat_map(|s| {
                     let is_tenant = s.tenant.is_some();
@@ -604,14 +659,7 @@ impl Inner {
             let streams = s.streams.clone();
             drop(sources);
             if whole {
-                for (_, s) in &streams {
-                    writing.remove(&s.name);
-                }
-                match std::fs::remove_dir_all(self.dir.join(name)) {
-                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
-                lock(&self.sources).remove(name);
+                self.remove(name, writing)?;
                 continue;
             }
             for (_, s) in streams.iter().filter(|(n, _)| *n != FIRST) {
@@ -620,12 +668,25 @@ impl Inner {
         }
     }
 
+    /// Removes a source that is doomed.
+    fn remove(&self, name: &str, writing: &mut BTreeMap<String, Writing>) -> io::Result<()> {
+        writing.retain(|stream, _| !stream.starts_with(&format!("{name}/")));
+        match std::fs::remove_dir_all(self.dir.join(name)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        lock(&self.sources).remove(name);
+        Ok(())
+    }
+
     /// Writes down which tenants are deleted, for the next run.
     fn mark_deleted(&self) {
         let new: Vec<_> = lock(&self.sources)
             .iter()
             .filter_map(|(n, s)| match s.gone {
-                Some(Gone::Deleted(at)) if !s.marked && !s.doomed => Some((n.clone(), at)),
+                Some(Gone::Deleted(at)) if !s.marked && !s.doomed && !s.is_new() => {
+                    Some((n.clone(), at))
+                }
                 _ => None,
             })
             .collect();
@@ -645,13 +706,21 @@ impl Inner {
         }
     }
 
-    /// Reads back what `first` of the tenants that are there holds.
+    /// Reads back what `first` of the tenants that are there holds, and of those just deleted,
+    /// for their last sums.
     fn load_first(&self) {
         let new: Vec<_> = lock(&self.sources)
             .values()
-            .filter(|s| s.gone.is_none())
+            .filter(|s| match s.gone {
+                None => true,
+                Some(Gone::Deleted(_)) => !s.closed && !s.doomed,
+                Some(Gone::Waiting(_)) => false,
+            })
             .filter_map(|s| {
                 let of = s.streams.iter().find(|(n, _)| *n == FIRST)?;
+                if s.gone.is_some() {
+                    s.first.as_ref()?.close();
+                }
                 Some((s.first.clone()?, of.1.clone()))
             })
             .filter(|(f, _)| !f.is_loaded())
@@ -660,14 +729,65 @@ impl Inner {
             if lock(&s.index).next == 0 && !self.look(&s) {
                 continue;
             }
-            match s.whole() {
-                Ok(v) => f.load(v),
+            let sums = match std::fs::read(s.dir.with_file_name(SUMS)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+                r => r,
+            };
+            match s.whole().and_then(|v| Ok((v, sums?))) {
+                Ok((v, sums)) => f.load(v, &sums),
                 Err(e) => f.unread(format!("{}: {e}", s.dir.display())),
             }
         }
     }
 
+    /// What no record says of the sums is in a file until the next run.
+    fn save_sums(&self) {
+        let all: Vec<_> = lock(&self.sources)
+            .iter()
+            .filter(|(_, s)| !s.doomed)
+            .filter_map(|(n, s)| Some((n.clone(), s.first.as_ref()?.save())))
+            .collect();
+        for (n, (sums, count)) in all {
+            let Some(sums) = sums else {
+                self.unsaved.fetch_add(count, Ordering::Relaxed);
+                continue;
+            };
+            let dir = self.dir.join(&n);
+            let new = dir.join("sums.new");
+            let r = segment::create_dir(&dir)
+                .and_then(|()| std::fs::write(&new, &sums))
+                .and_then(|()| File::open(&new)?.sync_all())
+                .and_then(|()| std::fs::rename(&new, dir.join(SUMS)));
+            if r.is_err() {
+                self.unsaved.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The last sums of a deleted tenant are records by now.
+    fn drop_sums(&self) {
+        let mut sources = lock(&self.sources);
+        for (n, s) in sources.iter_mut() {
+            let gone = matches!(s.gone, Some(Gone::Deleted(_))) && !s.closed && !s.doomed;
+            let written = s
+                .streams
+                .iter()
+                .all(|(n, s)| *n != FIRST || lock(&s.queue).is_empty());
+            if gone && written && s.first.as_ref().is_none_or(|f| f.is_done()) {
+                s.closed = match std::fs::remove_file(self.dir.join(n).join(SUMS)) {
+                    Err(e) => e.kind() == ErrorKind::NotFound,
+                    Ok(()) => true,
+                };
+            }
+        }
+    }
+
     fn write_all(&self, writing: &mut BTreeMap<String, Writing>, now: Option<Instant>) {
+        for s in self.all() {
+            if lock(&s.index).next == 0 {
+                self.look(&s);
+            }
+        }
         if self.share.swap(false, Ordering::Relaxed) {
             let r = self.share_out(writing);
             // what cannot be removed now is tried again; the streams keep their limits
@@ -680,6 +800,11 @@ impl Inner {
             self.list_disk();
         }
         self.load_first();
+        if now.is_none() {
+            let sources = lock(&self.sources);
+            let first = sources.values().filter_map(|s| s.first.as_ref());
+            first.for_each(|f| f.stopping());
+        }
         for s in self.all() {
             lock(&self.wake.state).beat = Some(Instant::now());
             let w = writing.entry(s.name.clone()).or_default();
@@ -692,6 +817,10 @@ impl Inner {
             }
         }
         self.mark_deleted();
+        self.drop_sums();
+        if now.is_none() {
+            self.save_sums();
+        }
     }
 
     /// What there is of a stream. Until this worked nothing is written to it: its numbers would
@@ -755,6 +884,8 @@ impl Records {
             unlisted: Mutex::default(),
             kept: Mutex::default(),
             lost_before: AtomicU64::new(0),
+            unsaved: AtomicU64::new(0),
+            deleted_unlisted: Mutex::default(),
         });
         let gateway = inner.make(GATEWAY, None, true);
         lock(&inner.sources).insert(GATEWAY.into(), gateway);
@@ -818,6 +949,9 @@ impl Records {
             _ => None,
         });
         let at = before.max().unwrap_or(0).max((self.inner.clock)());
+        if lock(&self.inner.unlisted).is_some() {
+            lock(&self.inner.deleted_unlisted).insert(name.to_string(), at);
+        }
         for s in sources.values_mut() {
             let this = s.tenant.as_deref() == Some(name);
             if this && !matches!(s.gone, Some(Gone::Deleted(_))) {
@@ -830,6 +964,16 @@ impl Records {
         drop(sources);
         self.inner.share.store(true, Ordering::Relaxed);
         self.inner.wake.work();
+    }
+
+    /// The tenant did not come up after all. The next one of that name goes on in its streams.
+    pub fn not_there(&self, name: &str) {
+        let at = (self.inner.clock)();
+        for s in lock(&self.inner.sources).values_mut() {
+            if s.gone.is_none() && s.tenant.as_deref() == Some(name) {
+                s.gone = Some(Gone::Waiting(at));
+            }
+        }
     }
 
     /// The source of a tenant of that name: the one that is there, or else the last one.
@@ -911,12 +1055,14 @@ impl Records {
         Some(read::page(&s.dir, &segs, after, limit))
     }
 
-    /// Records that are not on the disk yet, and lost ones of which nothing on it says so.
+    /// Records that are not on the disk yet, lost ones of which nothing on it says so, and sums
+    /// that could not be saved.
     pub fn waiting(&self) -> u64 {
         let sources = lock(&self.inner.sources);
         let first = sources.values().filter_map(|s| s.first.as_ref());
         let queued = sources.values().flat_map(|s| &s.streams);
-        first.map(|f| f.waiting()).sum::<u64>()
+        self.inner.unsaved.load(Ordering::Relaxed)
+            + first.map(|f| f.waiting()).sum::<u64>()
             + queued.map(|(_, s)| lock(&s.queue).waiting()).sum::<u64>()
     }
 
@@ -1209,22 +1355,23 @@ mod tests {
     #[test]
     fn where_a_tenant_went_is_kept_once_whatever_it_does() {
         let d = Dir::new();
-        // room for 1120 lines: 560 allowed, 280 refused, 181 of rules
+        // room for 1120 lines: of questions 280 allowed and 140 refused, of connections as many
         let limits = Limits {
             stream: 8 << 20,
             total: 64 << 20,
             ..Limits::default()
         };
-        assert_eq!(limits.caps().allowed, 560);
+        assert_eq!(limits.caps().allowed, 280);
         let r = open_with(&d, limits, Arc::new(|| 0));
         let t = r.tenant("a");
+        until("loaded", || t.first.is_loaded());
         t.first.see(name("early.example"), Some("early.example"));
         for i in 0..3000 {
             t.first
                 .see(refused(&format!("{i}.{}", "\"".repeat(300))), None);
         }
         // refusals have not used what is for the rest
-        for i in 0..559 {
+        for i in 0..279 {
             t.first
                 .see(name(&format!("{i}.w.example")), Some(".w.example"));
         }
@@ -1240,14 +1387,27 @@ mod tests {
             );
         }
         let l = |r: &Records| listed(r, "tenant/a", "first");
-        assert_eq!(l(&r).lost, 3000 - 280 + 50);
+        assert_eq!(l(&r).lost, 3000 - 140);
         // over it now: which rule, and about how many
         for i in 0..5000 {
             let n = format!("{i}.over.w.example");
             t.first.see(name(&n), Some(".w.example"));
             t.first.add(".w.example", 1, 0, n.len() as u64, 0);
         }
-        assert_eq!(l(&r).lost, 3000 - 280 + 50 + 5000);
+        assert_eq!(l(&r).lost, 3000 - 140 + 5000);
+        // questions have not used what is for connections
+        for i in 0..280 {
+            let n = format!("{i}.tls.w.example");
+            t.first.see(
+                Target {
+                    kind: Some("tls"),
+                    port: Some(443),
+                    ..name(&n)
+                },
+                Some(".w.example"),
+            );
+        }
+        assert_eq!(l(&r).lost, 3000 - 140 + 5000);
         for _ in 0..40 {
             (0..50).for_each(|_| {
                 t.dns
@@ -1273,13 +1433,14 @@ mod tests {
         assert_eq!(v[0]["name"], "early.example");
         assert_eq!(
             n(&|v| v["verdict"] == "allowed" && v["event"] == "first"),
-            560
+            280 + 280
         );
         assert_eq!(
             n(&|v| v["verdict"] == "refused" && v["event"] == "first"),
-            280
+            140 + 1
         );
-        assert_eq!(n(&|v| v["cut"] == true), 280);
+        assert_eq!(n(&|v| v["cut"] == true), 140);
+        assert_eq!(n(&|v| v["kind"] == "tls" && v["verdict"] == "allowed"), 280);
         let last = v.iter().rfind(|v| v["event"] == "rule").unwrap();
         assert_eq!(last["rule"], ".w.example");
         let about = |k: &str| last[k].as_u64().unwrap();
@@ -1289,7 +1450,8 @@ mod tests {
         let of = |v: &Value| (v["of"].clone(), v["count"].as_u64().unwrap());
         let over: Vec<_> = v.iter().filter(|v| v["event"] == "over").map(of).collect();
         assert!(
-            over.contains(&("refused".into(), 1024)) && over.contains(&("allowed".into(), 4096))
+            over.contains(&("refused dns".into(), 512))
+                && over.contains(&("allowed dns".into(), 4096))
         );
         assert!(over.len() < 20);
         assert!(l(&r).bytes <= limits.first(), "{:?}", l(&r));
@@ -1315,6 +1477,141 @@ mod tests {
         );
         assert!(w["sent"].as_u64().unwrap() >= (1 << 30) + about("sent"));
         assert_eq!(l(&r).lost, 2);
+    }
+
+    fn rules_of(r: &Records, src: &str, rule: &str) -> Vec<Value> {
+        let (mut all, mut after) = (Vec::new(), Some(0));
+        while let Some(a) = after {
+            let p = page(r, src, "first", a, 1000);
+            all.extend(p.records.into_iter().filter(|v| v["rule"] == rule));
+            after = p.next;
+        }
+        all
+    }
+
+    #[test]
+    fn sums_go_on_over_restarts() {
+        let d = Dir::new();
+        for _ in 0..5 {
+            let r = open(&d);
+            r.tenant("a").first.add("*.w", 1, 1, 63_000, 2);
+            assert!(r.finish(Duration::from_secs(10)));
+            assert_eq!(r.waiting(), 0);
+        }
+        let r = open(&d);
+        let last = rules_of(&r, "tenant/a", "*.w").pop().unwrap();
+        assert!(last["sent"].as_u64().unwrap() >= 5 * 63_000 / 2, "{last}");
+        // deleted without having been there in this run
+        let src = source(&r, "tenant/a");
+        r.deleted("a");
+        assert!(r.finish(Duration::from_secs(10)));
+        let last = rules_of(&r, &src, "*.w").pop().unwrap();
+        let of =
+            ["questions", "connections", "sent", "received"].map(|k| last[k].as_u64().unwrap());
+        assert_eq!(of, [5, 5, 5 * 63_000, 10]);
+        let dir = d.0.join(&src);
+        assert!(dir.join(DELETED).exists() && !dir.join(SUMS).exists());
+        assert_ne!(source(&open(&d), "tenant/a"), "tenant/a");
+    }
+
+    #[test]
+    fn a_rule_has_a_line_left_for_a_stop_and_for_its_deletion() {
+        let d = Dir::new();
+        let limits = Limits {
+            stream: 8 << 20,
+            total: 64 << 20,
+            ..Limits::default()
+        };
+        let caps = limits.caps();
+        let r = open_with(&d, limits, Arc::new(|| 0));
+        let t = r.tenant("a");
+        until("loaded", || t.first.is_loaded());
+        for i in 0..caps.rules - 2 {
+            for k in 0..4 {
+                t.first.add(&format!("h{i}.example"), 0, 1, 65_536 << k, 0);
+            }
+        }
+        t.first.add("exfil.example", 0, 1, 50 << 30, 0);
+        // no more rules than there is room for
+        t.first.add("other.example", 0, 1, 1 << 40, 0);
+        assert!(r.finish(Duration::from_secs(10)));
+        let sent = |r: &Records, n: &str| -> Vec<u64> {
+            let all = rules_of(r, "tenant/a", n);
+            all.iter().map(|v| v["sent"].as_u64().unwrap()).collect()
+        };
+        assert_eq!(sent(&r, "exfil.example"), [50 << 30]);
+        assert_eq!(sent(&r, "(others)"), [1 << 40]);
+
+        // the one for a stop is used once; what comes after is not lost
+        for _ in 0..2 {
+            let r = open_with(&d, limits, Arc::new(|| 0));
+            r.tenant("a").first.add("exfil.example", 0, 1, 50 << 30, 0);
+            assert!(r.finish(Duration::from_secs(10)));
+            assert_eq!(sent(&r, "exfil.example"), [50 << 30]);
+        }
+        let r = open_with(&d, limits, Arc::new(|| 0));
+        r.tenant("a");
+        r.deleted("a");
+        assert!(r.finish(Duration::from_secs(10)));
+        assert_eq!(sent(&r, "exfil.example"), [50 << 30, 150 << 30]);
+        let l = listed(&r, "tenant/a", "first");
+        assert!(
+            l.newest <= limits.first() / 512 && l.bytes <= limits.first(),
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn sources_without_a_record_do_not_count_among_the_deleted() {
+        let d = Dir::new();
+        for i in 0..200 {
+            let dir = d.0.join(format!("tenant/zz.{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(DELETED), "9").unwrap();
+        }
+        let r = open(&d);
+        say(&r.tenant("a").dns, 1);
+        r.deleted("a");
+        for _ in 0..200 {
+            r.tenant("b");
+            r.deleted("b");
+        }
+        until("removed", || r.list().len() == 5);
+        assert!(r.finish(Duration::from_secs(10)));
+        assert_eq!(seqs(&page(&r, "tenant/a", "dns", 0, 10)), [1]);
+        assert_eq!(std::fs::read_dir(d.0.join("tenant")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_tenant_that_did_not_come_up_leaves_the_name_as_it_was() {
+        let d = Dir::new();
+        let r = open(&d);
+        say(&r.tenant("a").dns, 1);
+        let src = source(&r, "tenant/a");
+        r.not_there("a");
+        assert!(!listed(&r, "tenant/a", "dns").live && !listed(&r, "tenant/a", "dns").deleted);
+        r.tenant("a");
+        assert_eq!(source(&r, "tenant/a"), src);
+    }
+
+    #[test]
+    fn a_deletion_holds_while_the_tenants_cannot_be_listed() {
+        let d = Dir::new();
+        let r = open(&d);
+        say(&r.tenant("a").conn, 1);
+        assert!(r.finish(Duration::from_secs(10)));
+        let old = source(&r, "tenant/a");
+        let (dir, aside) = (d.0.join("tenant"), d.0.join("aside"));
+        std::fs::rename(&dir, &aside).unwrap();
+        std::os::unix::fs::symlink("tenant", &dir).unwrap();
+        let r = open(&d);
+        r.deleted("a");
+        std::os::unix::fs::symlink("aside", d.0.join("link")).unwrap();
+        std::fs::rename(d.0.join("link"), &dir).unwrap();
+        until("found", || r.health().error.is_none());
+        assert!(listed(&r, "tenant/a", "conn").deleted);
+        r.tenant("a");
+        assert_ne!(source(&r, "tenant/a"), old);
     }
 
     #[test]
@@ -1440,7 +1737,7 @@ mod tests {
         };
         let r = open_with(&d, limits, Arc::new(|| 0));
         let mut sources = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..12 {
             let t = r.tenant("a");
             sources.push(source(&r, "tenant/a"));
             for i in 0..limits.caps().allowed {
@@ -1465,7 +1762,7 @@ mod tests {
         };
         until("room", || deleted() <= left());
         let there = |s: &String| r.read(s, FIRST, 0, 1).is_some();
-        assert!(!there(&sources[0]) && there(&sources[5]));
+        assert!(!there(&sources[0]) && there(&sources[11]));
     }
 
     #[test]

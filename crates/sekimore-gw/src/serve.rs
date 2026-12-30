@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -72,6 +73,8 @@ pub struct State {
     pub tenants: Mutex<BTreeMap<String, TenantState>>,
     pub last_reload: Mutex<Option<(u64, Result<(), String>)>>,
     running: Mutex<BTreeMap<String, Tasks>>,
+    /// Set under the lock of `tenants`
+    stopping: AtomicBool,
     /// Tenants of which this run set the guard up: what its counters hold is recorded
     guards_known: Mutex<BTreeSet<String>>,
     pub shared: Arc<Shared>,
@@ -142,6 +145,7 @@ pub fn run(config_path: PathBuf) -> i32 {
             tenants: Mutex::new(BTreeMap::new()),
             last_reload: Mutex::new(None),
             running: Mutex::new(BTreeMap::new()),
+            stopping: false.into(),
             guards_known: Mutex::default(),
             manage: crate::manage::Manage::default(),
             shared: Arc::new(Shared {
@@ -170,7 +174,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 return 1;
             }
         };
-        tokio::spawn(crate::api::serve(api, state.clone()));
+        let api = tokio::spawn(crate::api::serve(api, state.clone()));
         let (Ok(mut hup), Ok(mut term), Ok(mut int)) = (
             signal(SignalKind::hangup()),
             signal(SignalKind::terminate()),
@@ -208,6 +212,9 @@ pub fn run(config_path: PathBuf) -> i32 {
         notify("STOPPING=1");
         // the namespaces and guards stay; the next start adopts them
         info!("stopping");
+        state.stop_changes();
+        api.abort();
+        let _ = api.await;
         // each connection has an end to record
         let open = halt_all(&state).await;
         let r = state.records.clone();
@@ -230,6 +237,14 @@ pub fn run(config_path: PathBuf) -> i32 {
 impl State {
     pub fn lock_tenants(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, TenantState>> {
         self.tenants.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// From here on nothing is created or changed.
+    fn stop_changes(&self) {
+        let _tenants = self.lock_tenants();
+        self.stopping.store(true, Ordering::Relaxed);
+    }
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
     fn lock_guards_known(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
         self.guards_known.lock().unwrap_or_else(|p| p.into_inner())
@@ -294,16 +309,21 @@ pub async fn bring_up(
     instance: Instance,
 ) -> std::io::Result<Arc<Runtime>> {
     let (name, wire) = (t.name.clone(), t.clone());
-    let streams = state.records.tenant(&name);
     // setting up the guard sets its counters back
-    if state.lock_guards_known().insert(name.clone()) {
-        if let Some(left) = record::counters(t.netns()).await {
-            record::guard_left(&streams.guard, left);
-        }
-    }
+    let known = state.lock_guards_known().contains(&name);
+    let left = match known {
+        true => None,
+        false => record::counters(t.netns()).await,
+    };
     let outcome = tokio::task::spawn_blocking(move || netns::bring_up(&wire))
         .await
         .map_err(std::io::Error::other)??;
+    // not before: one that does not come up leaves no records
+    let streams = state.records.tenant(&name);
+    state.lock_guards_known().insert(name.clone());
+    if let Some(left) = left {
+        record::guard_left(&streams.guard, left);
+    }
     record::start(&streams, instance.as_deref());
     let rt = Runtime::new(t.clone(), instance, state.shared.clone(), streams);
     let tasks = rt.start()?;
@@ -361,27 +381,28 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
     failed
 }
 
-/// Halts every tenant, as the service stops. Returns how many connections and questions were
+/// Halts every tenant, as the service stops, also one that is just being created. Returns how many connections and questions were
 /// still there when the time was up.
 async fn halt_all(state: &Arc<State>) -> usize {
-    let up: Vec<_> = state
-        .lock_tenants()
-        .iter()
-        .filter_map(|(n, t)| match t {
-            TenantState::Up(rt) => Some((n.clone(), rt.clone())),
-            _ => None,
-        })
-        .collect();
+    let names: Vec<_> = state.lock_tenants().keys().cloned().collect();
     let mut halts = tokio::task::JoinSet::new();
-    for (name, _) in &up {
-        let (state, name) = (state.clone(), name.clone());
-        halts.spawn(async move { halt(&state, &name).await });
+    for name in names {
+        let state = state.clone();
+        halts.spawn(async move {
+            let _turn = state.manage.turn(&name).await;
+            halt(&state, &name).await
+        });
     }
     let all = async { while halts.join_next().await.is_some() {} };
     let _ = tokio::time::timeout(HALT_ALL, all).await;
     // one that waits for the slots holds some of them
     halts.shutdown().await;
-    up.iter().map(|(_, rt)| rt.open()).sum()
+    let tenants = state.lock_tenants();
+    let open = tenants.values().map(|t| match t {
+        TenantState::Up(rt) => rt.open(),
+        _ => 0,
+    });
+    open.sum()
 }
 
 /// Nothing of the tenant passes any more: its rules are gone, its listeners and connections

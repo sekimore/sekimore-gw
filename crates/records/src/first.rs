@@ -7,7 +7,9 @@
 //! With a wildcard a client can make up as many allowed names as it likes. So the sums per rule
 //! (`rule`) say how much went out under each and about how many names are not listed. One is
 //! written when they have doubled, so there are few and the last one is right within a factor of
-//! two.
+//! two. When the lines for that are used up, each rule still has one for when the service stops
+//! and one for when the tenant is deleted. What no line says when the service stops is in a file
+//! of its own (`save`), from which the next run goes on.
 //!
 //! Which names were seen is remembered in memory, 8 bytes each, and read back from the disk by
 //! the writer when the service starts. Until then what is new goes to `pending`.
@@ -30,25 +32,32 @@ const SENT_FROM: u64 = 64 * 1024;
 /// Rules beyond the number there is room for are summed up under this.
 const OTHER_RULES: &str = "(others)";
 
-/// Lines a tenant can fill.
+/// Lines a tenant can fill. Those of names take less than 400 bytes, which leaves room for the
+/// file of the sums (`save`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
+    /// Of questions, and as many of connections
     pub allowed: usize,
     pub refused: usize,
+    /// Rules with sums of their own; each has two more lines, `Sums::late` and the last one
     pub rules: usize,
+    /// Of sums that have doubled
+    pub doubled: usize,
 }
 
-/// For the counts of what is over the caps, on top: each is written when it is four times the
-/// last one, up to 2^64.
-const COUNTS: usize = 3 * 33;
+/// For the counts of what is over the caps: each is written when it is eight times the last one,
+/// up to 2^64.
+const COUNTS: usize = CLASSES.len() * 22;
 
 impl Caps {
     /// Half of the lines for what was allowed, a quarter each for the others.
     pub fn of(lines: usize) -> Caps {
+        let sums = (lines / 4).saturating_sub(COUNTS);
         Caps {
-            allowed: lines / 2,
-            refused: lines / 4,
-            rules: (lines / 4).saturating_sub(COUNTS),
+            allowed: lines / 4,
+            refused: lines / 8,
+            rules: sums / 3,
+            doubled: sums - sums / 3 * 2,
         }
     }
 }
@@ -100,6 +109,12 @@ impl Names {
 
 #[derive(Debug, Clone)]
 struct Sums {
+    /// Something is in no line
+    changed: bool,
+    /// They doubled, and there was no line left to say so
+    unsaid: bool,
+    /// The line for when the service stops is used
+    late: bool,
     questions: u64,
     connections: u64,
     sent: u64,
@@ -114,6 +129,9 @@ struct Sums {
 impl Default for Sums {
     fn default() -> Self {
         Sums {
+            changed: false,
+            unsaid: false,
+            late: false,
             questions: 0,
             connections: 0,
             sent: 0,
@@ -137,10 +155,24 @@ impl Sums {
     }
 }
 
-const ALLOWED: usize = 0;
-const REFUSED: usize = 1;
-const RULES: usize = 2;
-const CLASSES: [&str; 3] = ["allowed", "refused", "rules"];
+const RULES: usize = 4;
+/// The first word is the verdict. Questions have limits of their own: they cost a client next to
+/// nothing, and must not take the room of connections.
+const CLASSES: [&str; 5] = [
+    "allowed dns",
+    "allowed connections",
+    "refused dns",
+    "refused connections",
+    "rules",
+];
+
+fn class_of(verdict: Verdict, kind: Option<&str>) -> usize {
+    let of_verdict = match verdict {
+        Verdict::Allowed => 0,
+        Verdict::Refused => 2,
+    };
+    of_verdict + usize::from(kind != Some("dns"))
+}
 
 #[derive(Default)]
 struct State {
@@ -148,12 +180,14 @@ struct State {
     loaded: bool,
     /// Why not yet, if that was tried
     unread: Option<String>,
-    /// The tenant is deleted
+    /// The tenant is deleted: nothing more comes
     closed: bool,
+    /// And its last sums are written
+    done: bool,
     seen: HashSet<u64>,
-    lines: [usize; 3],
-    over: [u64; 3],
-    said_over: [u64; 3],
+    lines: [usize; CLASSES.len()],
+    over: [u64; CLASSES.len()],
+    said_over: [u64; CLASSES.len()],
     pending: Vec<(usize, u64, Vec<u8>)>,
     rules: BTreeMap<String, Sums>,
 }
@@ -197,9 +231,9 @@ impl First {
 
     fn cap(&self, class: usize) -> usize {
         match class {
-            ALLOWED => self.caps.allowed,
-            REFUSED => self.caps.refused,
-            _ => self.caps.rules,
+            0 | 1 => self.caps.allowed,
+            2 | 3 => self.caps.refused,
+            _ => self.caps.doubled,
         }
     }
 
@@ -212,13 +246,13 @@ impl First {
 
     /// Records it if it is the first of its kind. `rule` is the one that allows it.
     pub fn see(&self, t: Target<'_>, rule: Option<&str>) {
-        let class = match t.verdict {
-            Verdict::Allowed => ALLOWED,
-            Verdict::Refused => REFUSED,
-        };
+        let class = class_of(t.verdict, t.kind);
         let (name, short) = t.name.map(cut).map_or((None, false), |(n, c)| (Some(n), c));
         let mut v = json!({
-            "verdict": CLASSES[class],
+            "verdict": match t.verdict {
+                Verdict::Allowed => "allowed",
+                Verdict::Refused => "refused",
+            },
             "kind": t.kind,
             "name": name,
             "port": t.port,
@@ -243,7 +277,9 @@ impl First {
         }
         self.over(&mut s, class);
         if let Some(rule) = rule {
-            self.sums(&mut s, rule).names.add(key);
+            let r = self.sums(&mut s, rule);
+            r.names.add(key);
+            r.changed = true;
             self.say_rule(&mut s, rule);
         }
     }
@@ -255,6 +291,7 @@ impl First {
             return;
         }
         let r = self.sums(&mut s, rule);
+        r.changed = true;
         r.questions += questions;
         r.connections += connections;
         r.sent = r.sent.saturating_add(sent);
@@ -263,7 +300,7 @@ impl First {
     }
 
     fn sums<'a>(&self, s: &'a mut State, rule: &str) -> &'a mut Sums {
-        let known = s.rules.contains_key(rule) || s.rules.len() < self.caps.rules;
+        let known = s.rules.contains_key(rule) || s.rules.len() + 1 < self.caps.rules;
         let rule = if known { rule } else { OTHER_RULES };
         s.rules.entry(rule.to_string()).or_default()
     }
@@ -278,31 +315,77 @@ impl First {
         } else {
             OTHER_RULES
         };
-        if s.rules.get(rule).is_some_and(Sums::due) {
-            self.write_rule(s, rule);
+        let Some(r) = s.rules.get_mut(rule).filter(|r| r.due()) else {
+            return;
+        };
+        (r.said_sent, r.said_names) = (r.sent, r.unlisted());
+        if s.lines[RULES] < self.caps.doubled {
+            s.lines[RULES] += 1;
+            self.write_rule(s, rule, false);
+        } else {
+            r.unsaid = true;
+            self.over(s, RULES);
         }
     }
 
-    fn write_rule(&self, s: &mut State, rule: &str) {
+    /// `late`: marks the line as the one for when the service stops.
+    fn write_rule(&self, s: &mut State, rule: &str, late: bool) {
         let Some(r) = s.rules.get_mut(rule) else {
             return;
         };
-        let names = r.unlisted();
-        (r.said_sent, r.said_names) = (r.sent, names);
-        let v = json!({
+        let mut v = json!({
             "rule": rule,
             "questions": r.questions,
             "connections": r.connections,
             "sent": r.sent,
             "received": r.received,
-            "unlisted_names": names,
+            "unlisted_names": r.unlisted(),
         });
-        if s.lines[RULES] < self.caps.rules {
-            s.lines[RULES] += 1;
-            self.stream.push_sure(self.stream.line("rule", &v));
-        } else {
-            self.over(s, RULES);
+        if let (true, Some(m)) = (late, v.as_object_mut()) {
+            m.insert("late".into(), true.into());
         }
+        (r.changed, r.unsaid) = (false, false);
+        self.stream.push_sure(self.stream.line("rule", &v));
+    }
+
+    /// The rules of which `which`.
+    fn rules_that(s: &State, which: impl Fn(&Sums) -> bool) -> Vec<String> {
+        let all = s.rules.iter().filter(|(_, r)| which(r));
+        all.map(|(n, _)| n.clone()).collect()
+    }
+
+    /// The service stops: what doubled and is in no line gets the line kept for that.
+    pub(crate) fn stopping(&self) {
+        let mut s = self.lock();
+        if !s.loaded || s.closed {
+            return;
+        }
+        for r in Self::rules_that(&s, |r| r.unsaid && !r.late) {
+            self.write_rule(&mut s, &r, true);
+            if let Some(r) = s.rules.get_mut(&r) {
+                r.late = true;
+            }
+        }
+    }
+
+    /// The sums that changed since their last line, for `load`, and how many they are. Without the
+    /// first if the earlier ones could not be read: they are not to be replaced.
+    pub(crate) fn save(&self) -> (Option<Vec<u8>>, u64) {
+        let s = self.lock();
+        let of = |(n, r): (&String, &Sums)| {
+            json!([
+                n,
+                r.questions,
+                r.connections,
+                r.sent,
+                r.received,
+                r.unlisted()
+            ])
+        };
+        let all: Vec<_> = s.rules.iter().filter(|(_, r)| r.changed).map(of).collect();
+        let n = all.len() as u64;
+        let text = || Value::from(all).to_string().into_bytes();
+        ((n > 0 && s.loaded).then(text), n)
     }
 
     fn over(&self, s: &mut State, class: usize) {
@@ -312,7 +395,7 @@ impl First {
     }
 
     fn say_over(&self, s: &mut State, class: usize) {
-        if s.loaded && s.over[class] >= s.said_over[class].saturating_mul(4).max(1) {
+        if s.loaded && s.over[class] >= s.said_over[class].saturating_mul(8).max(1) {
             s.said_over[class] = s.over[class];
             let v = json!({"of": CLASSES[class], "count": s.over[class]});
             self.stream.push_sure(self.stream.line("over", &v));
@@ -343,31 +426,34 @@ impl First {
         self.lock().pending.len() as u64
     }
 
-    /// Takes in what earlier runs wrote, and writes what is new to that.
-    pub(crate) fn load(&self, records: Vec<Value>) {
+    /// Takes in what earlier runs wrote, in the stream and by `save`, and writes what is new to
+    /// that.
+    pub(crate) fn load(&self, records: Vec<Value>, saved: &[u8]) {
         let mut old = State::default();
         for v in &records {
             let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
-            let class = |k: &str| {
-                let c = v.get(k).and_then(Value::as_str);
-                CLASSES.iter().position(|x| Some(*x) == c)
-            };
+            let text = |k: &str| v.get(k).and_then(Value::as_str);
             match v.get("event").and_then(Value::as_str) {
                 Some("first") => {
-                    if let Some(c) = class("verdict") {
-                        old.lines[c] += 1;
-                        old.seen.insert(self.key(c, v));
-                    }
+                    let verdict = match text("verdict") {
+                        Some("allowed") => Verdict::Allowed,
+                        _ => Verdict::Refused,
+                    };
+                    let c = class_of(verdict, text("kind"));
+                    old.lines[c] += 1;
+                    old.seen.insert(self.key(c, v));
                 }
                 Some("over") => {
-                    if let Some(c) = class("of") {
+                    if let Some(c) = CLASSES.iter().position(|c| text("of") == Some(c)) {
                         (old.over[c], old.said_over[c]) = (n("count"), n("count"));
                     }
                 }
                 Some("rule") => {
-                    old.lines[RULES] += 1;
-                    let rule = v.get("rule").and_then(Value::as_str).unwrap_or(OTHER_RULES);
+                    let rule = text("rule").unwrap_or(OTHER_RULES);
+                    let late = v.get("late").is_some();
+                    old.lines[RULES] += usize::from(!late);
                     let sums = Sums {
+                        late: late || old.rules.get(rule).is_some_and(|r| r.late),
                         questions: n("questions"),
                         connections: n("connections"),
                         sent: n("sent"),
@@ -382,10 +468,34 @@ impl First {
                 _ => {}
             }
         }
+        // a file from before the last line, if the service was killed since, has less than that
+        let saved: Vec<(String, u64, u64, u64, u64, u64)> =
+            serde_json::from_slice(saved).unwrap_or_default();
+        for (rule, questions, connections, sent, received, names) in saved {
+            let r = self.sums(&mut old, &rule);
+            let more = |now: &mut u64, saved: u64| {
+                let more = saved > *now;
+                *now = saved.max(*now);
+                more
+            };
+            r.changed = [
+                more(&mut r.questions, questions),
+                more(&mut r.connections, connections),
+                more(&mut r.sent, sent),
+                more(&mut r.received, received),
+                more(&mut r.names_before, names),
+            ]
+            .contains(&true);
+            r.unsaid = r.due();
+            if r.unsaid {
+                (r.said_sent, r.said_names) = (r.sent, r.unlisted());
+            }
+        }
         let mut s = self.lock();
-        if s.closed {
+        if s.loaded {
             return;
         }
+        old.closed = s.closed;
         let new = std::mem::replace(&mut *s, old);
         s.loaded = true;
         for (class, key, line) in new.pending {
@@ -400,7 +510,7 @@ impl First {
                 self.over(&mut s, class);
             }
         }
-        for c in [ALLOWED, REFUSED, RULES] {
+        for c in 0..CLASSES.len() {
             s.over[c] += new.over[c];
             self.say_over(&mut s, c);
         }
@@ -411,32 +521,37 @@ impl First {
             r.sent += n.sent;
             r.received += n.received;
             r.names = n.names;
+            r.changed = true;
             self.say_rule(&mut s, &rule);
+        }
+        if s.closed {
+            self.finish(&mut s);
         }
     }
 
-    /// The tenant is deleted: nothing more comes, and nothing is remembered. The last sums are
-    /// written, also those that have not doubled.
+    /// The tenant is deleted. Its last sums are written now, or once the earlier ones are read.
     pub(crate) fn close(&self) {
         let mut s = self.lock();
-        for (_, _, line) in std::mem::take(&mut s.pending) {
-            // one that an earlier run has too is there twice
-            self.stream.push_sure(line);
+        s.closed = true;
+        if s.loaded {
+            self.finish(&mut s);
         }
-        s.loaded = true;
-        let changed = |r: &Sums| r.sent > r.said_sent || r.unlisted() > r.said_names;
-        let last: Vec<String> = s
-            .rules
-            .iter()
-            .filter(|(_, r)| changed(r))
-            .map(|(n, _)| n.clone())
-            .collect();
-        last.iter().for_each(|r| self.write_rule(&mut s, r));
+    }
+
+    fn finish(&self, s: &mut State) {
+        for r in Self::rules_that(s, |r| r.changed) {
+            self.write_rule(s, &r, false);
+        }
         *s = State {
             closed: true,
             loaded: true,
+            done: true,
             ..State::default()
         };
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.lock().done
     }
 }
 

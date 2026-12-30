@@ -193,7 +193,9 @@ GET /v1/records/tenant/sandbox/conn?after=5&limit=100
 
 - A tenant that is deleted and created again gets a new `source`; the records of the earlier one
   stay under theirs. `tenant/<name>` means the one that is there, or else the last one. To read on,
-  use the `source` of the answer. A restart, or a stop without deleting, does not change it.
+  use the `source` of the answer. A restart, or a stop without deleting, does not change it. After a
+  restart, `DELETE` also ends the source of a tenant that was not created again, even if it answers
+  404 because nothing else is left of it.
 - `next` is what to send as `after` for the page that follows, `null` on the last one. A page has
   at most 1000 records (100 without `limit`) and 1 MiB. Four are read at a time; more get 503.
 - `seq` goes on across restarts and is used once in a source; order by it, not by the time. An
@@ -225,16 +227,20 @@ GET /v1/records/tenant/sandbox/conn?after=5&limit=100
   | 64 | 1 MiB | 1 MiB | seconds; what stays is `first` |
 
 - `first` is never pushed out by the tenant. It has one record for each verdict, kind, name (or
-  address, without one) and port, for up to 4096 allowed and 2048 refused; refusals do not take
-  room from the others. More are counted in `lost` and by `over` records. With a wildcard a tenant
-  can make up any number of allowed names, so there are also `rule` records, for each entry of the
-  rules: questions, connections, bytes sent and received, and about how many names are not listed.
-  One is written each time the bytes sent (from 64 KiB) or the names not listed have doubled, and
-  when the tenant is deleted, so the last one is right within a factor of two. The bytes of a
-  connection count when it ends. Names once listed are not listed again after a restart or when the
-  rules change; one that was refused and is allowed later is listed as both. `lost` counts here how
-  often something was not listed, not how many names.
-- The records of deleted tenants stay until there are more than 192 of them or the ones that are
+  address, without one) and port: of questions up to 2048 allowed and 1024 refused, of connections
+  as many again, none of which takes room from another. More are counted in `lost` (how often
+  something was not listed, not how many names) and by `over` records. Names once listed are not
+  listed again after a restart or when the rules change; one that was refused and is allowed later
+  is listed as both.
+- With a wildcard a tenant can make up any number of allowed names. So `first` also has `rule`
+  records, for each entry of the rules that was used: questions, connections, bytes sent and
+  received, and about how many names are not listed. One is written each time the bytes sent (from
+  64 KiB) or the names not listed have doubled, so the last one is right within a factor of two,
+  and a last exact one when the tenant is deleted. After 646 of them no more are written for
+  doubling; each rule then still has one for the next stop of the service and the one for the
+  deletion. A stop loses nothing of the sums; `kill -9` loses what came since the last record. The
+  bytes of a connection count when it ends. Rules after the first 645 are summed up as `(others)`.
+- The records of deleted tenants stay until there are more than 192 of them (one without any record does not count) or the ones that are
   there need the room: at most half of all of it, and `first` of a deleted one only for the
   4 MiB and 1 MiB a stream that each of 64 tenants always has.
 

@@ -154,9 +154,10 @@ mod tests {
         assert_eq!(
             l.caps(),
             Caps {
-                allowed: 4096,
-                refused: 2048,
-                rules: 1949
+                allowed: 2048,
+                refused: 1024,
+                rules: 646,
+                doubled: 646
             }
         );
         assert_eq!(l.first(), 4 << 20);

@@ -386,23 +386,26 @@ c.done("39 questions for made-up names under a wildcard, answered NXDOMAIN, amon
 c = Checks("records.first")
 dns("a", "y.wild.example")
 s = streams()["tenant/a/first"]
-c("refused, up to the limit", (len(seen("a", "refused")), s["lost"]), lambda x: x[0] == 2048 and x[1] >= 6000 - 2048)
+asked = lambda v: [r for r in seen("a", v) if r["kind"] == "dns"]
+c("refused, up to the limit", (len(asked("refused")), s["lost"]), lambda x: x[0] == 1024 and x[1] >= 6000 - 1024)
 c("allowed after that", until(lambda: seen("a", "allowed")[-1]["name"] == "y.wild.example"), True)
 long = "w%05d." + ".".join(["b" * 60] * 3) + ".wild.example"
 flood("a", 5000, long, 0.02)
-over = lambda: [r for r in every("tenant/a/first") if r["event"] == "over" and r["of"] == "allowed"]
+over = lambda: [r for r in every("tenant/a/first") if r["event"] == "over" and r["of"] == "allowed dns"]
 until(over)
-re = seen("a", "refused")
-al = seen("a", "allowed")
-c("allowed, up to the limit", (len(al), al[0]["name"]), (4096, "allowed.example"))
+re = asked("refused")
+al = asked("allowed")
+c("allowed, up to the limit", (len(al), al[0]["name"]), (2048, "allowed.example"))
+tls("a", "x.wild.example")
+c("a connection after that", until(lambda: [pick(r, "kind", "port") for r in seen("a", "allowed") if r["name"] == "x.wild.example"]), [("tls", 443)])
 ru = [r for r in every("tenant/a/first") if r["event"] == "rule" and r["rule"] == "*.wild.example"]
 sent = saw("w0")
 c("the rule, how much and how many", pick(ru[-1], "rule", "questions", "sent", "unlisted_names"),
-  lambda x: 2000 < x[1] <= sent + 60 and x[2] >= 200 * 2000 and x[3] > (sent - 4096) / 6)
+  lambda x: 2000 < x[1] <= sent + 60 and x[2] >= 200 * 2000 and x[3] > (sent - 2048) / 6)
 c("few", len(ru), lambda x: x < 25)
 size = streams()["tenant/a/first"]
 c("its room", size["bytes"], lambda x: x <= size["limit"] == 4 << 20)
-c("each once", len({pick(r, "verdict", "kind", "name", "address", "port") for r in al}), 4096)
+c("each once", len({pick(r, "verdict", "kind", "name", "address", "port") for r in al}), 2048)
 gone = source("a")
 delete("a")
 create("a")
@@ -411,7 +414,7 @@ dns("a", "allowed.example")
 c("a new a", until(lambda: [r["name"] for r in seen("a", "allowed")] == ["allowed.example"]), True)
 old_first = page(gone + "/first", limit=1)[1]
 c("the earlier one", (old_first["records"][0]["name"], old_first["deleted"], old_first["newest"] >= size["newest"]), ("allowed.example", True, True))
-c.done("after 12000 refused names %d are listed and allowed ones still are; of %d made-up names under *.wild.example 4096 lines are kept, then its sums: %d questions, %d bytes, about %d names not listed; a deleted and created again begins its own, the earlier one stays"
+c.done("after 12000 refused names %d are listed and allowed ones still are; of %d made-up names under *.wild.example 2048 lines are kept, then its sums: %d questions, %d bytes, about %d names not listed; a connection after them is listed; a deleted and created again begins its own, the earlier one stays"
        % (len(re), sent, ru[-1]["questions"], ru[-1]["sent"], ru[-1]["unlisted_names"]))
 
 # --- the service stops with a connection open
@@ -422,9 +425,31 @@ c=ssl.create_default_context(); c.check_hostname=False; c.verify_mode=ssl.CERT_N
 s=c.wrap_socket(socket.create_connection(("%s",443)),server_hostname="allowed.example"); s.recv(100)
 s.sendall(b"x"*99999+b"\\n"); s.recv(1); print("open",flush=True); time.sleep(60)""" % GOOD], stdout=subprocess.PIPE)
 x.stdout.readline()
+# b's connection waits for a name nobody answers for, so the stop takes its second; meanwhile the
+# rest of a request arrives that was begun before
+apply("b", "allow_domains: [slow.example]")
+before = saw("slow.example")
+slow = threading.Thread(target=tls, args=("b", "slow.example"))
+slow.start()
+until(lambda: saw("slow.example") > before)
+late = socket.socket(socket.AF_UNIX)
+late.settimeout(5)
+late.connect(SOCK)
+put = json.dumps(wire("c")).encode()
+late.sendall(b"PUT /v1/tenants/c HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(put) + put[:9])
+time.sleep(0.2)
 t1 = time.time()
 gw.terminate()
+time.sleep(0.3)
+try:
+    api("GET", "/v1/status")
+    c("the API after that", "answers", "refused")
+except OSError as e:
+    c("the API after that", type(e).__name__, "ConnectionRefusedError")
+late.sendall(put[9:])
+c("a create after that", late.recv(4096).decode().splitlines()[0].split()[1], "503")
 c("exit", gw.wait(), 0)
+slow.join()
 c("in time", time.time() - t1, lambda t: t < 4)
 x.kill()
 lines = lambda d: [json.loads(l) for f in sorted(glob.glob(d + "/*.jsonl")) for l in open(f).read().splitlines()]
@@ -432,7 +457,7 @@ v = lines(A + "/conn")[-2:]
 c("the connection", [pick(r, "event", "name", "to") for r in v], [("allow", "allowed.example", GOOD + ":443"), ("end", "allowed.example", GOOD + ":443")])
 c("its bytes and end", (v[-1].get("up"), v[-1].get("reason")), lambda r: (r[0] or 0) > 99999 and r[1] == "the tenant was stopped")
 c("last record", pick(lines(DIR + "/gateway/manage")[-1], "event", "still_open"), ("service stopping", 0))
-c.done("a TLS connection open when the service is stopped: its end is recorded with %d bytes sent; the last record is the stop of the service, with nothing left open" % (v[-1].get("up") or 0))
+c.done("a TLS connection open when the service is stopped: its end is recorded with %d bytes sent; the last record is the stop of the service, with nothing left open; a tenant is not created any more" % (v[-1].get("up") or 0))
 
 # --- the tenants' records cannot be listed when the service starts
 c = Checks("records.unreadable")
@@ -450,8 +475,40 @@ os.rename(DIR + "/link", DIR + "/tenant")
 c("found", until(lambda: status()["state"] == "running"), True)
 c("the log again", new("records work again; lost meanwhile: 0"), True)
 c("a's new source", (source("a") != A[len(DIR) + 1:], until(lambda: [r["event"] for r in every("tenant/a/dns")] == ["start", "query"])), (True, True))
-c("the earlier ones", ([r["seq"] for r in every(A[len(DIR) + 1:] + "/conn")] == [r["seq"] for r in lines(A + "/conn")], len(every(gone + "/first")) >= 4096), (True, True))
+c("the earlier ones", ([r["seq"] for r in every(A[len(DIR) + 1:] + "/conn")] == [r["seq"] for r in lines(A + "/conn")], len(every(gone + "/first")) >= 2048), (True, True))
 c.done("reported in the status and the log at once; what a did meanwhile is written when the disk is back, to a source of its own; the earlier records are there and no number is used twice")
+gw.terminate()
+gw.wait()
+
+# --- a name is free after a deletion, also of what an earlier run left; and creates that fail
+c = Checks("records.names")
+gw = start()
+was = source("a")
+c("left by the earlier run", pick(streams()["tenant/a/conn"], "live", "deleted"), (False, False))
+c("deleted", api("DELETE", "/v1/tenants/a", {"instance": None})[0], 200)
+c("is so", streams()["tenant/a/conn"]["deleted"], True)
+c("a again", (create("a")[0], source("a") != was, page(was + "/conn")[1]["deleted"]), (201, True, True))
+WIRE = wire("c")
+veth = lambda: subprocess.run(["ip", "link", "add", "wc9", "address", WIRE["mac"], "type", "veth", "peer", "name", "wc9z"], check=True)
+create("c")
+was_c = source("c")
+until(lambda: streams()["tenant/c/conn"]["newest"])
+gw.terminate()
+gw.wait()
+# as after a reboot: no namespace, and the interface is new
+subprocess.run(["ip", "netns", "del", "gwt-c"], check=True)
+until(lambda: subprocess.run(["ip", "link", "show", "wc9"], capture_output=True).returncode != 0)
+veth()
+gw = start()
+c("c, of which there are only records", api("DELETE", "/v1/tenants/c", {"instance": None})[0], 404)
+c("c again", (create("c")[0], source("c") != was_c, page(was_c + "/conn")[1]["deleted"]), (201, True, True))
+there = {s["source"] for s in api("GET", "/v1/records")[1]["streams"]}
+bad = dict(WIRE, mac="02:00:5e:10:09:01", address="10.100.9.1/24", peer={"mac": "02:00:5e:10:09:02", "address": "10.100.9.2"})
+c("creates that fail", {api("PUT", "/v1/tenants/zz", bad)[0] for _ in range(200)}, {500})
+time.sleep(1.2)
+c("leave nothing", {s["source"] for s in api("GET", "/v1/records")[1]["streams"]}, there)
+c("where the earlier a went", page(was + "/first")[1]["records"][0]["name"], "allowed.example")
+c.done("after a restart a tenant is deleted, with its namespace (200) and without one (404): the next of that name has streams of its own; 200 creates that fail leave no source and push none out")
 gw.terminate()
 gw.wait()
 
