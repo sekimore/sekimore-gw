@@ -354,7 +354,7 @@ async fn an_answer_that_is_too_long_is_refused() {
         says(format!("[\"{}\"]", "x".repeat(8 << 20)))
     });
     let (status, why, body) = call(&z, &up, "api.example", PULLS, None).await;
-    assert_eq!((status, why.as_deref()), (502, Some("forge_reply")));
+    assert_eq!((status, why.as_deref()), (502, Some("upstream_reply")));
     let body = body.unwrap();
     assert!(
         body.contains("8 MiB") && body.contains("per_page"),

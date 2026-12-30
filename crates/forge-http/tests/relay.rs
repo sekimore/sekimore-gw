@@ -888,7 +888,7 @@ async fn what_a_client_is_told_of_the_service() {
         assert_eq!(got, (&json!(allowed), &requires, &json!(reply)), "{name}");
         assert_eq!(c["why"].is_string(), !allowed, "{name}");
     }
-    let board = "the approved rules permit it on no board";
+    let board = "the approved rules permit project:update_item on no board";
     assert_eq!(of("project update_item")["why"], board);
     let arg = |c: &str, a: &str| {
         let args = of(c)["args"].as_array().unwrap();
@@ -927,7 +927,7 @@ async fn what_a_client_is_told_of_the_service() {
         );
         assert!(v["message"].as_str().unwrap().contains(says), "{body}: {v}");
     }
-    for (version, status) in [("1", 200), ("3, 1", 200), ("2", 400)] {
+    for (version, status) in [("1", 200), ("3, 1", 200), ("2", 400), ("two", 400)] {
         let r = Request::builder()
             .uri("/sekimore/v1/services")
             .header("host", "api.example")
@@ -937,6 +937,19 @@ async fn what_a_client_is_told_of_the_service() {
         let (r, why) = done(w.handler.judge(r, up).await);
         assert_eq!(r.status(), status, "{version}");
         assert_eq!(why.is_some_and(|w| w == "protocol"), status == 400);
+        if status == 400 {
+            // both versions, and what to do
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let says = v["message"].as_str().unwrap();
+            let theirs = match version {
+                "2" => "this container version 2.",
+                _ => "this container another one.",
+            };
+            for part in ["speaks version 1", theirs, "start the container anew"] {
+                assert!(says.contains(part), "{says}");
+            }
+        }
     }
     assert_eq!(w.forge.log(), Vec::<String>::new());
 }
@@ -976,7 +989,7 @@ async fn how_long_to_wait_is_said() {
         .call("api.example", "GET", "/repos/org/app/pulls", "")
         .await;
     let v: Value = serde_json::from_slice(r.body()).unwrap();
-    assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!("forge")));
+    assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!("upstream")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -992,7 +1005,7 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
                 if reply == "LOST" {
                     "failed"
                 } else {
-                    "forge_reply"
+                    "upstream_reply"
                 },
             ),
         ] {
@@ -1015,7 +1028,7 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
     // without a credential nothing went out, and only the person can go on
     for (status, reply, kind) in [
         (200, "NO SECRET", "no_credential"),
-        (401, "{}", "forge_sign_in"),
+        (401, "{}", "upstream_sign_in"),
     ] {
         let w = World::new(move |_, _| (status, vec![], reply.into())).await;
         let (r, _) = w

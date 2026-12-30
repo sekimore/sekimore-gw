@@ -214,7 +214,7 @@ impl Own {
     pub fn next(&mut self, forge: &Forge, v: &Value, redactor: &Redactor) -> Result<Next, Denied> {
         let unread = |what: &str| {
             let why = format!("the forge's reply does not say {what}");
-            Err(Denied::new("forge_reply", why))
+            Err(Denied::new("upstream_reply", why))
         };
         let is = |n: u64| v.get("number").and_then(Value::as_u64) == Some(n);
         let is_pull = v.get("pull_request").is_some_and(|p| !p.is_null());
