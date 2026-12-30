@@ -236,7 +236,6 @@ struct World {
     forge: Arc<Forge>,
     handler: Arc<ForgeHandler>,
     /// Of other zones
-    others: [Arc<ForgeHandler>; 2],
     url: String,
 }
 
@@ -268,7 +267,6 @@ impl World {
         let relay = Arc::new(Relay::new(&doc).unwrap());
         let room = Room::new(room);
         let handler = Arc::new(ForgeHandler::new(relay.clone(), room.clone()));
-        let others = [0; 2].map(|_| Arc::new(ForgeHandler::new(relay.clone(), room.clone())));
         // the gateway's part: here without TLS, so git knows the host by another name
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -299,7 +297,6 @@ impl World {
             dir,
             forge,
             handler,
-            others,
             url,
         };
         ok(git(&w.forge.root)

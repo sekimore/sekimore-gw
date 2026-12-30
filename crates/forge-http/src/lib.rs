@@ -203,6 +203,18 @@ async fn collect(
     Ok(all.into())
 }
 
+/// At least the first `enough` bytes of a body, if there are so many: what was read when it broke.
+async fn beginning(mut body: Body, enough: usize) -> Vec<u8> {
+    let mut all = Vec::new();
+    while let Some(Ok(f)) = body.frame().await {
+        all.extend_from_slice(f.data_ref().map_or(&[], |d| d));
+        if all.len() >= enough {
+            break;
+        }
+    }
+    all
+}
+
 /// The status a refusal has for the zone.
 fn status(d: &Denied) -> StatusCode {
     match d.kind {

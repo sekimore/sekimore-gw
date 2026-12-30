@@ -22,7 +22,7 @@ use tokio::time::timeout;
 
 use crate::room::{Held, busy};
 use crate::stream::{IDLE, Push, kept, timed};
-use crate::{Ask, Unread, collect, request, response, sign_in, status, status_of};
+use crate::{Ask, Unread, beginning, collect, request, response, sign_in, status, status_of};
 
 const GIT_PROTOCOL: HeaderName = HeaderName::from_static("git-protocol");
 /// All refs of a repository, as the forge lists them. As in the 0.3 gateway.
@@ -148,7 +148,8 @@ async fn send(
     let r = r.map_err(|e| failed(ask, &e))?;
     if r.status() == StatusCode::FORBIDDEN {
         let (head, body) = r.into_parts();
-        let says = collect(body, 64 << 10).await.unwrap_or_default();
+        // so little that it is not counted
+        let says = beginning(body, 64 << 10).await;
         let says = String::from_utf8_lossy(&says).to_ascii_lowercase();
         if says.contains("oauth app access restrictions") {
             return Err(Refusal::forbidden(api::APP));

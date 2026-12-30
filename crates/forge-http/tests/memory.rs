@@ -42,7 +42,6 @@ static ALL: Counted = Counted;
 const RULES: &str = "
 host: git.example
 api: api.example
-secret: forge
 log_hosts: [.logs.example]
 permissions: { allow: [pr:read, pr:create, ci:read] }
 repos: [{ name: org/app, mode: read-write, push: ['me/*'] }]
