@@ -197,21 +197,46 @@ async fn a_new_stream_ends_the_one_before_at_once() {
     assert_eq!(ask(&rt, &sign(1)).await.unwrap(), signature(&sign(1)));
 }
 
-/// Of the two streams the later one is used, also when the earlier one is just answering.
-#[tokio::test]
-async fn the_last_stream_wins() {
+/// The host starts again while it is asked: nobody waits for an answer of the one that is gone, and
+/// the tenant that asked has no pause for it.
+#[tokio::test(start_paused = true)]
+async fn a_new_stream_ends_the_request_on_the_one_before() {
     let shared = Shared::for_tests();
-    let rt = tenant(&shared);
+    let (a, b) = (tenant(&shared), tenant(&shared));
     let mut old = host(&shared);
-    let me = rt.clone();
+    let me = a.clone();
     let asked = tokio::spawn(async move { ask(&me, &sign(1)).await });
-    let m = receive(&mut old, MAX_REQUEST).await.unwrap();
-    let new = host(&shared);
-    old.write_all(&framed(&signature(&m))).await.unwrap();
-    assert!(asked.await.unwrap().is_ok());
-    assert!(receive(&mut old, MAX_REQUEST).await.is_err(), "closed");
-    tokio::spawn(answers(new));
-    assert_eq!(ask(&rt, &sign(2)).await.unwrap(), signature(&sign(2)));
+    receive(&mut old, MAX_REQUEST).await.unwrap();
+    let waits = tokio::spawn(async move { ask(&b, &sign(2)).await });
+    let t0 = Instant::now();
+    tokio::spawn(answers(host(&shared)));
+    assert_eq!(asked.await.unwrap().unwrap(), REFUSAL);
+    assert_eq!(waits.await.unwrap().unwrap(), signature(&sign(2)));
+    assert_eq!(ask(&a, &sign(3)).await.unwrap(), signature(&sign(3)));
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    closed(&mut old).await;
+}
+
+/// Who hangs up while it waits for its turn gives its place back, and the host is not asked for it.
+#[tokio::test]
+async fn a_client_that_leaves_the_queue_is_not_asked_for() {
+    let shared = Shared::for_tests();
+    let (a, b) = (tenant(&shared), tenant(&shared));
+    let mut h = host(&shared);
+    let first = tokio::spawn(async move { ask(&a, &sign(1)).await });
+    let m = receive(&mut h, MAX_REQUEST).await.unwrap();
+    let mut c = client(&b).await;
+    c.write_all(&framed(&sign(2))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(b.signing.limits.try_lock().is_err(), "it does not wait");
+    drop(c);
+    let left = timeout(Duration::from_secs(5), b.signing.limits.lock()).await;
+    assert!(left.is_ok(), "it still waits");
+    drop(left);
+    h.write_all(&framed(&signature(&m))).await.unwrap();
+    assert!(first.await.unwrap().is_ok());
+    let more = timeout(Duration::from_millis(300), receive(&mut h, MAX_REQUEST)).await;
+    assert!(more.is_err(), "the host was asked");
 }
 
 /// A person who declines is not asked again at once, and other tenants are not held up by it.
