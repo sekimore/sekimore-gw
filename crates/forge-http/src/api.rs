@@ -281,8 +281,7 @@ pub async fn send(
     let body = full(body.unwrap_or_default().into());
     let r = request(method, &q.target, &h, body)
         .map_err(|_| bad("the request cannot be sent on".into()))?;
-    let secret = ask.relay.secret.clone();
-    let auth = Auth::Bearer { secret };
     let about = (subject, Some(q.owner.as_str()));
-    ask.send(operation, &ask.relay.api, auth, about, r).await
+    ask.send(operation, &ask.relay.api, Auth::Bearer, about, r)
+        .await
 }

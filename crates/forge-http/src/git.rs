@@ -143,7 +143,6 @@ async fn send(
     // the user name GitHub documents for tokens; it takes any
     let auth = Auth::Basic {
         user: "x-access-token",
-        secret: ask.relay.secret.clone(),
     };
     let repo = git.auth.repo();
     let about = (repo.name.as_str(), Some(repo.owner()));

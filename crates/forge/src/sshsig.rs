@@ -4,7 +4,7 @@
 //! ECDSA on P-256 and P-384, RSA with SHA-2.
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use ring::{digest, signature};
 
 const BEGIN: &[u8] = b"-----BEGIN SSH SIGNATURE-----\n";
@@ -71,6 +71,18 @@ impl Signers {
             }
         }
         Ok(Signers(out))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Each as `ssh-keygen -l` shows it.
+    pub fn names(&self) -> impl Iterator<Item = String> + '_ {
+        let of = |k: &Vec<u8>| digest::digest(&digest::SHA256, k);
+        self.0
+            .iter()
+            .map(move |k| format!("SHA256:{}", STANDARD_NO_PAD.encode(of(k))))
     }
 }
 

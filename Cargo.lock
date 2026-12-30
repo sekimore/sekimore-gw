@@ -575,6 +575,7 @@ version = "0.5.0-dev"
 dependencies = [
  "sekimore-gw-approval",
  "sekimore-gw-core",
+ "sekimore-gw-forge",
  "serde",
  "serde_yaml_ng",
 ]
