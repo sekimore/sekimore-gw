@@ -139,6 +139,11 @@ pub fn run(config_path: PathBuf) -> i32 {
         );
         return 2;
     }
+    // before there are threads and anything to keep
+    let protected = crate::secrets::protect();
+    if let Err(e) = &protected {
+        warning!("no secret will be asked for: {e}");
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -172,6 +177,8 @@ pub fn run(config_path: PathBuf) -> i32 {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
                 filter: watch::Sender::new(Arc::new(address_filter(&config))),
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
+                events: Arc::default(),
+                protected,
             }),
             records,
             records_config: config.records.clone(),
@@ -409,6 +416,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                 rt.set_rules(TenantRules {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
+                    secrets: Default::default(),
                     applied: None,
                 });
                 TenantState::Up(rt)
@@ -588,6 +596,7 @@ async fn reload(state: &Arc<State>) {
                     rt.set_rules(TenantRules {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
+                        secrets: Default::default(),
                         applied: None,
                     });
                 }

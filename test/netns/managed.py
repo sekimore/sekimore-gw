@@ -301,7 +301,7 @@ OPEN = "allow_domains: [allowed.example, later.example]\n"
 bad = [
     ("unknown key", rules(OPEN + "allow_ips: [192.0.2.1]"), 422), ("caller's key not named", rules(OPEN + "ports: {a: 1}"), 422),
     ("gateway's key claimed", rules(OPEN, caller_keys=["allow_domains"]), 422),
-    ("not enforced yet", rules(OPEN + "allow_urls: [https://later.example/x]"), 422), ("secrets", rules(OPEN + "secrets: {}"), 422),
+    ("not enforced yet", rules(OPEN + "allow_urls: [https://later.example/x]"), 422), ("a secret for a host that is not allowed", rules(OPEN + "secrets: {x: {to: [denied.example], as: bearer, zone: both}}"), 422),
     ("duplicate key", rules(OPEN + "allow_domains: [later.example]"), 422), ("duplicate, escaped", rules(OPEN + '"allow\\x5fdomains": []'), 422),
     ("not YAML", rules(OPEN + "x: ["), 422), ("not UTF-8", rules(b"allow_domains: [later.example, \xff]"), 422),
     ("empty", rules(""), 422), ("two documents", rules(OPEN + "---\n" + OPEN), 422),

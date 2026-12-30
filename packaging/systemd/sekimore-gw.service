@@ -17,6 +17,9 @@ StateDirectory=sekimore-gw
 StateDirectoryMode=0700
 # 64 tenants x (512 connections x 2 sockets + 128 DNS queries + listeners), with room to spare
 LimitNOFILE=131072
+# secrets are in memory only: all of it stays out of swap and core dumps
+LimitMEMLOCK=infinity
+LimitCORE=0
 
 # The tenants' network namespaces, interfaces and guards live in the kernel, not in the process:
 # they stay while the service is stopped or restarting (nothing passes, as no listener is

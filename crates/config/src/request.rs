@@ -240,11 +240,43 @@ pub fn changes(
             .map(|((line, _), effect)| Change { line, effect })
             .collect()
     };
-    Ok(Changes {
+    let mut out = Changes {
         opens: any,
         removed: with(removed, of_removed),
         added: with(added, of_added),
-    })
+    };
+    secret_changes(approved, requested, &mut out)?;
+    Ok(out)
+}
+
+/// A secret at another place opens, whatever was reachable there before: also where the ceiling
+/// closes the host now, as that can change without another approval.
+fn secret_changes(
+    approved: Option<&Project>,
+    requested: &Project,
+    out: &mut Changes,
+) -> Result<(), ConfigError> {
+    for trusted in [false, true] {
+        let lines = |p: &Project| -> Result<Vec<String>, ConfigError> {
+            let all = p.secrets(trusted)?;
+            Ok(all.iter().map(|b| b.line(trusted)).collect())
+        };
+        let (old, new) = (approved.map_or(Ok(Vec::new()), lines)?, lines(requested)?);
+        let change = |entry: &String, effect| Change {
+            line: Line {
+                key: "secrets",
+                entry: entry.clone(),
+            },
+            effect,
+        };
+        let gone = old.iter().filter(|l| !new.contains(l));
+        out.removed.extend(gone.map(|l| change(l, Effect::Closes)));
+        let come = new.iter().filter(|l| !old.contains(l));
+        let before = out.added.len();
+        out.added.extend(come.map(|l| change(l, Effect::Opens)));
+        out.opens |= out.added.len() > before;
+    }
+    Ok(())
 }
 
 /// Names that stand for all: see `changes`.

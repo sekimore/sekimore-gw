@@ -10,6 +10,7 @@
 //! trusted:                             # what differs for the trusted zone
 //!   add: ["*.cloud.example", "deploy.example:22"]
 //!   remove: [pypi.org]
+//! secrets: {}                          # see `secrets`
 //! ```
 //!
 //! ```yaml
@@ -29,6 +30,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
+use crate::secrets::{Binding, Secrets};
 use crate::yaml::{self, one_line, shown};
 use crate::{ConfigError, parse_tcp};
 
@@ -43,7 +45,8 @@ pub const MAX_ENTRIES: usize = 2000;
 pub const MAX_BRACKETS: usize = 250;
 pub const MAX_PROJECT_NAME: usize = 64;
 
-pub(crate) const PROJECT_KEYS: &[&str] = &["schema", "allow_domains", "allow_tcp", "trusted"];
+pub(crate) const PROJECT_KEYS: &[&str] =
+    &["schema", "allow_domains", "allow_tcp", "secrets", "trusted"];
 /// Keys of the format this version cannot enforce. Skipping one could open more than was meant
 /// (or promise what does not happen), so a document with one is refused.
 pub(crate) const NOT_YET: &[&str] = &[
@@ -52,7 +55,6 @@ pub(crate) const NOT_YET: &[&str] = &[
     "domain_handlers",
     "plugins",
     "profiles",
-    "secrets",
 ];
 
 /// The difference one side writes for the trusted zone. An entry is a domain as in
@@ -76,6 +78,8 @@ pub struct Project {
     pub allow_domains: Vec<String>,
     #[serde(default)]
     pub allow_tcp: Vec<String>,
+    #[serde(default)]
+    secrets: Secrets,
     #[serde(default)]
     pub trusted: Diff,
 }
@@ -246,7 +250,21 @@ impl Project {
         // every entry is checked, also those the tenant at hand does not use
         p.base()?;
         p.trusted.layer("trusted")?;
+        p.secrets.check()?;
+        for trusted in [false, true] {
+            p.secrets(trusted)?;
+        }
         Ok(p)
+    }
+
+    /// The secrets for one zone. That a host gets one does not open it: the rules do.
+    pub fn secrets(&self, trusted: bool) -> Result<Vec<Binding>, ConfigError> {
+        let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
+        let mut allows = vec![&base.add];
+        if trusted {
+            allows.push(&diff.add);
+        }
+        self.secrets.of_zone(trusted, &allows)
     }
 
     pub(crate) fn base(&self) -> Result<Layer, ConfigError> {

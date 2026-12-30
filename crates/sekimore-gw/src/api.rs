@@ -11,6 +11,9 @@
 //! | `DELETE /v1/tenants/{t}` | close it, delete its namespace |
 //! | `PUT /v1/tenants/{t}/rules` | put approved rules in force |
 //! | `POST /v1/requests:check` | what a requested `config.yml` would change; changes nothing |
+//! | `GET /v1/events` | a stream of what the gateway asks (`events`): one at a time, the last one opened |
+//! | `POST /v1/events/{id}/answer` | the answer to one |
+//! | `POST /v1/secrets/{name}/forget` | drops the value in memory: the next request asks for it |
 //! | `GET /v1/records` | the streams of records there are |
 //! | `GET /v1/records/{source}/{stream}?after=N&limit=N` | a page of one |
 //!
@@ -30,7 +33,9 @@ use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+use zeroize::Zeroize;
 
+use crate::events;
 use crate::http::{self, Request};
 use crate::manage::{self, Refused};
 use crate::record;
@@ -92,9 +97,12 @@ pub async fn serve(l: UnixListener, state: Arc<State>) {
         let (st, drains) = (state.clone(), drains.clone());
         // a task of its own: what it starts is not dropped when the client goes away
         tokio::spawn(async move {
-            handle(&mut s, st).await;
+            let listens = handle(&mut s, st.clone()).await;
             // the next client does not wait for this one to hang up
             drop(slot);
+            if listens {
+                return st.shared.events.stream(s).await;
+            }
             if let Ok(_drain) = drains.try_acquire() {
                 http::drain(&mut s).await;
             }
@@ -102,7 +110,9 @@ pub async fn serve(l: UnixListener, state: Arc<State>) {
     }
 }
 
-async fn handle(s: &mut UnixStream, state: Arc<State>) {
+/// Answers a request, or says that it is for the stream of events, which goes on until the client
+/// hangs up and so has no place among the others.
+async fn handle(s: &mut UnixStream, state: Arc<State>) -> bool {
     // held until the answer is taken, so that they never have all of MAX_CLIENTS
     let mut place = None;
     let is_records = |p: &str| {
@@ -128,10 +138,13 @@ async fn handle(s: &mut UnixStream, state: Arc<State>) {
     };
     let (code, body) = match timeout(CLIENT_TIMEOUT, request).await {
         Err(_) => (408, json!({"error": "the request did not arrive in time"})),
-        Ok(Err(http::Error::Closed)) => return,
+        Ok(Err(http::Error::Closed)) => return false,
+        Ok(Ok(r)) if (r.method.as_str(), r.path.as_str()) == ("GET", events::PATH) => return true,
         Ok(Err(http::Error::Bad(code, why))) => (code, json!({"error": why})),
-        Ok(Ok(r)) => {
+        Ok(Ok(mut r)) => {
             let answer = route(&state, &r).await;
+            // an answer has the value of a secret in it
+            r.body.zeroize();
             if let Some((op, tenant)) = changes(&r) {
                 record::done(&state.records, "api", op, tenant, &answer);
             }
@@ -142,6 +155,7 @@ async fn handle(s: &mut UnixStream, state: Arc<State>) {
         }
     };
     let _ = timeout(CLIENT_TIMEOUT, http::respond(s, code, &body)).await;
+    false
 }
 
 /// What a request does to which tenant, if it is one that changes something.
@@ -201,15 +215,29 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
                 }),
             ))
         }
+        ("POST", ["v1", "events", id, "answer"]) => {
+            Ok((200, state.shared.events.answer(id, &r.body)?))
+        }
+        ("POST", ["v1", "secrets", name, "forget"]) => {
+            let ts: Vec<TenantState> = state.lock_tenants().values().cloned().collect();
+            let has = |t: &&TenantState| match t {
+                TenantState::Up(rt) => rt.rules().secrets.forget(name),
+                _ => false,
+            };
+            let n = ts.iter().filter(has).count();
+            Ok((200, json!({"name": one_line(name), "tenants": n})))
+        }
         ("POST", ["v1", "requests:check"]) => Ok((200, manage::check(state, &r.body).await?)),
         (
             _,
             [
                 "v1",
-                "version" | "status" | "health" | "tenants" | "requests:check",
+                "version" | "status" | "health" | "tenants" | "requests:check" | "events",
             ]
             | ["v1", "tenants", _]
-            | ["v1", "tenants", _, "stop" | "rules" | "ca"],
+            | ["v1", "tenants", _, "stop" | "rules" | "ca"]
+            | ["v1", "events", _, "answer"]
+            | ["v1", "secrets", _, "forget"],
         ) => refuse(405, "method not allowed"),
         _ => refuse(404, "not found"),
     }
@@ -268,6 +296,10 @@ fn status(state: &State) -> Value {
         "tenants": {"total": ts.len(), "up": up, "stopped": stopped, "failed": failed},
         "approval_keys": keys,
         "records": records,
+        "secrets": {
+            "listener": state.shared.events.has_listener(),
+            "error": state.shared.protected.as_ref().err(),
+        },
         "last_reload": reload.map(|(at, r)| json!({"at_unix": at, "ok": r.is_ok(), "error": r.err()})),
     })
 }
@@ -356,6 +388,12 @@ async fn row(t: &TenantState) -> Value {
         .flatten()
         .map(|(n, h)| (n.clone(), json!(h.name())))
         .collect();
+    // never a value, only whether there is one
+    let secrets: Vec<Value> = in_force
+        .iter()
+        .flat_map(|r| r.secrets.bindings().iter().map(|b| (b, r.secrets.is_kept(&b.name))))
+        .map(|(b, kept)| json!({"name": b.name, "to": b.host, "as": b.r#as.to_string(), "kept": kept}))
+        .collect();
     let applied = in_force.as_ref().and_then(|r| r.applied.as_ref()).map(|a| {
         json!({
             "revision": a.revision,
@@ -384,6 +422,7 @@ async fn row(t: &TenantState) -> Value {
         "allow_domains": names,
         "allow_tcp": tcp,
         "domain_handlers": handlers,
+        "secrets": secrets,
         "guard": guard,
     })
 }

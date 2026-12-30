@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""The rows of secrets (`mode: managed`): the gateway asks the host for them by name on the stream
+of events, adds them to requests and takes them out of responses. The host is a client of the API's
+socket, the zones use curl, and the server below says back what it got, in the namespace "wan". Run
+by run.sh after terminate.py. Standard library only.
+
+  credentials.py OUT_DIR GW_LOG
+  credentials.py --serve DIR          the server, on 198.51.100.40:443
+"""
+
+import base64
+import gzip
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+SERVER = "198.51.100.40"
+
+
+class Web(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def log_message(self, *a):
+        pass
+
+    def do(self):
+        path = self.path.partition("?")[0]
+        got = self.headers.get("Authorization") or self.headers.get("X-Key") or ""
+        with open(self.server.dir + "/requests", "a") as f:
+            f.write(json.dumps([self.command, self.path, [[k.lower(), v] for k, v in self.headers.items()]]) + "\n")
+        value = got.split(" ")[-1]
+        body, code, more = got.encode(), 200, []
+        if path == "/forms":
+            body = "\n".join([value, urllib.parse.quote(value, safe=""), json.dumps(value).replace("/", "\\/"),
+                              base64.b64encode(b"x" + value.encode() + b"y").decode(),
+                              base64.b64encode(b"user:" + value.encode()).decode()]).encode()
+        elif path == "/header":
+            more = [("X-Echo", got), ("Location", "https://read.example/?t=" + urllib.parse.quote(value, safe=""))]
+            code = 302
+        elif path == "/gzip":
+            body, more = gzip.compress(body), [("Content-Encoding", "gzip")]
+        elif path == "/401" or (path == "/rotated" and value != open(self.server.dir + "/good").read()):
+            code = 401
+        if path == "/slow":  # in two pieces
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for piece in (b"<" + body[:-6], body[-6:] + b">"):
+                self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                self.wfile.flush()
+                time.sleep(0.3)
+            return self.wfile.write(b"0\r\n\r\n")
+        self.send_response(code)
+        for k, v in more + [("Content-Length", str(len(body)))]:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    do_GET = do_HEAD = do_POST = do
+
+
+def serve(d):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(d + "/server.pem", d + "/server.key")
+
+    class Server(http.server.ThreadingHTTPServer):
+        dir = d
+
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address
+
+        def get_request(self):
+            s, a = self.socket.accept()
+            return ctx.wrap_socket(s, server_side=True, do_handshake_on_connect=False), a
+
+        def handle_error(self, *a):
+            pass
+    s = Server((SERVER, 443), Web)
+    print("up", flush=True)
+    s.serve_forever()
+
+
+if sys.argv[1] == "--serve":
+    serve(sys.argv[2])
+
+from harness import *  # noqa: E402 - reads the arguments of the other form
+
+D = tempfile.mkdtemp()
+os.chmod(D, 0o755)
+os.mkdir(D + "/none")
+NAMES = ["read.example", "all.example", "plain.example"]
+MASK = "[redacted by the gateway]"
+
+
+def sh(*a, **kw):
+    return subprocess.run(a, capture_output=True, text=True, timeout=60, **kw)
+
+
+def curl(z, *a):
+    """The status, the body with the headers, and the seconds it took."""
+    t = time.time()
+    p = sh("ip", "netns", "exec", "zone-" + z, "curl", "-sS", "-i", "--max-time", "40", "--cacert", "%s/ca-%s.pem" % (D, z), "--capath", D + "/none",
+           "-w", "\n%{http_code}", *a)
+    body, _, code = p.stdout.rpartition("\n")
+    return code, body or p.stderr.strip(), time.time() - t
+
+
+def saw():
+    try:
+        return [(m, p, h) for m, p, h in map(json.loads, open(D + "/requests"))]
+    except FileNotFoundError:
+        return []
+
+
+def last(name):
+    return [v for k, v in saw()[-1][2] if k == name]
+
+
+class Host:
+    """What listens on the stream and answers from `values`: a value, None for "not set", or a
+    function of the event."""
+
+    def __init__(self, values, reads=True):
+        self.values, self.asked, self.codes = values, [], []
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(SOCK)
+        self.s.sendall(b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        self.f = self.s.makefile("rb")
+        while self.f.readline() != b"\r\n":
+            pass
+        self.first = json.loads(self.f.readline())
+        self.ended = False
+        self.t = threading.Thread(target=self.run, daemon=True)
+        if reads:
+            self.t.start()
+
+    def run(self):
+        for line in self.f:
+            e = json.loads(line)
+            if e["event"] == "secret":
+                self.asked.append(e)
+                v = self.values.get((e["tenant"], e["name"]), self.values.get(e["name"]))
+                threading.Thread(target=v if callable(v) else self.say, args=(e,) if callable(v) else (e, v), daemon=True).start()
+        self.ended = True
+
+    def say(self, e, v, **other):
+        body = {"tenant": e["tenant"], "name": e["name"], **({"missing": True} if v is None else {"value_base64": b64(v)}), **other}
+        self.codes.append(api("POST", "/v1/events/%s/answer" % e["id"], body)[0])
+
+    def names(self):
+        return [(e["tenant"], e["name"], e["reason"]) for e in self.asked]
+
+    def close(self):
+        self.s.shutdown(socket.SHUT_RDWR)
+        self.s.close()
+
+
+def secrets(what, z="a", more=""):
+    return apply(z, "allow_domains: [%s]\nsecrets: {%s}\n%s" % (", ".join(NAMES), what, more))
+
+
+def forget(name):
+    return api("POST", "/v1/secrets/%s/forget" % name)
+
+
+def kept(z="a"):
+    return {s["name"]: s["kept"] for s in tenants()[z]["secrets"]}
+
+
+ONE = "npm: {to: [read.example], as: bearer, zone: both}"
+V, W = "tok_AbC/9+x-0123456789", "new_ZyX-9876543210"
+# --- certificates, as in terminate.py
+key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2"]
+sh("openssl", "req", "-x509", *key, "-subj", "/CN=test secrets", "-addext", "keyUsage=critical,keyCertSign", "-keyout", D + "/root.key", "-out", D + "/root.pem", check=True)
+sh("openssl", "req", "-x509", *key, "-subj", "/CN=server", "-addext", "subjectAltName=" + ",".join("DNS:" + n for n in NAMES), "-addext", "basicConstraints=critical,CA:FALSE",
+   "-CA", D + "/root.pem", "-CAkey", D + "/root.key", "-keyout", D + "/server.key", "-out", D + "/server.pem", check=True)
+shutil.copy(D + "/root.pem", "/usr/local/share/ca-certificates/netns-test-secrets.crt")
+sh("update-ca-certificates", check=True)
+for z in "ab":
+    os.makedirs("/etc/netns/zone-" + z, exist_ok=True)
+    open("/etc/netns/zone-%s/resolv.conf" % z, "w").write("nameserver %s\n" % GW[z])
+web = subprocess.Popen(["ip", "netns", "exec", "wan", "python3", os.path.abspath(__file__), "--serve", D], stdout=subprocess.PIPE)
+web.stdout.readline()
+log0 = os.path.getsize(LOG)
+config("managed")
+gw = start()
+for z in "ab":
+    create(z)
+    open("%s/ca-%s.pem" % (D, z), "w").write(sh("sekimore-gw", "ca", z).stdout)
+
+# --- secrets.rules: what a person is shown, and what is refused
+c = Checks("secrets.rules")
+BASE = "allow_domains: [read.example, github.com, .githubusercontent.com]\n"
+r = check(BASE + "secrets: {%s}\n" % ONE, approved=BASE)[1]
+c("shown", ([(x["key"], x["entry"], x["effect"]) for x in r["changes"]["added"]], r["changes"]["opens"]),
+  ([("secrets", "npm -> read.example as bearer, reads everything that npm can read (%s)" % z, "opens") for z in ("sandbox", "trusted")], True))
+r = check(BASE + "secrets: {%s}\n" % ONE.replace("bearer", "'header:X-Key'"), approved=BASE + "secrets: {%s}\n" % ONE)[1]["changes"]
+c("another way to add it", (r["opens"], len(r["added"]), len(r["removed"])), (True, 2, 2))
+for what, s in [("a forge", "gh: {to: [github.com], as: bearer, zone: both}"), ("a forge's files", "gh: {to: [raw.githubusercontent.com], as: bearer, zone: both}"),
+                ("not allowed", "a: {to: [other.example], as: bearer, zone: both}"), ("a value", "a: {to: [read.example], as: bearer, zone: both, value: x}"),
+                ("no zone", "a: {to: [read.example], as: bearer}"), ("two for a host", ONE + ", b: {to: [read.example], as: bearer, zone: both}")]:
+    r = check(BASE + "secrets: {%s}\n" % s)[1]
+    c(what, (r["ok"], len(r["errors"]), "secrets: " in r["errors"][0]), (False, 1, True))
+    c(what + ", applied", apply("a", BASE + "secrets: {%s}\n" % s)[0], 422)
+c.done("each secret is a line with its host, the way it is added, the zone and what it opens; the hosts of a forge, a host that is not allowed, a value in the document: refused, by the check and when applied")
+
+# --- secrets.added: to that host only, in place of what the zone sent
+c = Checks("secrets.added")
+c("applied", secrets(ONE + ", key: {to: [all.example], as: 'header:X-Key', zone: sandbox}")[0], 200)
+host = Host({"npm": V, "key": "hdr-0123456789"})
+c("the stream", host.first, {"event": "listening"})
+c("not asked before a request", (host.names(), kept()), ([], {"npm": False, "key": False}))
+c("status", curl("a", "https://read.example/x", "-H", "Authorization: Bearer zone", "-H", "authorization: Basic em9uZQ==", "-H", "Range: bytes=0-4")[0], "200")
+c("the server got", (last("authorization"), last("range"), last("accept-encoding")), (["Bearer " + V], [], ["identity"]))
+c("asked", host.names(), [("a", "npm", "needed")])
+curl("a", "https://read.example/y")
+c("asked once", len(host.asked), 1)
+c("the other", (curl("a", "https://all.example/x", "-H", "X-Key: zone", "-H", "Authorization: Bearer zone")[0], last("x-key"), last("authorization")), ("200", ["hdr-0123456789"], []))
+n = len(saw())
+r = curl("a", "-X", "POST", "-d", "x", "https://read.example/x")
+c("a write", (r[0], len(saw()) - n), ("403", 0))
+c("the row", (kept(), tenants()["a"]["domain_handlers"]), ({"npm": True, "key": True}, {"read.example": "read-only", "all.example": "read-only"}))
+records = api("GET", "/v1/records/tenant/a/conn?limit=1000")[1]["records"]
+c("recorded by name", [x["data"].get("secret") for x in records if x["event"] == "request"] if records and "data" in records[0] else [x.get("secret") for x in records if x["event"] == "request"], ["npm", "npm", "key"])
+c.done("asked for at the first request and once; the server gets it as the rules say, and none of the zone's own headers for it; a write is refused and not sent; the records name the secret")
+
+# --- secrets.echo
+c = Checks("secrets.echo")
+got = {p: curl("a", "https://read.example/" + p) for p in ("x", "forms", "header", "slow", "gzip")}
+parts = [V, urllib.parse.quote(V, safe=""), base64.b64encode(V.encode()).decode()[2:-4], base64.b64encode(b"x" + V.encode()).decode()[4:-4]]
+for p, (code, body, _) in got.items():
+    c(p, [x for x in parts if x in body], [])
+c("as it is", got["x"][1].endswith("Bearer " + MASK), True)
+c("each form", got["forms"][1].count(MASK), 5)
+c("in headers", (got["header"][0], got["header"][1].count(MASK)), ("302", 3))
+c("in two pieces", "<Bearer %s>" % MASK in got["slow"][1], True)
+c("packed", (got["gzip"][0], "compressed" in got["gzip"][1]), ("502", True))
+c.done("a server that says it back: masked as it is, as in URLs, JSON and base64, in headers and across two pieces; a compressed response is refused with 502")
+
+# --- secrets.once: many at once
+c = Checks("secrets.once")
+forget("npm")
+host.values["npm"] = lambda e: (time.sleep(1), host.say(e, V))
+n = len(host.asked)
+rs = parallel([lambda: curl("a", "https://read.example/m") for _ in range(20)])
+c("all", {r[0] for r in rs}, {"200"})
+c("asked", len(host.asked) - n, 1)
+c.done("20 requests while the host takes a second to answer: one question, 20 answers")
+
+# --- secrets.unanswered
+c = Checks("secrets.unanswered")
+n, said = len(saw()), {}
+
+
+def fails_with(what, v, within=3.0):
+    forget("npm")
+    host.values["npm"] = v
+    said[what] = curl("a", "https://read.example/no")
+    c(what, (said[what][0], "secret npm: " in said[what][1], V in said[what][1]), ("403", True, False))
+    c(what + ": seconds", said[what][2], lambda t: t < within)
+
+
+fails_with("not set", None)
+c("said", "secret npm: not set on the host. Nothing was sent" in said["not set"][1], True)
+fails_with("for another tenant", lambda e: host.say(e, V, tenant="b"))
+fails_with("for another name", lambda e: host.say(e, V, name="key"))
+fails_with("not a value", lambda e: host.say(e, "a b\r\nX: 1"))
+c("refused", host.codes[-3:], [409, 409, 422])
+fails_with("no answer", lambda e: None, within=22)
+late = host.asked[-1]
+host.say(late, V)
+c("late", host.codes[-1], 404)
+c("late: not kept", kept()["npm"], False)
+forget("npm")
+host.values["npm"] = V
+c("then", curl("a", "https://read.example/x")[0], "200")
+host.say(host.asked[-1], W)
+curl("a", "https://read.example/x")
+c("twice", (host.codes[-1], last("authorization")), (404, ["Bearer " + V]))
+host.values["npm"] = lambda e: host.close()
+forget("npm")
+r = curl("a", "https://read.example/no")
+c("the stream ends", (r[0], r[2] < 3), ("403", True))
+forget("npm")
+r = curl("a", "https://read.example/no")
+c("no listener", (r[0], "nobody on the host" in r[1], r[2] < 3), ("403", True, True))
+c("nothing was sent", [x[1] for x in saw()[n:] if x[1] == "/no"], [])
+c("status", api("GET", "/v1/status")[1]["secrets"], {"listener": False, "error": None})
+c.done("not set, for another tenant or name, not a value, no listener, the stream gone: 403 with the reason at once; no answer: after %.0f s; a late and a second answer: 404 and not used; nothing was sent" % said["no answer"][2])
+
+# --- secrets.slow-reader: a host that stops reading, and one that is replaced
+c = Checks("secrets.slow-reader")
+secrets(ONE, "b")
+deaf = Host({}, reads=False)
+t = parallel([lambda: curl("a", "https://read.example/no"), lambda: curl("b", "https://plain.example/x")])
+c("another tenant meanwhile", t[1][2] < 3, True)
+c("the API meanwhile", api("GET", "/v1/status")[0], 200)
+first = Host({"npm": V})
+host = Host({"npm": V})
+time.sleep(0.3)
+c("the older one ended", first.ended, True)
+forget("npm")
+c("the newer one answers", (curl("a", "https://read.example/x")[0], len(host.asked), len(first.asked)), ("200", 1, 0))
+c("held streams do not use up the API", [api("GET", "/v1/version")[0] for _ in range(40)], [200] * 40)
+c.done("a host that does not answer holds up its own request only; the stream opened last is the one that is asked, the older one ends")
+
+# --- secrets.changed: rotated, refused by the server, withdrawn
+c = Checks("secrets.changed")
+open(D + "/good", "w").write(W)
+host.values["npm"] = W
+n = len(host.asked)
+c("the old value", curl("a", "https://read.example/rotated")[0], "401")
+c("the next request", (curl("a", "https://read.example/rotated")[0], host.names()[n:]), ("200", [("a", "npm", "rejected")]))
+for _ in range(5):
+    curl("a", "https://read.example/401")
+c("401 to anything: not asked each time", len(host.asked) - n, 1)
+host.values["npm"] = V
+c("told to forget", forget("npm")[1], {"name": "npm", "tenants": 2})
+curl("a", "https://read.example/x")
+c("the new one", last("authorization"), ["Bearer " + V])
+c("no such name", forget("nothing")[1]["tenants"], 0)
+n, asked = len(saw()), len(host.asked)
+secrets("")
+r = curl("a", "https://read.example/x", "-H", "Authorization: Bearer zone")
+c("withdrawn", (len(saw()) - n, len(host.asked) - asked, tenants()["a"]["secrets"]), (0, 0, []))
+shutil.copy(D + "/root.pem", D + "/ca-a.pem")
+c("and passed on as it comes", (curl("a", "https://read.example/x", "-H", "Authorization: Bearer zone")[0], last("authorization")), ("200", ["Bearer zone"]))
+open(D + "/ca-a.pem", "w").write(sh("sekimore-gw", "ca", "a").stdout)
+secrets(ONE)
+host.values["npm"] = lambda e: (secrets(""), host.say(e, V))
+r = curl("a", "https://read.example/no")
+c("withdrawn while the host is asked", (r[0] != "200", host.codes[-1], [x for x in saw() if x[1] == "/no"]), (True, 404, []))
+c.done("a 401 makes the gateway ask again at the next request, not at each; after `forget` the next request has the new value; withdrawn rules: not asked, not added, also while a question is open")
+
+# --- secrets.tenants: each its own
+c = Checks("secrets.tenants")
+host.values.update({("a", "npm"): V, ("b", "npm"): W})
+secrets(ONE)
+forget("npm")
+curl("a", "https://read.example/x")
+one = last("authorization")
+curl("b", "https://read.example/x")
+c("each its own value", (one, last("authorization")), (["Bearer " + V], ["Bearer " + W]))
+c("sandbox only", secrets("npm: {to: [read.example], as: bearer, zone: sandbox}", "b")[0], 200)
+c("the trusted zone", (put("b", signed("b", rules("allow_domains: [read.example]\nsecrets: {npm: {to: [read.example], as: bearer, zone: sandbox}}", trusted=True, **now("b"))))[0], tenants()["b"]["secrets"]), (200, []))
+c.done("two tenants with a secret of one name: each is asked for and gets its own; a secret for the sandbox is not there in the trusted zone")
+
+# --- secrets.memory: where the values are not
+c = Checks("secrets.memory")
+status = dict(l.split(":", 1) for l in open("/proc/%d/status" % gw.pid))
+lim = open("/proc/%d/limits" % gw.pid).read()
+c("locked", int(status["VmLck"].split()[0]), lambda n: n > 1000)
+c("no core", [l.split()[4:6] for l in lim.splitlines() if l.startswith("Max core")], [["0", "0"]])
+c("resident (MiB)", int(status["VmRSS"].split()[0]) >> 10, lambda n: n < 60)
+stop("a")
+delete("b")
+
+
+def in_memory(what):
+    found = 0
+    with open("/proc/%d/mem" % gw.pid, "rb", 0) as mem:
+        for line in open("/proc/%d/maps" % gw.pid):
+            at, perms = line.split()[:2]
+            if "rw" in perms:
+                a, b = (int(x, 16) for x in at.split("-"))
+                try:
+                    mem.seek(a)
+                    found += mem.read(b - a).count(what)
+                except (OSError, ValueError):
+                    pass
+    return found
+
+
+left = in_memory(V.encode()) + in_memory(W.encode())
+gw.send_signal(signal.SIGTERM)
+gw.wait(15)
+values = [V, W, b64(V), b64(W), "hdr-0123456789"]
+hits = [p for p in sh("grep", "-rlF", *sum((["-e", v] for v in values), []), "/var/lib/sekimore-gw", "/run/sekimore-gw").stdout.split() if p]
+c("on disk", hits, [])
+with open(LOG) as f:
+    f.seek(log0)
+    log = f.read()
+c("in the log", [v for v in values if v in log], [])
+c("the log names it", "secret tenant=a name=npm: answered" in log, True)
+c.done("all memory is locked and there is no core dump; no value in the records or the log; copies left in freed buffers of the process after both tenants were gone: %d" % left)
+web.kill()
+done()

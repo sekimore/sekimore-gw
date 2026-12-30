@@ -2,10 +2,12 @@
 
 mod api;
 mod cli;
+mod events;
 mod http;
 mod log;
 mod manage;
 mod record;
+mod secrets;
 mod serve;
 mod tenant;
 mod terminate;

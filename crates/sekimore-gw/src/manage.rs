@@ -7,7 +7,7 @@
 //! Operations on one tenant run one after the other; those on different tenants do not wait for
 //! each other. Each runs to its end whether or not the caller is still there.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,17 +16,19 @@ use base64::prelude::BASE64_STANDARD;
 use sekimore_gw_approval::{self as approval, Key, Statement};
 use sekimore_gw_config::request::{self, Request};
 use sekimore_gw_config::rules::{self, Project, Settings};
+use sekimore_gw_config::secrets::Binding;
 use sekimore_gw_config::yaml::one_line;
 use sekimore_gw_config::{
     ConfigError, MAX_TENANTS, Mode, NewTenant, Tenant, check_unique, is_tenant_name, netns_name,
 };
-use sekimore_gw_core::RuleSet;
+use sekimore_gw_core::{HandlerKind, RuleSet};
 use sekimore_gw_net::netns;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::log::{info, warning};
+use crate::secrets::Secrets;
 use crate::serve::{self, State, TenantState, now_unix};
 use crate::tenant::{Applied, TenantRules};
 
@@ -145,7 +147,7 @@ struct Target {
 }
 
 /// 128 random bits.
-fn random() -> std::io::Result<Arc<str>> {
+pub(crate) fn random() -> std::io::Result<Arc<str>> {
     let mut b = [0u8; 16];
     // waits for the kernel's pool, which may not be ready early at boot; /dev/urandom does not
     // SAFETY: the pointer and the length are those of `b`.
@@ -509,6 +511,7 @@ fn check_signature(
 /// What a signed request asks for.
 struct Signed {
     set: RuleSet,
+    secrets: Vec<Binding>,
     /// Whether the settings have a section for that project
     own_section: bool,
     key: Key,
@@ -526,8 +529,12 @@ fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refu
         .or_else(|e| refuse(422, format!("settings: {e}; nothing applied")))?;
     let set = rules::effective(&p, &s, &r.project, r.trusted)
         .or_else(|e| refuse(422, format!("{e}; nothing applied")))?;
+    let secrets = p
+        .secrets(r.trusted)
+        .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     Ok(Signed {
         set,
+        secrets,
         own_section: s.projects.contains_key(&r.project),
         key,
     })
@@ -569,6 +576,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     .await?;
     let Signed {
         set,
+        secrets,
         own_section,
         key,
     } = read?;
@@ -584,8 +592,12 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     let (names, tcp) = set.counts();
     let rules = TenantRules {
         set,
-        // the rule documents have no handlers yet
-        handlers: BTreeMap::new(),
+        // the other handlers are not in the rule documents yet
+        handlers: secrets
+            .iter()
+            .map(|b| (b.host.clone(), HandlerKind::ReadOnly))
+            .collect(),
+        secrets: Secrets::new(secrets),
         applied: Some(applied.clone()),
     };
     // reading takes a while: the key can have been taken out of the file since

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sekimore_gw_config::Tenant;
+use sekimore_gw_config::secrets::Binding;
 use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet};
 use sekimore_gw_dns::answer::{self, Plan};
 use sekimore_gw_dns::cache::Cache;
@@ -28,8 +29,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout};
 use tokio_rustls::rustls::ClientConfig;
 
+use crate::events::{Events, Question as Ask};
 use crate::log::{info, warning};
 use crate::record::{self, Conn, Question};
+use crate::secrets::{Known, Secrets};
 use crate::serve::Instance;
 use crate::terminate::To;
 
@@ -59,6 +62,8 @@ pub struct TenantRules {
     pub set: RuleSet,
     /// Names whose requests are judged
     pub handlers: BTreeMap<String, HandlerKind>,
+    /// The secrets the requests to some of those names get
+    pub secrets: Secrets,
     /// Where they came from, when they came through the API
     pub applied: Option<Applied>,
 }
@@ -96,6 +101,18 @@ impl InForce {
         }
     }
 
+    /// The secret for the requests to a name.
+    fn secret(&self, name: &str) -> Option<&Binding> {
+        match self {
+            InForce::Rules(r) => r.secrets.for_host(name),
+            _ => None,
+        }
+    }
+
+    fn are(&self, rules: &Arc<TenantRules>) -> bool {
+        matches!(self, InForce::Rules(r) if Arc::ptr_eq(r, rules))
+    }
+
     /// Whether a connection judged earlier is still allowed.
     fn still_allows(&self, kind: Kind, name: &str, port: u16) -> bool {
         match (self, kind) {
@@ -113,6 +130,10 @@ pub struct Shared {
     pub filter: watch::Sender<Arc<AddressFilter>>,
     /// Checks the certificates of the servers where TLS is terminated; why it cannot, if so
     pub upstream_tls: RwLock<Arc<UpstreamTls>>,
+    /// Where the host is asked for secrets
+    pub events: Arc<Events>,
+    /// Why no secret may be in memory, if so
+    pub protected: Result<(), String>,
 }
 
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
@@ -235,6 +256,40 @@ impl Runtime {
     pub fn ca(&self) -> Result<&Ca, String> {
         let ca = self.ca.get_or_init(|| Ca::new(&self.cfg.name));
         ca.as_ref().map_err(Clone::clone)
+    }
+
+    /// The value of one of the secrets of `rules`, if those are still in force once it is there.
+    pub(crate) async fn secret(
+        &self,
+        rules: &Arc<TenantRules>,
+        name: &str,
+    ) -> Result<Arc<Known>, String> {
+        if let Err(e) = &self.shared.protected {
+            return Err(format!("this gateway cannot keep secrets: {e}"));
+        }
+        let ask = Ask {
+            tenant: self.cfg.name.clone(),
+            instance: self.instance.clone(),
+            project: rules
+                .applied
+                .as_ref()
+                .map_or_else(String::new, |a| a.project.clone()),
+            name: name.into(),
+            rejected: false,
+        };
+        let (mut now, asked_under) = (self.rules.subscribe(), Arc::downgrade(rules));
+        let withdrawn = async move {
+            let gone = |n: &InForce| asked_under.upgrade().is_none_or(|r| !n.are(&r));
+            let _ = now.wait_for(gone).await;
+        };
+        let value = rules
+            .secrets
+            .get(ask, self.shared.events.clone(), withdrawn)
+            .await?;
+        if !self.rules.borrow().are(rules) {
+            return Err("the rules changed meanwhile".into());
+        }
+        Ok(value)
     }
 
     pub(crate) fn shared(&self) -> &Shared {
@@ -680,6 +735,7 @@ impl Runtime {
             let now = self.rules.borrow();
             !now.still_allows(kind, &name, port)
                 || (kind != Kind::NamedTcp && now.handler(&name) != handler)
+                || now.secret(&name) != rules.secrets.for_host(&name)
                 || ip.is_some_and(|ip| self.shared.filter.borrow().is_denied(ip))
         };
         // looks before it waits, so a change since the last look is not missed
@@ -967,6 +1023,7 @@ mod tests {
             set: RuleSet::flat(AllowList::parse(names).unwrap(), tcp),
             applied: None,
             handlers: BTreeMap::new(),
+            secrets: Secrets::default(),
         }))
     }
 
@@ -1166,6 +1223,8 @@ mod tests {
                 resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
                 filter: watch::Sender::new(Arc::default()),
                 upstream_tls: RwLock::new(Arc::new(Err("none".into()))),
+                events: Arc::default(),
+                protected: Ok(()),
             }),
             record::test_streams(),
         )
@@ -1177,6 +1236,7 @@ mod tests {
             set: RuleSet::flat(AllowList::parse(&["pypi.org"]).unwrap(), vec![]),
             applied: None,
             handlers: BTreeMap::new(),
+            secrets: Secrets::default(),
         };
         let rt = runtime();
         assert!(!rt.rules().set.allows_name("pypi.org"));

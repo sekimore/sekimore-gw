@@ -29,6 +29,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::log::info;
 use crate::record::{Conn, Requests};
+use crate::secrets::Known;
 use crate::tenant::{CONNECT_TIMEOUT, IDLE_TIMEOUT, PEEK_TIMEOUT, Runtime, UpstreamTls, read};
 
 /// From one request to the end of the head of the next: `git push` packs in between.
@@ -80,6 +81,8 @@ struct Session<'a, F> {
 /// Why there is no response of the real server.
 enum Stop {
     Refused(Refusal),
+    /// Permitted, but the secret it needs is not there. Nothing was sent.
+    NoSecret(String),
     /// Permitted, and nothing came of it
     Failed(String),
 }
@@ -167,6 +170,13 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                 self.rec.refuse(&r.why);
                 r
             }
+            Stop::NoSecret(why) => {
+                self.log(false, &format!("fail reason={why:?}"));
+                self.rec.fail(&why);
+                Refusal::forbidden(format!(
+                    "{why}. Nothing was sent, and sending it again does not help until that is changed on the host"
+                ))
+            }
             Stop::Failed(why) => {
                 self.log(false, &format!("fail reason={why:?}"));
                 self.rec.fail(&why);
@@ -214,13 +224,32 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
             Verdict::Refuse(why) => return Err(Stop::Refused(why)),
             Verdict::Forward(f) => f,
         };
-        let request = upstream_request(name, request, shared).map_err(Stop::Failed)?;
+        let mut request = upstream_request(name, request, shared).map_err(Stop::Failed)?;
+        let rules = self.rt.rules();
+        let secret = match rules.secrets.for_host(name) {
+            None => None,
+            Some(b) => {
+                let value = self.rt.secret(&rules, &b.name).await;
+                Some((
+                    b,
+                    value.map_err(|why| Stop::NoSecret(format!("secret {}: {why}", b.name)))?,
+                ))
+            }
+        };
+        if let Some((b, value)) = &secret {
+            let added = value.add(&b.r#as, request.headers_mut());
+            added.map_err(|why| Stop::Failed(format!("secret {}: {why}", b.name)))?;
+        }
         let head = *request.method() == Method::HEAD;
         let mut to = None;
         let sent = async {
             let connecting = |addr| {
                 to = Some(addr);
-                self.rec.connecting(addr, &operation);
+                self.rec.connecting(
+                    addr,
+                    &operation,
+                    secret.as_ref().map(|(b, _)| b.name.as_str()),
+                );
             };
             let (tcp, at) = self
                 .rt
@@ -249,20 +278,56 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             return Err(Stop::Failed(format!("{name} changed the protocol")));
         }
+        let secret = match secret {
+            None => None,
+            Some((b, value)) => {
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    rules.secrets.rejected(&b.name, &value);
+                }
+                if !is_readable(response.headers()) {
+                    return Err(Stop::Failed(format!(
+                        "{name} sent a compressed response though asked not to: it cannot be searched for the secret"
+                    )));
+                }
+                value.clean_headers(response.headers_mut());
+                // the text after the status, for one
+                response.extensions_mut().clear();
+                Some(value)
+            }
+        };
         end_to_end(response.headers_mut());
         if !head {
             response.headers_mut().remove(header::CONTENT_LENGTH);
         }
         Ok(response.map(|(body, conn)| {
-            FromServer {
+            let body = FromServer {
                 body,
                 _conn: conn,
                 shared: shared.clone(),
                 rec: self.rec.clone(),
+            };
+            match secret {
+                None => body.boxed_unsync(),
+                Some(value) => Cleaned {
+                    body: body.boxed_unsync(),
+                    value,
+                    held: Vec::new(),
+                    done: false,
+                }
+                .boxed_unsync(),
             }
-            .boxed_unsync()
         }))
     }
+}
+
+/// Whether the body is what it says, not something that has to be unpacked first.
+fn is_readable(h: &HeaderMap) -> bool {
+    let only = |name: HeaderName, plain: &str| {
+        h.get_all(name)
+            .iter()
+            .all(|v| v.as_bytes().eq_ignore_ascii_case(plain.as_bytes()))
+    };
+    only(header::CONTENT_ENCODING, "identity") && only(header::TRANSFER_ENCODING, "chunked")
 }
 
 /// The request as it goes on: to `name`, whatever the handler made of it.
@@ -496,6 +561,50 @@ impl http_body::Body for FromServer {
     }
 }
 
+/// A response to a request with a secret, without the secret. Trailers are dropped.
+struct Cleaned {
+    body: Body,
+    value: Arc<Known>,
+    /// What came and may be the beginning of it
+    held: Vec<u8>,
+    done: bool,
+}
+
+impl http_body::Body for Cleaned {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let me = &mut *self;
+        while !me.done {
+            match ready!(Pin::new(&mut me.body).poll_frame(cx)) {
+                Some(Ok(f)) => match f.into_data() {
+                    Ok(b) => me.held.extend_from_slice(&b),
+                    Err(_) => continue,
+                },
+                Some(Err(e)) => {
+                    me.done = true;
+                    me.held.clear();
+                    return Poll::Ready(Some(Err(e)));
+                }
+                None => me.done = true,
+            }
+            let out = me.value.clean(&mut me.held, me.done);
+            if !out.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(out.into()))));
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.held.is_empty() && (self.done || self.body.is_end_stream())
+    }
+}
+
 /// Bytes of the client's connection, and when the last one moved.
 struct Meter {
     t0: Instant,
@@ -716,6 +825,34 @@ mod tests {
         }
         end_to_end(&mut h);
         assert_eq!(h.keys().map(|k| k.as_str()).collect::<Vec<_>>(), ["accept"]);
+    }
+
+    #[tokio::test]
+    async fn the_secret_does_not_come_back_in_a_body_that_comes_in_pieces() {
+        let secret = crate::secrets::Secret::new(b"tok-12345678".to_vec()).unwrap();
+        let got = Cleaned {
+            body: Pieces(["a tok-1", "2345", "678 b", " tok-1"].map(Ok).into()).boxed_unsync(),
+            value: Arc::new(Known::new(secret, &[])),
+            held: Vec::new(),
+            done: false,
+        };
+        let got = got.collect().await.unwrap().to_bytes();
+        assert_eq!(got, "a [redacted by the gateway] b tok-1");
+    }
+
+    #[test]
+    fn a_packed_response_cannot_be_searched() {
+        for (k, v, ok) in [
+            ("content-type", "gzip", true),
+            ("content-encoding", "identity", true),
+            ("content-encoding", "gzip", false),
+            ("content-encoding", "identity, br", false),
+            ("transfer-encoding", "chunked", true),
+            ("transfer-encoding", "gzip, chunked", false),
+        ] {
+            let h = HeaderMap::from_iter([(k.parse().unwrap(), v.parse().unwrap())]);
+            assert_eq!(is_readable(&h), ok, "{k}: {v}");
+        }
     }
 
     #[tokio::test]
