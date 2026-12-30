@@ -73,7 +73,7 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
 - The certificate of the CA does not limit it to these names, and it is valid for 10 years. A zone that
   trusts it trusts whatever the gateway answers for. Put it only into the zone it is for.
 - The names are exact, in lower case, and have to be in `allow_domains` as well. They are not reachable
-  over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers` yet.
+  over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers`.
 - The real server's certificate is checked against `/etc/ssl/certs/ca-certificates.crt`, read at start
   and on reload. If it is not good, nothing is sent and the client gets 502 with the reason.
 - HTTP/1.1 only. Bodies are streamed both ways, whatever their size. WebSocket and other upgrades do not
@@ -86,12 +86,43 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
   `X-Method-Override`, `X-Original-URL` and `X-Rewrite-URL`, also with `_` for `-`.
 - The log has at most 20 lines a second for a tenant's requests (100 at once), and as many for refused
   ones. The next line says how many were left out, or one of its own when it has been quiet for a second.
-- The handler for git and the API of a forge is not wired in yet. Its rules are the key `forges`, in a
-  tenant of the file or in a project's `config.yml`; both are read and checked, and then refused, as
-  nothing would keep them. What a client sends it is in
-  [crates/forge-http/API.md](crates/forge-http/API.md).
+- The hosts in `forges` have a handler of their own: see [forges](#forges).
 - A handler is a Rust type in [crates/handler](crates/handler/src/lib.rs): a request in, a refusal or
   the request to send out.
+
+## Forges
+
+git and the API of GitHub, held to what the approved rules permit. The zone has no token: the gateway
+adds the one of the person to what it let through. In a project's `config.yml`, with `mode: managed`:
+
+```yaml
+allow_domains: [github.com, api.github.com]
+forges:
+  - host: github.com
+    log_hosts: [.blob.core.windows.net]      # where GitHub keeps the logs of jobs
+    permissions: { allow: [pr:read, pr:create, ci:read, issue:read] }
+    repos: [{ name: org/app, mode: read-write, push: ["me/*"], bases: [main] }]
+    boards: [{ name: orgs/org/projects/3, permissions: { allow: [project:read] } }]
+secrets:
+  github: { to: [github.com, api.github.com], as: forge, zone: sandbox }
+```
+
+- **What the rules do not name is refused**, and nothing of it is sent: other repositories, other calls of
+  the API, GraphQL of the client's own. The keys are described in
+  [crates/forge/src/rules.rs](crates/forge/src/rules.rs).
+- In the zone git works as usual, also with addresses like `git@github.com:org/app.git`. A refused push says
+  why, in git's own words. The command `sekimore github` from the bundle does the rest; other clients find
+  the calls in [crates/forge-http/API.md](crates/forge-http/API.md).
+- Both hosts are judged or both are closed. If the ceiling or `trusted.remove` cuts one, the other goes too.
+- The file `services.json` of the bundle names the first forge only.
+- With `mode: standalone` a tenant can have `forges` as well, but there are no secrets there, so every
+  request to the forge is refused.
+- **Memory.** What the handlers hold and work on has a limit for all zones together: 35 % of the machine's
+  memory, at least 256 MiB and at most 1 GiB. `forge_memory_mib` in `gateway.yml` sets another one between
+  these, from the next start. One zone gets half of it at most, and each has a part that others cannot
+  take. A call that finds no room gets `busy` and can be sent again; one that can never fit gets
+  `too_large`.
+- Not tested with the real GitHub yet, only with a small server that plays it.
 
 ## The bundle for a zone's container
 
@@ -105,7 +136,8 @@ GET /v1/tenants/sandbox/bundle          # also with mode: standalone
 {"format": 1, "name": "sandbox", "instance": "5f0c...", "folder": "/opt/sekimore/gateway",
  "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "..."},
            {"path": "gitconfig", "mode": "0444", "content_base64": "..."},
-           {"path": "sekimore", "mode": "0555", "content_base64": "..."}],
+           {"path": "sekimore", "mode": "0555", "content_base64": "..."},
+           {"path": "services.json", "mode": "0444", "content_base64": "..."}],
  "env": []}
 ```
 
@@ -408,7 +440,7 @@ secrets:
   only to what the handler of that forge sends for a permitted operation. The line a person approves says so. It goes to the git and API hosts in
   `forges`, never to `log_hosts` or a name below them, and redirects are not followed. The hosts of GitHub
   are refused in any other way. Another forge that is not in `forges` is not recognized: do not put a
-  token for one here. (`forges` is refused in this version until its handler is wired in.)
+  token for one here.
 - What the zone sends as `Authorization`, or in the header the secret goes into, is dropped. So are `Range` and
   `Accept-Encoding`.
 - **The response is searched for the value**, headers as well: as it is, as in URLs and JSON, and in base64.
