@@ -27,6 +27,8 @@
 //!     allow_domains: [pypi.org, .pythonhosted.org]
 //!     allow_tcp: ["git.example:22"]  # TCP to these names at the addresses this tenant's DNS
 //!                                  # gave for them; only port 22 in this version
+//!     allow_private:               # optional: hosts at a private address, as in config.yml
+//!       - { host: git.corp.example, range: 10.20.0.0/16 }
 //!     domain_handlers:             # optional: TLS to these is terminated, each request judged
 //!       api.example: { handler: read-only }   # or forward; also has to be in allow_domains
 //!     git_signing: "SHA256:..."    # optional: git there can sign with this key of a person's agent
@@ -45,7 +47,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sekimore_gw_approval::Key;
-use sekimore_gw_core::{AllowList, HandlerKind, RuleSet, normalize_host, parse_cidr};
+use sekimore_gw_core::{
+    AllowList, HandlerKind, Layer, PrivateHost, RuleSet, normalize_host, parse_cidr,
+};
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
 use sekimore_gw_signing::Fingerprint;
 use serde::Deserialize;
@@ -165,6 +169,8 @@ pub struct Tenant {
     /// address for that name". Separate from `allow_domains`: the name is answered, but TLS and
     /// HTTP to it are not allowed unless it is in `allow_domains` as well.
     pub allow_tcp: Vec<(String, u16)>,
+    /// Hosts at a private address, each with the range it is in
+    pub allow_private: Vec<PrivateHost>,
     /// Names whose requests are judged. Each is in `allow_domains` too.
     pub domain_handlers: BTreeMap<String, HandlerKind>,
     /// The key git in the zone can sign with, through the agent of the person
@@ -195,7 +201,13 @@ impl Tenant {
     pub fn rule_set(&self) -> RuleSet {
         // checked when the file was read
         let allow = AllowList::parse(&self.allow_domains).unwrap_or_default();
-        RuleSet::flat(allow, self.allow_tcp.clone())
+        let base = Layer {
+            add: allow,
+            add_tcp: self.allow_tcp.clone(),
+            add_private: self.allow_private.clone(),
+            ..Layer::default()
+        };
+        RuleSet::new(vec![base], AllowList::default())
     }
 }
 
@@ -231,6 +243,7 @@ impl NewTenant {
             peer: self.peer,
             allow_domains: Vec::new(),
             allow_tcp: Vec::new(),
+            allow_private: Vec::new(),
             domain_handlers: RawHandlers::default(),
             git_signing: None,
             forges: Vec::new(),
@@ -315,6 +328,8 @@ struct RawTenant {
     allow_domains: Vec<String>,
     #[serde(default)]
     allow_tcp: Vec<String>,
+    #[serde(default)]
+    allow_private: Vec<rules::PrivateDoc>,
     #[serde(default)]
     domain_handlers: RawHandlers,
     #[serde(default)]
@@ -565,10 +580,18 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
     }
     let allow = AllowList::parse(&r.allow_domains).map_err(|x| e(format!("allow_domains: {x}")))?;
     let allow_tcp = parse_tcp(&r.allow_tcp, "allow_tcp").map_err(|x| e(x.0))?;
-    let domain_handlers = handlers(r.domain_handlers, &allow).map_err(|x| e(x.0))?;
+    let allow_private =
+        rules::private_hosts(&r.allow_private, "allow_private").map_err(|x| e(x.0))?;
+    let open = Layer {
+        add: allow,
+        add_private: allow_private.clone(),
+        ..Layer::default()
+    };
+    let opens = |h: &str| rules::opens_web(&open, h);
+    let domain_handlers = handlers(r.domain_handlers, opens).map_err(|x| e(x.0))?;
     let git_signing = r.git_signing.as_deref().map(Fingerprint::parse).transpose();
     let git_signing = git_signing.map_err(|x| e(format!("git_signing: {x}")))?;
-    let forges = forges::read(&r.forges, |h| allow.allows_normalized(h)).map_err(|x| e(x.0))?;
+    let forges = forges::read(&r.forges, opens).map_err(|x| e(x.0))?;
     let both = forges.iter().flat_map(|f| [&f.host, &f.api]);
     if let Some(h) = both.into_iter().find(|h| domain_handlers.contains_key(*h)) {
         return Err(e(format!("{h} is in domain_handlers and in forges")));
@@ -582,6 +605,7 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
         peer_address,
         allow_domains: r.allow_domains,
         allow_tcp,
+        allow_private,
         domain_handlers,
         git_signing,
         forges,
@@ -591,7 +615,7 @@ fn tenant(r: RawTenant) -> Result<Tenant, ConfigError> {
 
 fn handlers(
     raw: RawHandlers,
-    allow: &AllowList,
+    opens: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, HandlerKind>, ConfigError> {
     let e = |m: String| Err(ConfigError(format!("domain_handlers: {m}")));
     let mut out = BTreeMap::new();
@@ -599,7 +623,7 @@ fn handlers(
         if normalize_host(&name).as_ref() != Some(&name) {
             return e(format!("{name:?} is not a lower-case host name"));
         }
-        if !allow.allows_normalized(&name) {
+        if !opens(&name) {
             return e(format!("{name:?} is not in allow_domains"));
         }
         let Some(kind) = HandlerKind::parse(&h.handler) else {

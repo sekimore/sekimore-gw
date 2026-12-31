@@ -431,6 +431,12 @@ async fn row(t: &TenantState) -> Value {
         TenantState::Failed(c, _, _) => (c.allow_domains.len(), c.allow_tcp.len()),
         _ => in_force.as_ref().map_or((0, 0), |r| r.set.counts()),
     };
+    let private: Vec<String> = match t {
+        TenantState::Failed(c, _, _) => c.allow_private.iter().map(ToString::to_string).collect(),
+        _ => in_force.as_ref().map_or_else(Vec::new, |r| {
+            r.set.private().iter().map(ToString::to_string).collect()
+        }),
+    };
     let handlers = match t {
         TenantState::Failed(c, _, _) => Some(&c.domain_handlers),
         _ => in_force.as_ref().map(|r| &r.handlers),
@@ -477,6 +483,7 @@ async fn row(t: &TenantState) -> Value {
         "applied": applied,
         "allow_domains": names,
         "allow_tcp": tcp,
+        "allow_private": private,
         "domain_handlers": handlers,
         "secrets": secrets,
         "git_signing": git_signing.map(|k| k.to_string()),

@@ -4,7 +4,11 @@
 //! last and wins. All of it is judged per name, not per entry: with `.example.com` allowed and
 //! `x.example.com` removed or denied, `x.example.com` is refused and the rest still passes.
 
+use std::net::Ipv4Addr;
+
+use crate::addr::{AddressFilter, Standing, covers};
 use crate::domain::AllowList;
+use crate::private::PrivateHost;
 
 /// One layer. The base is a layer that only adds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,6 +18,7 @@ pub struct Layer {
     pub remove_tcp: Vec<(String, u16)>,
     pub add: AllowList,
     pub add_tcp: Vec<(String, u16)>,
+    pub add_private: Vec<PrivateHost>,
 }
 
 /// The rules in effect. The default allows nothing.
@@ -24,12 +29,25 @@ pub struct RuleSet {
     deny: AllowList,
     /// `(name, port)` pairs in effect, worked out once
     tcp: Vec<(String, u16)>,
+    /// The hosts at private addresses in effect, worked out once
+    private: Vec<PrivateHost>,
 }
 
 impl RuleSet {
     pub fn new(layers: Vec<Layer>, deny: AllowList) -> RuleSet {
         let mut tcp: Vec<(String, u16)> = Vec::new();
+        let mut private: Vec<PrivateHost> = Vec::new();
         for l in &layers {
+            for (h, port) in &l.remove_tcp {
+                let of_host = private.iter_mut().filter(|e| e.host() == h);
+                of_host.for_each(|e| e.drop_port(*port));
+            }
+            private.retain(|e| !e.ports().is_empty() && !l.remove.allows_normalized(e.host()));
+            for e in &l.add_private {
+                if !private.contains(e) {
+                    private.push(e.clone());
+                }
+            }
             tcp.retain(|(h, p)| {
                 !l.remove.allows_normalized(h) && !l.remove_tcp.contains(&(h.clone(), *p))
             });
@@ -40,7 +58,23 @@ impl RuleSet {
             }
         }
         tcp.retain(|(h, _)| !deny.allows_normalized(h));
-        RuleSet { layers, deny, tcp }
+        private.retain(|e| !deny.allows_normalized(e.host()));
+        RuleSet {
+            layers,
+            deny,
+            tcp,
+            private,
+        }
+    }
+
+    /// The same with no host at a private address.
+    #[must_use]
+    pub fn without_private(mut self) -> RuleSet {
+        self.private.clear();
+        for l in &mut self.layers {
+            l.add_private.clear();
+        }
+        self
     }
 
     /// One flat list, as a standalone tenant's section of the configuration file has it.
@@ -53,8 +87,14 @@ impl RuleSet {
         RuleSet::new(vec![base], AllowList::default())
     }
 
-    /// TLS and HTTP to `name`, which must be normalized (`normalize_host`).
+    /// TLS or HTTP to `name`, which must be normalized (`normalize_host`). At which addresses:
+    /// `may_reach`.
     pub fn allows_name(&self, name: &str) -> bool {
+        self.allows_public_name(name) || self.private_of(name).any(PrivateHost::is_web)
+    }
+
+    /// The same, by `allow_domains`: at public addresses.
+    pub fn allows_public_name(&self, name: &str) -> bool {
         !self.deny.allows_normalized(name)
             && self.layers.iter().fold(false, |ok, l| {
                 (ok && !l.remove.allows_normalized(name)) || l.add.allows_normalized(name)
@@ -64,7 +104,7 @@ impl RuleSet {
     /// The entry that allows `name` (normalized) for DNS: the narrowest of the last layer that
     /// adds it, or a `host:port`.
     pub fn rule_for(&self, name: &str) -> Option<String> {
-        if self.allows_name(name) {
+        if self.allows_public_name(name) {
             let of = |l: &Layer| {
                 let all = l.add.patterns().iter().filter(|p| p.matches(name));
                 all.max_by_key(|p| p.base().len()).map(|p| p.to_string())
@@ -73,25 +113,103 @@ impl RuleSet {
         }
         let tcp = self.tcp.iter().find(|(h, _)| h == name);
         tcp.map(|(h, p)| format!("{h}:{p}"))
+            .or_else(|| self.private_of(name).next().map(ToString::to_string))
     }
 
-    /// The `(name, port)` pairs in effect.
+    /// The `(name, port)` pairs in effect, without those at private addresses.
     pub fn tcp(&self) -> &[(String, u16)] {
         &self.tcp
     }
 
     pub fn allows_tcp(&self, name: &str, port: u16) -> bool {
+        self.allows_public_tcp(name, port)
+            || self.private_of(name).any(|e| e.ports().contains(&port))
+    }
+
+    /// The same, by `allow_tcp`: at public addresses.
+    pub fn allows_public_tcp(&self, name: &str, port: u16) -> bool {
         self.tcp.iter().any(|(h, p)| h == name && *p == port)
+    }
+
+    /// Whether anything at `port` of `name` is allowed. At which addresses: `may_reach`.
+    pub fn allows(&self, name: &str, port: u16) -> bool {
+        self.allows_public(name, port) || self.private_of(name).any(|e| e.ports().contains(&port))
+    }
+
+    fn allows_public(&self, name: &str, port: u16) -> bool {
+        match port {
+            80 | 443 => self.allows_public_name(name),
+            _ => self.allows_public_tcp(name, port),
+        }
+    }
+
+    fn private_of(&self, name: &str) -> impl Iterator<Item = &PrivateHost> {
+        self.private.iter().filter(move |e| e.host() == name)
+    }
+
+    /// The hosts at private addresses in effect.
+    pub fn private(&self) -> &[PrivateHost] {
+        &self.private
+    }
+
+    /// Whether `name` has an entry for a private range.
+    pub fn names_private(&self, name: &str) -> bool {
+        self.private_of(name).next().is_some()
+    }
+
+    /// Whether all of `range` is open for `name` at `port`, by one entry.
+    pub fn opens_range(&self, name: &str, port: u16, range: (Ipv4Addr, u8)) -> bool {
+        self.private_of(name)
+            .any(|e| e.ports().contains(&port) && covers(e.range(), range))
+    }
+
+    /// Whether `ip` is an address `name` may be reached at, or answered with (`port` None). That
+    /// the name itself is allowed there is asked before (`allows`, `resolves`), as a handler also
+    /// goes to hosts that its own rule names.
+    pub fn may_reach(
+        &self,
+        filter: &AddressFilter,
+        name: &str,
+        port: Option<u16>,
+        ip: Ipv4Addr,
+    ) -> bool {
+        match filter.standing(ip) {
+            Standing::Never => false,
+            // a name with a private range alone is not open anywhere else
+            Standing::Public => match port {
+                Some(p) => self.allows_public(name, p) || !self.names_private(name),
+                None => {
+                    let tcp = self.tcp.iter().any(|(h, _)| h == name);
+                    tcp || self.allows_public_name(name) || !self.names_private(name)
+                }
+            },
+            Standing::Private => self
+                .private_of(name)
+                .any(|e| e.has(ip) && port.is_none_or(|p| e.ports().contains(&p))),
+        }
+    }
+
+    /// Before the name is known: whether a zone may connect to `ip` at `port` for any name.
+    pub fn any_reaches(&self, filter: &AddressFilter, port: u16, ip: Ipv4Addr) -> bool {
+        match filter.standing(ip) {
+            Standing::Never => false,
+            Standing::Public => true,
+            Standing::Private => self
+                .private
+                .iter()
+                .any(|e| e.has(ip) && e.ports().contains(&port)),
+        }
     }
 
     /// Whether the tenant's DNS answers for `name`.
     pub fn resolves(&self, name: &str) -> bool {
-        self.allows_name(name) || self.is_tcp_name(name)
+        self.allows_name(name) || self.is_tcp_name(name) || self.names_private(name)
     }
 
     /// Whether `name` is judged by the address the tenant's DNS gave for it.
     pub fn is_tcp_name(&self, name: &str) -> bool {
         self.tcp.iter().any(|(h, _)| h == name)
+            || self.private_of(name).any(|e| e.ports().contains(&22))
     }
 
     /// How many `allow_domains` entries and `(name, port)` pairs there are, for display.
@@ -121,6 +239,85 @@ mod tests {
         let r = RuleSet::default();
         assert!(!r.allows_name("a.example") && !r.resolves("a.example"));
         assert!(!r.allows_tcp("a.example", 22));
+    }
+
+    fn private(h: &str, range: &str, ports: &[u16]) -> PrivateHost {
+        PrivateHost::new(h, range, Some(ports)).unwrap()
+    }
+
+    #[test]
+    fn a_private_address_needs_its_name_its_range_and_its_port() {
+        let base = Layer {
+            add: l(&["pypi.org", "both.example"]),
+            add_tcp: tcp("ssh.example"),
+            add_private: vec![
+                private("git.example", "10.20.0.0/16", &[80, 443]),
+                private("git.example", "10.30.0.0/24", &[443]),
+                private("both.example", "10.20.0.0/16", &[443]),
+                private("ssh.example", "10.20.0.0/16", &[22]),
+            ],
+            ..Layer::default()
+        };
+        let r = RuleSet::new(vec![base], AllowList::default());
+        let f = AddressFilter::with_extra(&[], &[(Ipv4Addr::new(10, 20, 9, 0), 24)]);
+        for (name, port, ip, want) in [
+            ("git.example", 443, "10.20.1.1", true),
+            ("git.example", 80, "10.20.1.1", true),
+            ("git.example", 22, "10.20.1.1", false),
+            ("git.example", 443, "10.30.0.1", true),
+            ("git.example", 80, "10.30.0.1", false),
+            ("git.example", 443, "10.21.0.1", false),
+            // the name is open nowhere else
+            ("git.example", 443, "198.51.100.1", false),
+            // an allowed name alone opens no private address
+            ("pypi.org", 443, "10.20.1.1", false),
+            ("pypi.org", 443, "198.51.100.1", true),
+            ("both.example", 443, "10.20.1.1", true),
+            ("both.example", 443, "198.51.100.1", true),
+            ("both.example", 80, "10.20.1.1", false),
+            ("both.example", 80, "198.51.100.1", true),
+            ("ssh.example", 22, "10.20.1.1", true),
+            ("ssh.example", 22, "198.51.100.1", true),
+            ("ssh.example", 443, "10.20.1.1", false),
+            // the gateway's own network, inside the range
+            ("git.example", 443, "10.20.9.1", false),
+            ("git.example", 443, "127.0.0.1", false),
+        ] {
+            let ip: Ipv4Addr = ip.parse().unwrap();
+            let got = r.allows(name, port) && r.may_reach(&f, name, Some(port), ip);
+            assert_eq!(got, want, "{name}:{port} at {ip}");
+        }
+        let any = |port, ip: &str| r.any_reaches(&f, port, ip.parse().unwrap());
+        assert!(any(443, "10.20.1.1") && any(22, "10.20.1.1") && any(443, "198.51.100.1"));
+        assert!(!any(80, "10.30.0.1") && !any(443, "10.40.0.1") && !any(443, "10.20.9.1"));
+        assert_eq!(
+            r.rule_for("git.example").as_deref(),
+            Some("git.example in 10.20.0.0/16")
+        );
+        assert_eq!(r.rule_for("both.example").as_deref(), Some("both.example"));
+    }
+
+    #[test]
+    fn a_private_host_is_removed_and_denied_like_a_name() {
+        let base = Layer {
+            add_private: vec![private("git.example", "10.20.0.0/16", &[22, 443])],
+            ..Layer::default()
+        };
+        let less = |remove, remove_tcp| Layer {
+            remove,
+            remove_tcp,
+            ..Layer::default()
+        };
+        let set = |l: Layer, deny| RuleSet::new(vec![base.clone(), l], deny);
+        let none = AllowList::default;
+        assert!(set(less(none(), vec![]), none()).allows_name("git.example"));
+        let r = set(less(l(&[".git.example"]), vec![]), none());
+        assert!(!r.resolves("git.example") && r.private().is_empty());
+        let r = set(less(none(), tcp("git.example")), none());
+        assert!(!r.allows_tcp("git.example", 22) && r.allows("git.example", 443));
+        assert!(!set(Layer::default(), l(&["git.example"])).resolves("git.example"));
+        let r = set(Layer::default(), none()).without_private();
+        assert!(!r.resolves("git.example"));
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub fn precheck(orig: SocketAddrV4, r: &Rules<'_>) -> Result<Kind, String> {
     if *orig.ip() == r.own {
         return Err("to the gateway itself".into());
     }
-    if r.filter.is_denied(*orig.ip()) {
+    if !r.allow.any_reaches(r.filter, orig.port(), *orig.ip()) {
         return Err(format!("to a refused address {}", orig.ip()));
     }
     kind(orig.port()).ok_or_else(|| format!("port {} is not allowed", orig.port()))
@@ -66,8 +66,11 @@ pub fn by_name(peek: Peek, orig: SocketAddrV4, r: &Rules<'_>) -> Verdict {
                 "not a host name: {:?}",
                 raw.escape_debug().to_string()
             )),
-            Some(n) if !r.allow.allows_name(&n) => {
-                Verdict::Deny(format!("{n} is not in allow_domains"))
+            Some(n) if !r.allow.allows(&n, orig.port()) => {
+                Verdict::Deny(match r.allow.names_private(&n) {
+                    true => format!("{n} is not allowed at port {}", orig.port()),
+                    false => format!("{n} is not in allow_domains"),
+                })
             }
             Some(n) => Verdict::Connect {
                 name: n,
@@ -83,7 +86,10 @@ pub fn by_name(peek: Peek, orig: SocketAddrV4, r: &Rules<'_>) -> Verdict {
 /// address.
 pub fn named_tcp(orig: SocketAddrV4, given: &[String], r: &Rules<'_>) -> Verdict {
     let port = orig.port();
-    match given.iter().find(|n| r.allow.allows_tcp(n, port)) {
+    let may = |n: &&String| {
+        r.allow.allows_tcp(n, port) && r.allow.may_reach(r.filter, n, Some(port), *orig.ip())
+    };
+    match given.iter().find(may) {
         Some(n) => Verdict::Connect {
             name: n.clone(),
             port,
@@ -95,17 +101,13 @@ pub fn named_tcp(orig: SocketAddrV4, given: &[String], r: &Rules<'_>) -> Verdict
     }
 }
 
-/// Which resolved address to connect to.
+/// Which resolved address to connect to, of those `may` says yes to (`RuleSet::may_reach`).
 pub fn pick(
     resolved: &[Ipv4Addr],
     prefer: Option<Ipv4Addr>,
-    filter: &AddressFilter,
+    may: impl Fn(Ipv4Addr) -> bool,
 ) -> Option<Ipv4Addr> {
-    let ok: Vec<Ipv4Addr> = resolved
-        .iter()
-        .copied()
-        .filter(|ip| !filter.is_denied(*ip))
-        .collect();
+    let ok: Vec<Ipv4Addr> = resolved.iter().copied().filter(|ip| may(*ip)).collect();
     match prefer {
         Some(p) if ok.contains(&p) => Some(p),
         _ => ok.first().copied(),
@@ -116,6 +118,7 @@ pub fn pick(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use sekimore_gw_core::{AllowList, Layer, PrivateHost, Standing};
 
     fn sa(s: &str) -> SocketAddrV4 {
         s.parse().unwrap()
@@ -191,22 +194,73 @@ mod tests {
             named_tcp(sa("198.51.100.30:2222"), &["git.example".into()], &r),
             Verdict::Deny(_)
         ));
+        let may = |ip| filter.standing(ip) == Standing::Public;
         assert_eq!(
-            pick(&[ip("10.0.0.1"), ip("198.51.100.1")], None, &filter),
+            pick(&[ip("10.0.0.1"), ip("198.51.100.1")], None, may),
             Some(ip("198.51.100.1"))
         );
         assert_eq!(
             pick(
                 &[ip("198.51.100.1"), ip("198.51.100.2")],
                 Some(ip("198.51.100.2")),
-                &filter
+                may
             ),
             Some(ip("198.51.100.2"))
         );
         assert_eq!(
-            pick(&[ip("198.51.100.1")], Some(ip("198.51.100.9")), &filter),
+            pick(&[ip("198.51.100.1")], Some(ip("198.51.100.9")), may),
             Some(ip("198.51.100.1"))
         );
-        assert_eq!(pick(&[ip("127.0.0.1")], None, &filter), None);
+        assert_eq!(pick(&[ip("127.0.0.1")], None, may), None);
+    }
+
+    #[test]
+    fn a_private_host_at_its_ports_in_its_range() {
+        let host = |h, ports| PrivateHost::new(h, "10.20.0.0/16", Some(ports)).unwrap();
+        let allow = RuleSet::new(
+            vec![Layer {
+                add: AllowList::parse(&["pypi.org"]).unwrap(),
+                add_private: vec![
+                    host("git.example", &[22, 443]),
+                    host("web.example", &[80, 443]),
+                ],
+                ..Layer::default()
+            }],
+            AllowList::default(),
+        );
+        let filter = AddressFilter::default();
+        let r = Rules {
+            own: "10.100.1.1".parse().unwrap(),
+            allow: &allow,
+            filter: &filter,
+        };
+        assert_eq!(precheck(sa("10.20.1.1:443"), &r), Ok(Kind::Tls));
+        assert_eq!(precheck(sa("10.20.1.1:22"), &r), Ok(Kind::NamedTcp));
+        for to in ["10.21.1.1:443", "10.20.1.1:8443", "127.0.0.1:443"] {
+            assert!(precheck(sa(to), &r).is_err(), "{to}");
+        }
+        let named = |name: &str, port| {
+            let to = SocketAddrV4::new("10.20.1.1".parse().unwrap(), port);
+            matches!(
+                by_name(Peek::Found(name.into()), to, &r),
+                Verdict::Connect { .. }
+            )
+        };
+        assert!(named("git.example", 443) && named("web.example", 80));
+        assert!(!named("git.example", 80) && !named("x.git.example", 443));
+        // an allowed name passes here; where it is connected to is asked once it is resolved
+        assert!(named("pypi.org", 443));
+        let may = |ip| allow.may_reach(&filter, "pypi.org", Some(443), ip);
+        assert_eq!(pick(&["10.20.1.1".parse().unwrap()], None, may), None);
+
+        let tcp = |to: &str, name: &str| {
+            matches!(
+                named_tcp(sa(to), &[name.into()], &r),
+                Verdict::Connect { .. }
+            )
+        };
+        assert!(tcp("10.20.1.1:22", "git.example"));
+        assert!(!tcp("10.20.1.1:22", "web.example") && !tcp("10.21.1.1:22", "git.example"));
+        assert!(!tcp("198.51.100.1:22", "git.example"));
     }
 }

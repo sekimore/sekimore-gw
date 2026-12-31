@@ -23,7 +23,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use sekimore_gw_core::{AllowList, normalize_host};
+use sekimore_gw_core::normalize_host;
 use sekimore_gw_forge::relay::Relay;
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
@@ -195,12 +195,12 @@ impl Binding {
 }
 
 impl Secrets {
-    /// What there is for one zone, in the order of the document. `allows`: the names the
-    /// document opens for that zone.
+    /// What there is for one zone, in the order of the document. `allows`: whether the
+    /// document opens HTTPS to a name for that zone.
     pub(crate) fn of_zone(
         &self,
         trusted: bool,
-        allows: &[&AllowList],
+        allows: impl Fn(&str) -> bool,
         forges: &[Arc<Relay>],
     ) -> Result<Vec<Binding>, ConfigError> {
         let mut out: Vec<Binding> = Vec::new();
@@ -227,7 +227,7 @@ impl Secrets {
                         "{host} belongs to a forge: its secret is for the git and API hosts in `forges` only"
                     ));
                 }
-                if !allows.iter().any(|a| a.allows_normalized(host)) {
+                if !allows(host) {
                     return err(format!("{host} is not allowed for that zone"));
                 }
                 if let Some(b) = out.iter().find(|b| b.host == *host) {

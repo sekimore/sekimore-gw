@@ -19,7 +19,7 @@ fn err<T>(m: String) -> Result<T, ConfigError> {
     Err(ConfigError(format!("forges: {m}")))
 }
 
-/// Checks all of them. `allows` is what `allow_domains` says of a name: a forge is only ever
+/// Checks all of them. `allows`: whether the rules open HTTPS to a name: a forge is only ever
 /// something more to say about a host that is allowed.
 pub fn read(
     docs: &[RelayDoc],
@@ -512,6 +512,7 @@ pub fn changes(old: &Zones, new: &Zones) -> (Vec<Change>, Vec<Change>) {
                     entry: entry.clone(),
                 },
                 effect,
+                weight: None,
                 forge: Some(Box::new(weighed(about, effect, false))),
             }
         };
@@ -600,6 +601,7 @@ fn permitted(
                     entry: entry.clone(),
                 },
                 effect,
+                weight: None,
                 forge: Some(Box::new(weighed(about.clone(), effect, grants))),
             }
         };

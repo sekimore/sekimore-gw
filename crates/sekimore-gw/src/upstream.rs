@@ -47,6 +47,7 @@ struct Under {
     name: String,
     handler: HandlerKind,
     host: String,
+    port: u16,
     relay: Arc<Relay>,
     secret: Option<Binding>,
 }
@@ -63,7 +64,8 @@ impl Under {
     }
 
     fn still(&self, ip: Option<Ipv4Addr>) -> bool {
-        self.rt.under(|r| self.holds(r)) && !ip.is_some_and(|ip| self.rt.is_denied(ip))
+        let may = |ip| self.rt.may_reach(&self.host, self.port, ip);
+        self.rt.under(|r| self.holds(r)) && ip.is_none_or(may)
     }
 }
 
@@ -195,6 +197,7 @@ impl Own {
                 name: self.name.clone(),
                 handler: self.handler,
                 host: o.host.clone(),
+                port: self.port,
                 relay,
                 secret: secret.cloned(),
             },
@@ -266,7 +269,7 @@ impl Own {
             |ip| !sent.under.still(Some(ip)),
             |to| {
                 sent.ip.store((*to.ip()).into(), Ordering::Relaxed);
-                sent.rec.connecting(to, &rule);
+                sent.rec.connecting(to, self.rt.is_private(*to.ip()), &rule);
             },
         );
         let (tcp, _) = reached.await.map_err(|e| Not {

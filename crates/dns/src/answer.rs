@@ -3,7 +3,7 @@
 
 use std::net::Ipv4Addr;
 
-use sekimore_gw_core::{AddressFilter, RuleSet, normalize_host};
+use sekimore_gw_core::{RuleSet, normalize_host};
 
 use crate::wire::{
     self, CLASS_IN, NOERROR, NOTIMP, NXDOMAIN, REFUSED, Request, SERVFAIL, TYPE_A, Upstream,
@@ -22,7 +22,8 @@ pub enum Plan {
     Resolve(Request, String),
 }
 
-/// The names answered are those of `allow_domains` and the hosts of `allow_tcp`.
+/// The names answered are those of `allow_domains` and the hosts of `allow_tcp` and
+/// `allow_private`.
 pub fn plan(query: &[u8], rules: &RuleSet) -> Plan {
     let Ok(req) = wire::parse(query) else {
         return Plan::Drop;
@@ -45,12 +46,12 @@ pub fn plan(query: &[u8], rules: &RuleSet) -> Plan {
 }
 
 /// The reply once the upstream answered, and the addresses given (to remember which names the
-/// tenant was told about). Addresses the filter refuses are dropped first; when none is left the
-/// name gets NXDOMAIN.
+/// tenant was told about). Those `may` says no to (`RuleSet::may_reach`) are dropped first; when
+/// none is left the name gets NXDOMAIN.
 pub fn finish(
     req: &Request,
     upstream: Option<Upstream>,
-    filter: &AddressFilter,
+    may: impl Fn(Ipv4Addr) -> bool,
 ) -> (Vec<u8>, Vec<Ipv4Addr>, &'static str) {
     match upstream {
         None | Some(Upstream::Failed(_)) => {
@@ -61,7 +62,7 @@ pub fn finish(
             let had = !all.is_empty();
             let kept: Vec<(Ipv4Addr, u32)> = all
                 .into_iter()
-                .filter(|(ip, _)| !filter.is_denied(*ip))
+                .filter(|(ip, _)| may(*ip))
                 .map(|(ip, ttl)| (ip, ttl.clamp(1, MAX_TTL)))
                 .collect();
             if kept.is_empty() && had {
@@ -82,7 +83,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use crate::wire::tests::q;
-    use sekimore_gw_core::AllowList;
+    use sekimore_gw_core::{AddressFilter, AllowList, Layer, PrivateHost};
 
     fn allow() -> RuleSet {
         let l = AllowList::parse(&["pypi.org", "*.example.com"]).unwrap();
@@ -167,7 +168,8 @@ mod tests {
         let Plan::Resolve(req, _) = plan(&q(&[b"pypi", b"org"], 1), &allow()) else {
             panic!()
         };
-        let f = AddressFilter::default();
+        let (f, rules) = (AddressFilter::default(), allow());
+        let f = |ip| rules.may_reach(&f, "pypi.org", None, ip);
         let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
         let (b, ips, _) = finish(
             &req,
@@ -175,7 +177,7 @@ mod tests {
                 (ip("10.0.0.5"), 60),
                 (ip("198.51.100.10"), 9999),
             ])),
-            &f,
+            f,
         );
         assert_eq!(rcode(&b), NOERROR);
         assert_eq!(ips, [ip("198.51.100.10")]);
@@ -184,18 +186,53 @@ mod tests {
         let (b, ips, why) = finish(
             &req,
             Some(Upstream::Addresses(vec![(ip("169.254.169.254"), 60)])),
-            &f,
+            f,
         );
         assert_eq!(
             (rcode(&b), ips.len(), why),
             (NXDOMAIN, 0, "points at a refused address")
         );
-        let (b, _, _) = finish(&req, Some(Upstream::Addresses(vec![])), &f);
+        let (b, _, _) = finish(&req, Some(Upstream::Addresses(vec![])), f);
         assert_eq!(rcode(&b), NOERROR);
         assert_eq!(
-            rcode(&finish(&req, Some(Upstream::NxDomain), &f).0),
+            rcode(&finish(&req, Some(Upstream::NxDomain), f).0),
             NXDOMAIN
         );
-        assert_eq!(rcode(&finish(&req, None, &f).0), SERVFAIL);
+        assert_eq!(rcode(&finish(&req, None, f).0), SERVFAIL);
+    }
+
+    #[test]
+    fn of_a_private_host_only_what_is_in_its_range() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let rules = RuleSet::new(
+            vec![Layer {
+                add_private: vec![PrivateHost::new("git.example", "10.20.0.0/16", None).unwrap()],
+                ..Layer::default()
+            }],
+            AllowList::default(),
+        );
+        let Plan::Resolve(req, name) = plan(&q(&[b"git", b"example"], 1), &rules) else {
+            panic!()
+        };
+        let f = AddressFilter::default();
+        let ask = |all: &[&str]| {
+            let all = all.iter().map(|a| (ip(a), 60)).collect();
+            let may = |ip| rules.may_reach(&f, &name, None, ip);
+            let (b, ips, _) = finish(&req, Some(Upstream::Addresses(all)), may);
+            (rcode(&b), ips)
+        };
+        assert_eq!(ask(&["10.20.1.1"]), (NOERROR, vec![ip("10.20.1.1")]));
+        assert_eq!(
+            ask(&["10.21.1.1", "10.20.1.1", "198.51.100.1", "127.0.0.1"]),
+            (NOERROR, vec![ip("10.20.1.1")])
+        );
+        for a in ["10.21.1.1", "198.51.100.1", "127.0.0.1"] {
+            assert_eq!(ask(&[a]), (NXDOMAIN, vec![]), "{a}");
+        }
+        // a name below it is another name
+        assert!(matches!(
+            plan(&q(&[b"x", b"git", b"example"], 1), &rules),
+            Plan::Reply(_, NXDOMAIN, _)
+        ));
     }
 }

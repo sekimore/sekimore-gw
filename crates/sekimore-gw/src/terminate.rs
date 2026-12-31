@@ -329,6 +329,7 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                 to = Some(addr);
                 self.rec.connecting(
                     addr,
+                    self.rt.is_private(*addr.ip()),
                     &operation,
                     secret.as_ref().map(|(b, _)| b.name.as_str()),
                 );

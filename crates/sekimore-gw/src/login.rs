@@ -24,7 +24,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Uri};
-use sekimore_gw_core::normalize_host;
+use sekimore_gw_core::{Standing, normalize_host};
 use sekimore_gw_dns::wire::Upstream;
 use sekimore_gw_egress::judge;
 use sekimore_gw_handler::full;
@@ -197,7 +197,9 @@ impl Forge for Shared {
                 _ => Vec::new(),
             };
             let filter = self.filter.borrow().clone();
-            let Some(ip) = judge::pick(&addrs, None, &filter) else {
+            // of no zone, so no rule of one opens a private address for it
+            let may = |ip| filter.standing(ip) == Standing::Public;
+            let Some(ip) = judge::pick(&addrs, None, may) else {
                 return Err(format!(
                     "{host} does not resolve to an address that may be reached"
                 ));

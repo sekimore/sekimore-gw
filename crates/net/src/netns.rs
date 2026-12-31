@@ -294,12 +294,13 @@ fn ensure_parked() -> io::Result<()> {
     })
 }
 
-/// The IPv4 addresses of the host's own namespace (where the service runs).
-pub fn host_addresses() -> io::Result<Vec<std::net::Ipv4Addr>> {
+/// The IPv4 addresses of the host's own namespace (where the service runs), each with the prefix
+/// length of the network it is in.
+pub fn host_addresses() -> io::Result<Vec<(std::net::Ipv4Addr, u8)>> {
     Ok(parse_addresses(&ip(&["-j", "-4", "addr", "show"])?))
 }
 
-pub fn parse_addresses(json: &str) -> Vec<std::net::Ipv4Addr> {
+pub fn parse_addresses(json: &str) -> Vec<(std::net::Ipv4Addr, u8)> {
     let Ok(serde_json::Value::Array(items)) = serde_json::from_str(json) else {
         return Vec::new();
     };
@@ -307,7 +308,11 @@ pub fn parse_addresses(json: &str) -> Vec<std::net::Ipv4Addr> {
         .iter()
         .filter_map(|l| l.get("addr_info")?.as_array())
         .flatten()
-        .filter_map(|a| a.get("local")?.as_str()?.parse().ok())
+        .filter_map(|a| {
+            let ip = a.get("local")?.as_str()?.parse().ok()?;
+            let prefix = a.get("prefixlen").and_then(serde_json::Value::as_u64);
+            Some((ip, prefix.and_then(|p| u8::try_from(p).ok()).unwrap_or(32)))
+        })
         .collect()
 }
 
@@ -344,7 +349,8 @@ mod tests {
         let j = r#"[{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
             {"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24},
              {"family":"inet","local":"192.0.2.11","prefixlen":32}]},{"ifname":"x"}]"#;
-        let a: Vec<String> = parse_addresses(j).iter().map(|i| i.to_string()).collect();
-        assert_eq!(a, ["127.0.0.1", "192.0.2.10", "192.0.2.11"]);
+        let all = parse_addresses(j);
+        let a: Vec<String> = all.iter().map(|(i, p)| format!("{i}/{p}")).collect();
+        assert_eq!(a, ["127.0.0.1/8", "192.0.2.10/24", "192.0.2.11/32"]);
     }
 }

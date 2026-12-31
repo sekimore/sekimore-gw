@@ -122,9 +122,10 @@ impl Question {
         first.add(&self.rule, 1, 0, self.name.len() as u64, 0);
     }
 
-    pub fn answered(mut self, rcode: u16, answers: &[String], why: &str) {
+    /// `private`: one of the answers is opened by an entry of `allow_private`.
+    pub fn answered(mut self, rcode: u16, answers: &[String], private: bool, why: &str) {
         self.done = true;
-        self.push(Some(rcode), answers, why);
+        self.push(Some(rcode), answers, private, why);
     }
 
     /// It was for a connection, whose record says what became of it.
@@ -132,14 +133,20 @@ impl Question {
         self.done = true;
     }
 
-    fn push(&self, rcode: Option<u16>, answers: &[String], why: &str) {
+    fn push(&self, rcode: Option<u16>, answers: &[String], private: bool, why: &str) {
         let kind = if self.asked {
             Kind::Done
         } else {
             Kind::Refused
         };
         // allowed names are asked for by address only
-        let fields = || query(&self.name, 1, rcode, self.asked, answers, why);
+        let fields = || {
+            let mut v = query(&self.name, 1, rcode, self.asked, answers, why);
+            if private {
+                v["private"] = true.into();
+            }
+            v
+        };
         self.streams.dns.push(kind, "query", fields);
     }
 }
@@ -147,7 +154,7 @@ impl Question {
 impl Drop for Question {
     fn drop(&mut self) {
         if self.asked && !self.done {
-            self.push(None, &[], CUT_OFF);
+            self.push(None, &[], false, CUT_OFF);
         }
     }
 }
@@ -183,6 +190,13 @@ pub fn not_forwarded(t: &Tenant, name: &str, qtype: u16, rcode: u16, refused: bo
     }
 }
 
+fn put_to(m: &mut Map<String, Value>, to: SocketAddrV4, private: bool) {
+    m.insert("to".into(), to.to_string().into());
+    if private {
+        m.insert("private".into(), true.into());
+    }
+}
+
 const CUT_OFF: &str = "cut off: the tenant was stopped";
 
 /// One connection of a tenant. It is recorded whatever becomes of it: one that is dropped before
@@ -200,6 +214,8 @@ pub struct Conn {
     /// The one that allows it
     rule: String,
     to: Option<SocketAddrV4>,
+    /// `to` is a private address
+    private: bool,
     state: ConnState,
 }
 
@@ -223,6 +239,7 @@ impl Conn {
             name: Value::Null,
             rule: String::new(),
             to: None,
+            private: false,
             state: ConnState::Open,
         }
     }
@@ -287,7 +304,7 @@ impl Conn {
             m.insert("handler".into(), h.name().into());
         }
         if let Some(to) = self.to {
-            m.insert("to".into(), to.to_string().into());
+            put_to(&mut m, to, self.private);
         }
         m
     }
@@ -323,8 +340,9 @@ impl Conn {
     }
 
     /// Before the first packet to the destination.
-    pub fn connecting(&mut self, to: SocketAddrV4) {
+    pub fn connecting(&mut self, to: SocketAddrV4, private: bool) {
         self.to = Some(to);
+        self.private = private;
         self.streams.first.add(&self.rule, 0, 1, 0, 0);
     }
 
@@ -380,12 +398,18 @@ impl Requests {
     }
 
     /// Permitted. Before the first packet to the destination.
-    pub fn connecting(&self, to: SocketAddrV4, operation: &str, secret: Option<&str>) {
+    pub fn connecting(
+        &self,
+        to: SocketAddrV4,
+        private: bool,
+        operation: &str,
+        secret: Option<&str>,
+    ) {
         self.streams.first.add(&self.rule, 0, 1, 0, 0);
         self.streams.conn.push(Kind::Done, "request", || {
             let mut m = self.fields.clone();
             m.insert("operation".into(), text(operation).into());
-            m.insert("to".into(), to.to_string().into());
+            put_to(&mut m, to, private);
             if let Some(name) = secret {
                 m.insert("secret".into(), name.into());
             }
@@ -462,12 +486,12 @@ impl Sending {
     }
 
     /// Before the first packet.
-    pub fn connecting(&self, to: SocketAddrV4, rule: &str) {
+    pub fn connecting(&self, to: SocketAddrV4, private: bool, rule: &str) {
         self.left.store(true, Ordering::Relaxed);
         self.streams.first.add(rule, 0, 1, 0, 0);
         self.streams.conn.push(Kind::Done, "send", || {
             let mut m = self.fields.clone();
-            m.insert("to".into(), to.to_string().into());
+            put_to(&mut m, to, private);
             m.into()
         });
     }
