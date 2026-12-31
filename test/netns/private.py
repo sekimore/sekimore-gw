@@ -178,7 +178,7 @@ time.sleep(0.5)
 c("status", tenants()["a"]["allow_private"], ["corp.example in 10.20.0.0/16"])
 q, n = records("a/dns", "corp.example")[-1], records("a/conn", "corp.example")
 c("question", (q.get("private"), q["answers"]), (True, [IN]))
-c("connection", [(r["event"], r["to"], r.get("private")) for r in n][-2:], [("allow", IN + ":443", True), ("end", IN + ":443", True)])
+c("connection", [(r["event"], r.get("to"), r.get("private")) for r in n][-2:], [("allow", IN + ":443", True), ("end", IN + ":443", True)])
 c("a public one", [r for s in ("a/dns", "a/conn") for r in records(s, "allowed.example") if "private" in r], [])
 r = check(CORP, "{}")[1]
 c("check", r["changes"]["added"], [{"key": "allow_private", "entry": "corp.example in 10.20.0.0/16", "effect": "opens", "weight": "harm"}])
