@@ -21,7 +21,7 @@ use sekimore_gw_handler::{Answer, Auth, Body, BoxError, Refusal, SendError, Verd
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::room::{Held, busy};
+use crate::room::Held;
 use crate::stream::{IDLE, Push, kept, placed, timed};
 use crate::{
     Ask, GIT, Unread, beginning, collect, request, response, sign_in_again, status, status_of,
@@ -106,7 +106,12 @@ pub async fn judge(
         (Step::Refs, Service::ReceivePack) => {
             // while a forge says nothing, those that wait keep places a fetch could have
             let turn = timeout(PLACE, ask.turns.refs.acquire()).await;
-            let _turn = turn.map_err(|_| refuse(&busy()))?;
+            let _turn = turn.map_err(|_| {
+                waits(format!(
+                    "earlier pushes of this zone wait for {}, which has not answered with its branches",
+                    ask.relay.host
+                ))
+            })?;
             let room = &ask.turns.room;
             let mut held = room.take(START).await.map_err(|d| refuse(&d))?;
             let (a, _) = advertisement(ask, &git, &mut held).await?;
@@ -265,10 +270,19 @@ async fn push(ask: &Ask, git: &GitRequest, body: Body) -> Result<Response<Body>,
     one.await
 }
 
+/// It is not the gateway that has too much to do: this zone's own requests are before it.
+fn waits(why: String) -> Refusal {
+    refuse(&Denied {
+        kind: "busy",
+        message: format!("{why}. Nothing of this one was sent. Try it again later"),
+    })
+}
+
 async fn judged(ask: &Ask, git: &GitRequest, body: &mut Push) -> Result<Response<Body>, Refusal> {
     // those before it can take as long as they get on
     let turn = timeout(IDLE, ask.turns.pushes.acquire()).await;
-    let _turn = turn.map_err(|_| refuse(&busy()))?;
+    let _turn =
+        turn.map_err(|_| waits("other pushes of this zone are under way and take long".into()))?;
     let room = &ask.turns.room;
     let mut held = room.take(START).await.map_err(|d| refuse(&d))?;
     let (refs, base) = advertisement(ask, git, &mut held).await?;
