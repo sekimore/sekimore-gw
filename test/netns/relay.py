@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 
 from harness import *
+from web import SERVER
 
 D = tempfile.mkdtemp()
 os.chmod(D, 0o755)
@@ -89,7 +90,7 @@ FORGE = """forges:
   api: %s
   log_hosts: [.logs.example]
   permissions: {allow: [pr:read, pr:create, pr:merge, issue:read, issue:comment, ci:read, project:read]}
-  repos: [{name: org/app, mode: read-write, push: ['me/*'], bases: [main]}]
+  repos: [{name: org/app, mode: read-write, push: ['me/*'], bases: [main]}, {name: org/endless}]
   boards: [{name: orgs/org/projects/3}]
 """ % (GITS, API)
 
@@ -216,6 +217,54 @@ c("is told as that", p[0] != 0 and "signing in does not help" in p[2] or p, True
 c("applied again", apply("a", HOSTS + FORGE + SECRET)[0], 200)
 c("works again", curl("https://%s/repos/org/app/pulls" % API)[0], "200")
 c.done("a call the rules do not permit, other repositories, raw GraphQL, paths with dots, other methods and hosts, no TLS: refused, and the forge sees nothing of it; with one host cut by the ceiling the other is closed as well")
+
+# --- forge.open: two zones that begin all the fetches they can and read none of them
+c = Checks("forge.open")
+CLIENT = """
+import socket, ssl, sys, time
+tls = ssl._create_unverified_context()
+r = b"POST /org/endless.git/git-upload-pack HTTP/1.1\\r\\nHost: %s\\r\\nContent-Length: 4\\r\\n\\r\\n0000"
+all = []
+for i in range(500):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.settimeout(60)
+    s.connect((%r, 443))
+    s = tls.wrap_socket(s, server_hostname=%r)
+    s.sendall(r)
+    all.append(s)
+print("begun", flush=True)
+sys.stdin.readline()
+print([s.recv(12)[9:].decode() for s in all].count("200"), flush=True)
+""" % (GITS, SERVER, GITS)
+
+
+def memory():
+    """MiB of the service: now, and the most there was."""
+    s = dict(l.split(":", 1) for l in open("/proc/%d/status" % gw.pid))
+    return [int(s[k].split()[0]) >> 10 for k in ("VmRSS", "VmHWM")]
+
+
+create("b")
+c("applied for b", apply("b", HOSTS + FORGE + SECRET)[0], 200)
+before = memory()[0]
+for time_ in ("first", "again"):
+    both = [subprocess.Popen(["ip", "netns", "exec", "zone-" + z, "python3", "-c", CLIENT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for z in "ab"]
+    c("begun, " + time_, [p.stdout.readline() for p in both], ["begun\n"] * 2)
+    time.sleep(5)
+    if time_ == "first":
+        c("the API meanwhile", curl("https://%s/repos/org/app/pulls" % API)[0], "200")
+        p = zone("git", "clone", "-q", "https://%s/org/app.git" % GITS, D + "/more")
+        c("one more", p[0] != 0 and "64 fetches and pushes of this zone are open already" in p[2] or p, True)
+    time.sleep(20)
+    c("answered, " + time_, [p.communicate("\n")[0] for p in both], ["64\n"] * 2)
+now, most = memory()
+c("the most there was", most, lambda n: n < 512)
+end = time.time() + 30
+while (p := zone("git", "clone", "-q", "https://%s/org/app.git" % GITS, D + "/more"))[0] and time.time() < end:
+    time.sleep(1)
+c("when they are gone", p, (0, "", ""))
+c.done("two zones with 500 fetches each that they do not read, twice: 64 of each are carried out, a clone more is told so by git, the API answers meanwhile, and a clone works when they are gone; memory of the service %d MiB before, %d MiB at most, %d MiB after" % (before, most, now))
 
 # --- forge.token
 c = Checks("forge.token")

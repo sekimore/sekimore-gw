@@ -122,9 +122,10 @@ secrets:
   `forge_memory_mib` in `gateway.yml` sets another one between these, from the next start. One zone gets
   half of it at most, and each has a part that others cannot take. A call that finds no room gets `busy`
   and can be sent again; one that can never fit gets `too_large`.
-- **Clones are outside that limit**, as they are passed on and not kept: up to 512 at once in a zone, like
-  all connections. 510 that nobody reads took up to 370 MiB, measured in one zone. With two zones, and
-  35 % for the rest, 2 GiB for the gateway is enough and not much more than that.
+- **Clones are outside that limit**, as they are passed on and not kept. A zone can have 64 fetches and
+  pushes open at once. A further one waits up to 20 seconds and is then told to try again later. Two
+  zones with 500 connections each, 64 of them fetches that they do not read, took the service from 23 to
+  208 MiB.
 - Not tested with the real GitHub yet, only with a small server that plays it. This does it, with one
   sign-in, in two new private repositories. It needs Docker, and runs on your own machine, not in a
   container:
