@@ -30,6 +30,7 @@ use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::events::By;
 use crate::log::info;
 use crate::record::{Conn, Requests};
 use crate::secrets::Known;
@@ -90,7 +91,7 @@ struct Session<'a, F> {
 enum Stop {
     Refused(Refusal),
     /// Permitted, but the secret it needs is not there. Nothing was sent.
-    NoSecret(String),
+    NoSecret(String, By),
     /// Permitted, and nothing came of it
     Failed(String),
 }
@@ -181,12 +182,19 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                 self.rec.refuse(&r);
                 r
             }
-            Stop::NoSecret(why) => {
+            Stop::NoSecret(why, by) => {
                 self.log(false, &format!("fail reason={why:?}"));
                 self.rec.fail(&why);
-                Refusal::forbidden(format!(
-                    "{why}. Nothing was sent, and sending it again does not help until that is changed on the host"
-                ))
+                let end = match by {
+                    By::Host(_) => {
+                        ", and sending it again does not help until that is changed on the host"
+                    }
+                    By::Silence => {
+                        ". Try it again in a minute. If it stays so, the person has to look at the host"
+                    }
+                    By::Gateway => "",
+                };
+                Refusal::forbidden(format!("{why}. Nothing was sent{end}"))
             }
             Stop::Failed(why) => {
                 self.log(false, &format!("fail reason={why:?}"));
@@ -290,7 +298,9 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                 let value = self.rt.secret(&rules, &b.name).await;
                 Some((
                     b,
-                    value.map_err(|why| Stop::NoSecret(format!("secret {}: {why}", b.name)))?,
+                    value.map_err(|no| {
+                        Stop::NoSecret(format!("secret {}: {}", b.name, no.why), no.by)
+                    })?,
                 ))
             }
         };

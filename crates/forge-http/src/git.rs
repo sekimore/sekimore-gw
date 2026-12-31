@@ -24,7 +24,8 @@ use tokio::time::timeout;
 use crate::room::{Held, busy};
 use crate::stream::{IDLE, Push, kept, placed, timed};
 use crate::{
-    Ask, GIT, Unread, beginning, collect, no_credential, request, response, status, status_of,
+    Ask, GIT, Unread, beginning, collect, request, response, sign_in_again, status, status_of,
+    unsent,
 };
 
 const GIT_PROTOCOL: HeaderName = HeaderName::from_static("git-protocol");
@@ -51,14 +52,11 @@ fn refuse(d: &Denied) -> Refusal {
 }
 
 fn failed(ask: &Ask, e: &SendError) -> Refusal {
-    match e {
-        SendError::NoCredential(why) | SendError::NotInRules(why) => {
-            let mut r = Refusal::new(status_of(e), no_credential(&ask.relay, e));
-            r.why = why.as_str().into();
-            r
-        }
-        SendError::Failed(why) => Refusal::new(status_of(e), why.as_str()),
-    }
+    let why = e.to_string();
+    let says = unsent(&ask.relay, e).map_or_else(|| why.clone(), |(_, says)| says);
+    let mut r = Refusal::new(status_of(e), says);
+    r.why = why.into();
+    r
 }
 
 pub async fn judge(
@@ -185,13 +183,7 @@ fn good(ask: &Ask, r: Response<Body>) -> Result<Response<Body>, Refusal> {
     let (status, why) = match r.status().as_u16() {
         200 => return Ok(r),
         // not 401: git would ask the zone for a password
-        401 => (
-            StatusCode::FORBIDDEN,
-            format!(
-                "{host} does not accept the person's credential any more: the person has to sign in again. {}",
-                api::ASK
-            ),
-        ),
+        401 => (StatusCode::FORBIDDEN, sign_in_again(ask, host)),
         403 => (
             StatusCode::FORBIDDEN,
             format!("{host} does not let the person do this"),

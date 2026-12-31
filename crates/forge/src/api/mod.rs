@@ -546,9 +546,7 @@ impl Exchange {
         if r.status == 401 {
             return Err(Denied::new(
                 "upstream_sign_in",
-                format!(
-                    "the forge does not accept the person's credential any more: the person has to sign in again. {ASK}"
-                ),
+                "the forge does not accept the person's credential any more",
             ));
         }
         if (300..400).contains(&r.status) {

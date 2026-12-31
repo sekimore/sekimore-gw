@@ -7,7 +7,7 @@ with the certificate of the folder. It remembers what is made. Standard library 
 DIR has server.pem, server.key, bad.pem, bad.key and repos/org/app.git; every other Host than
 GIT_HOST is the API's. A fetch from org/endless never ends. Each request is a line of DIR/forge.log:
   {"host", "method", "path", "auth": whether Authorization was there, and of the API the "body"}
-A request of the API without it is answered with 401. A path that is not known: 404, and "unknown": true
+A request of the API without it is answered with 401. So is every one while there is a file DIR/revoked. A path that is not known: 404, and "unknown": true
 in the log. The replies are written from memory of GitHub's API, not recorded.
 
 To start with there are pull request 1 (from the branch "topic"), the issues 2 to 7, a board
@@ -17,6 +17,7 @@ half a reply, one with "html" with no JSON, one with "502" with that status; the
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -285,6 +286,10 @@ class Forge(Web):
         host = self.headers.get("Host", "").partition(":")[0]
         auth = "Authorization" in self.headers
         note = {"host": host, "method": self.command, "path": self.path, "auth": auth}
+        if os.path.exists(DIR + "/revoked") and host != LOG_HOST:
+            b"".join(self.pieces())
+            self.log(note)
+            return self.reply(401, {"message": "Bad credentials"})
         if host == GIT_HOST:
             self.log(note)
             if path.startswith("/org/endless"):

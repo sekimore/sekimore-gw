@@ -506,8 +506,11 @@ POST /v1/events/5f…/answer
 - **No value, no request**: when it is missing, nobody listens, or no good answer comes within 20 seconds,
   nothing is sent and the zone gets 403 with the reason. The first answer closes a question, also a
   wrong one; a late or second one gets 404.
-- `"hint": "…"` next to `"missing": true` is what the person can do (up to 200 printable ASCII characters).
-  The zone reads it with the 403.
+- `"hint": "…"` next to `"missing": true` is what the person can do, such as the command to sign in. The
+  zone reads it with the refusal, also in git and `sekimore github`: as one line, only printable ASCII,
+  cut to 200 characters.
+- When nobody listens or no good answer comes, the zone is told that the host does not answer, and not to
+  sign in. For a forge that is 503, in its API with the kind `no_answer`.
 - After `"missing": true` the gateway says so for 30 seconds before it asks again, or until `forget`.
 - A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`. Better take one of 24 or
   more: a zone that has a server repeat its guesses many times can measure when the last 8 characters

@@ -31,6 +31,7 @@ const ALIVE: Duration = Duration::from_secs(15);
 const WRITE_TIME: Duration = Duration::from_secs(10);
 /// Questions the host has not read yet. More are not asked: nobody waits for a slow reader.
 const UNREAD: usize = 256;
+const MAX_HINT: usize = 200;
 
 /// Whose secret is asked for, and why.
 #[derive(Debug, Clone)]
@@ -47,8 +48,7 @@ struct Open {
     stream: u64,
     tenant: String,
     name: String,
-    /// None: the host has no value
-    /// The value; or that there is none, and the hint
+    /// The value; or that the host gives none, and its hint
     answer: oneshot::Sender<Result<Secret, Option<String>>>,
 }
 
@@ -64,18 +64,51 @@ struct Inner {
 pub struct Events(Mutex<Inner>);
 
 /// There is no value.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct No {
     /// For the zone and the records
     pub why: String,
-    /// The host said so itself: it needs a person to change that
-    pub said: bool,
+    pub by: By,
+}
+
+/// Where it ended. What a person can do depends on this, and nobody has to read it out of `why`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum By {
+    /// The host said that it gives none, and what the person can do
+    Host(Option<String>),
+    /// No usable answer came from the host
+    Silence,
+    /// The host was not asked, or its answer came to nothing here
+    Gateway,
+}
+
+impl No {
+    fn silence(why: impl Into<String>) -> No {
+        No {
+            why: why.into(),
+            by: By::Silence,
+        }
+    }
 }
 
 impl From<String> for No {
     fn from(why: String) -> No {
-        No { why, said: false }
+        No {
+            why,
+            by: By::Gateway,
+        }
     }
+}
+
+/// A hint is read in a terminal and by programs in the zone: one line of printable ASCII, not long.
+/// None if nothing is left.
+fn one_line(hint: &str) -> Option<String> {
+    let words = hint.split(|c: char| c.is_whitespace() || c.is_control());
+    let words = words.map(|w| w.chars().filter(char::is_ascii_graphic).collect::<String>());
+    let words: Vec<String> = words.filter(|w| !w.is_empty()).collect();
+    let mut line = words.join(" ");
+    line.truncate(MAX_HINT);
+    Some(line).filter(|l| !l.is_empty())
 }
 
 /// Closes the question when nobody waits for its answer any more.
@@ -144,10 +177,10 @@ impl Events {
         let _asked = {
             let mut g = self.lock();
             let Some(l) = &g.listener else {
-                return Err(nobody.to_string().into());
+                return Err(No::silence(nobody));
             };
             if l.try_send(format!("{line}\n")).is_err() {
-                return Err("the host does not read what it is asked".to_string().into());
+                return Err(No::silence("the host does not read what it is asked"));
             }
             let open = Open {
                 stream: g.streams,
@@ -161,16 +194,18 @@ impl Events {
         match timeout(ANSWER_TIME, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(hint))) => Err(No {
-                why: match hint {
+                why: match &hint {
                     Some(h) => format!("not set on the host: {h}"),
                     None => "not set on the host".into(),
                 },
-                said: true,
+                by: By::Host(hint),
             }),
-            Ok(Err(_)) => Err("the host gave no usable answer".to_string().into()),
+            Ok(Err(_)) => Err(No::silence("the host gave no usable answer")),
             Err(_) => {
                 let secs = ANSWER_TIME.as_secs();
-                Err(format!("no answer from the host within {secs} seconds").into())
+                Err(No::silence(format!(
+                    "no answer from the host within {secs} seconds"
+                )))
             }
         }
     }
@@ -190,12 +225,7 @@ impl Events {
             return refuse(409, "the answer is for another tenant or name");
         }
         let value = match (a.value_base64, a.missing) {
-            (None, true) => match a.hint {
-                Some(h) if h.len() > 200 || !h.bytes().all(|b| matches!(b, b' '..=b'~')) => {
-                    return refuse(422, "hint: up to 200 printable ASCII characters");
-                }
-                hint => Err(hint),
-            },
+            (None, true) => Err(a.hint.as_deref().and_then(one_line)),
             (Some(b), false) => {
                 let Ok(v) = STANDARD.decode(b.as_bytes()) else {
                     return refuse(400, "value_base64: not base64");
@@ -363,7 +393,7 @@ mod tests {
             let waiting = ask(&ev);
             let e = asked(&mut l).await;
             assert_eq!(answer(&ev, &e["id"], body.clone()), code, "{body}");
-            assert!(waiting.await.unwrap().is_err());
+            assert_eq!(waiting.await.unwrap().unwrap_err().by, By::Silence);
             // closed by it: a good one does not come after
             assert_eq!(answer(&ev, &e["id"], good()), 404);
         }
@@ -378,13 +408,15 @@ mod tests {
             200
         );
         let no = waiting.await.unwrap().unwrap_err();
-        assert_eq!((no.why.as_str(), no.said), ("not set on the host", true));
+        assert_eq!(no.why, "not set on the host");
+        assert_eq!(no.by, By::Host(None));
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_an_answer_it_ends() {
         let ev = Arc::new(Events::default());
-        assert!(ev.ask(&q("npm")).await.unwrap_err().why.contains("nobody"));
+        let no = ev.ask(&q("npm")).await.unwrap_err();
+        assert!(no.why.contains("nobody") && no.by == By::Silence);
         let mut l = listener(&ev).await;
         let waiting = ask(&ev);
         let late = asked(&mut l).await;
@@ -415,6 +447,27 @@ mod tests {
         let e = asked(&mut new).await;
         assert_eq!(answer(&ev, &e["id"], good()), 200);
         assert!(waiting.await.unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_hint_is_one_line_of_plain_text() {
+        for (hint, line) in [
+            (
+                "on the host, run x login y",
+                Some("on the host, run x login y"),
+            ),
+            ("a\r\n\tb \u{85} c", Some("a b c")),
+            (
+                "\u{1b}[31mred\u{7}\u{0} \u{202e}back\u{2066}",
+                Some("[31mred back"),
+            ),
+            ("caf\u{e9} \u{65e5}\u{672c}", Some("caf")),
+            (" \u{202e}\n ", None),
+            ("", None),
+        ] {
+            assert_eq!(one_line(hint).as_deref(), line, "{hint:?}");
+        }
+        assert_eq!(one_line(&"ab ".repeat(1000)).unwrap().len(), MAX_HINT);
     }
 
     #[tokio::test(start_paused = true)]

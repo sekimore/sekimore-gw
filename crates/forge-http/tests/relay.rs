@@ -26,7 +26,7 @@ api: api.example
 log_hosts: [.logs.example]
 permissions: { allow: [pr:read, pr:create, pr:merge, issue:read, ci:read, project:read, repo:read] }
 repos:
-- { name: org/app, mode: read-write, push: ['me/*'], bases: [main], signing: required }
+- { name: org/app, mode: read-write, push: ['me/*'], bases: [main], signing: required, delete_merged_branch: true }
 - { name: org/docs }
 boards: [{ name: orgs/org/projects/3 }]
 ";
@@ -37,6 +37,10 @@ type Canned = Box<dyn Fn(&str, &Value) -> (u16, Vec<(&'static str, String)>, Str
 const NO_SECRET: u32 = 1;
 /// As a status: the rules have none for it.
 const NO_RULE: u32 = 3;
+/// As a status: the host says no, and what to do.
+const HINT: u32 = 4;
+/// As a status: the host does not answer.
+const NO_ANSWER: u32 = 5;
 /// As a status: the organization has not approved the app.
 const APP: u32 = 2;
 
@@ -61,7 +65,13 @@ impl Forge {
     async fn git(&self, r: Request<Body>) -> Result<Response<Body>, SendError> {
         let s = self.git_status.load(Ordering::Relaxed);
         if s == NO_SECRET {
-            return Err(SendError::NoCredential("nobody has signed in".into()));
+            return Err(no_secret(None));
+        }
+        if s == HINT {
+            return Err(no_secret(Some("on the host, run x login y")));
+        }
+        if s == NO_ANSWER {
+            return Err(SendError::NoAnswer("nobody listens".into()));
         }
         if s == NO_RULE {
             return Err(SendError::NotInRules("the rules have none".into()));
@@ -167,6 +177,13 @@ impl Forge {
 
 struct Up(Arc<Forge>);
 
+fn no_secret(hint: Option<&str>) -> SendError {
+    SendError::NoCredential {
+        why: "secret y: not set".into(),
+        hint: hint.map(str::to_string),
+    }
+}
+
 impl Upstream for Up {
     fn send(&self, r: Outgoing) -> Sending<'_> {
         Box::pin(async move {
@@ -199,7 +216,16 @@ impl Upstream for Up {
             }
             let (status, headers, text) = (self.0.api)(&target, &body);
             if text == "NO SECRET" {
-                return Err(SendError::NoCredential("nobody has signed in".into()));
+                return Err(no_secret(None));
+            }
+            if text == "HINT" {
+                return Err(no_secret(Some("on the host, run x login y")));
+            }
+            if text == "NO ANSWER" {
+                return Err(SendError::NoAnswer("nobody listens".into()));
+            }
+            if text == "NOT SENT" {
+                return Err(SendError::NotSent("no memory for it".into()));
             }
             if text == "NO RULE" {
                 return Err(SendError::NotInRules("the rules have none".into()));
@@ -215,6 +241,9 @@ impl Upstream for Up {
         })
     }
 
+    fn credential(&self, _: &str) -> Option<String> {
+        Some("y".into())
+    }
     fn mask(&self, _: &mut Vec<u8>) {}
 }
 
@@ -604,10 +633,18 @@ async fn what_the_forge_refuses_is_told_and_asks_for_no_password() {
     for (status, says) in [
         (NO_SECRET, "the person has to sign in to git.example first"),
         (
+            HINT,
+            "gives no credential for git.example. Tell the person what it says: on the host, run x login y\n",
+        ),
+        (
+            NO_ANSWER,
+            "does not answer when it is asked for the credential for git.example. This does not mean that nobody is signed in",
+        ),
+        (
             NO_RULE,
             "have no secret for git.example, so nothing was sent, and signing in does not help",
         ),
-        (401, "sign in again"),
+        (401, "sign in again: on the host, run sekimore-vm login y."),
         (403, "does not let"),
         (APP, "an owner of the organization has to approve it"),
         (404, "does not show"),
@@ -785,7 +822,7 @@ async fn calls_of_the_api() {
         rules["repos"][0],
         json!({
             "name": "org/app", "mode": "read-write", "push": ["me/*"], "tags": [], "bases": ["main"],
-            "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": false, "signed_tags": true,
+            "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": true, "signed_tags": true,
             "signing": "required",
             "permissions": ["ci:read", "issue:read", "pr:create", "pr:merge", "pr:read", "project:read", "repo:read"],
         })
@@ -1040,22 +1077,73 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
             200,
             "NO SECRET",
             "no_credential",
-            "the person has to sign in",
+            "sign in to git.example first, on the host",
+        ),
+        (
+            200,
+            "HINT",
+            "no_credential",
+            "what it says: on the host, run x login y",
+        ),
+        (200, "NO ANSWER", "no_answer", "does not answer"),
+        (
+            200,
+            "NOT SENT",
+            "failed",
+            "nothing was sent: no memory for it",
         ),
         (200, "NO RULE", "no_credential", "signing in does not help"),
-        (401, "{}", "upstream_sign_in", "the person has to sign in"),
+        (
+            401,
+            "{}",
+            "upstream_sign_in",
+            "sign in again: on the host, run sekimore-vm login y.",
+        ),
     ] {
         let w = World::new(move |_, _| (status, vec![], reply.into())).await;
         let (r, _) = w
             .call("api.example", "POST", "/repos/org/app/pulls", create)
             .await;
         let v: Value = serde_json::from_slice(r.body()).unwrap();
-        assert_eq!((r.status().as_u16(), &v["kind"]), (403, &json!(kind)));
+        let code = match kind {
+            "no_answer" => 503,
+            "failed" => 502,
+            _ => 403,
+        };
+        assert_eq!((r.status().as_u16(), &v["kind"]), (code, &json!(kind)));
         let text = v["message"].as_str().unwrap();
-        assert!(
-            text.contains(says) && text.contains("again does not help"),
-            "{text}"
-        );
+        assert!(text.contains(says), "{text}");
+        // a hint can be to send it again, and without an answer nobody knows
+        let never = !matches!(reply, "HINT" | "NO ANSWER" | "NOT SENT");
+        assert_eq!(text.contains("again does not help"), never, "{text}");
+    }
+    // the merge is made, and then there is no credential for what is left to do
+    for reply in ["NO ANSWER", "NO SECRET", "HINT", "NOT SENT", "LOST"] {
+        let w = World::new(move |what, _| {
+            let repo = json!({"full_name": "org/app", "default_branch": "main"});
+            let says = match what {
+                w if w.contains("/pulls/7/merge") => {
+                    json!({"sha": "a", "merged": true}).to_string()
+                }
+                w if w.contains("/pulls/7") => json!({
+                    "number": 7, "state": "open", "user": {"login": "me"},
+                    "head": {"ref": "me/x", "sha": "a".repeat(40), "repo": repo},
+                    "base": {"ref": "main", "repo": repo},
+                })
+                .to_string(),
+                _ => reply.into(),
+            };
+            (200, vec![], says)
+        })
+        .await;
+        let merge = "/repos/org/app/pulls/7/merge";
+        let (r, why) = w
+            .call("api.example", "PUT", merge, r#"{"delete_branch": true}"#)
+            .await;
+        let text = String::from_utf8_lossy(r.body()).to_string();
+        assert_eq!(why.as_deref(), Some("maybe_done"), "{reply}: {text}");
+        assert!(!text.contains("nothing was sent"), "{text}");
+        assert!(w.forge.log().iter().any(|l| l.contains("PUT")), "{reply}");
     }
     // nothing went out yet that changes anything
     let w = World::new(|_, _| (200, vec![], "LOST".into())).await;
