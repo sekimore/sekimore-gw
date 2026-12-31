@@ -16,6 +16,10 @@
 //! | `GET /v1/events` | a stream of what the gateway asks (`events`): one at a time, the last one opened |
 //! | `POST /v1/events/{id}/answer` | the answer to one |
 //! | `POST /v1/secrets/{name}/forget` | drops the value in memory: the next request asks for it |
+//! | `GET /v1/upstream-proxy` | the way out: straight, or the proxy and what is wrong with it |
+//! | `PUT /v1/upstream-proxy` | which it is, where the configuration leaves it to the API (`way`) |
+//! | `POST /v1/upstream-proxy/forget` | drops its password: the next connection asks for it |
+//! | `POST /v1/upstream-proxy/check` | connects to it now |
 //! | `POST /v1/logins` | a sign-in to a forge (`login`), told on this connection until it is done |
 //! | `GET /v1/records` | the streams of records there are |
 //! | `GET /v1/records/{source}/{stream}?after=N&limit=N` | a page of one |
@@ -45,6 +49,7 @@ use crate::manage::{self, Refused};
 use crate::record;
 use crate::serve::{State, TenantState};
 use crate::tenant::{InForce, Runtime};
+use crate::way::{self, Way};
 use crate::{API_MAX, API_MIN, VERSION};
 
 pub const ADMIN_GROUP: &str = "sekimore-gw-admin";
@@ -194,6 +199,7 @@ fn changes(r: &Request) -> Option<(&'static str, &str)> {
         ("DELETE", ["v1", "tenants", t]) => Some(("delete", t)),
         ("POST", ["v1", "tenants", t, "stop"]) => Some(("stop", t)),
         ("PUT", ["v1", "tenants", t, "rules"]) => Some(("rules", t)),
+        ("PUT", ["v1", "upstream-proxy"]) => Some(("upstream proxy", "")),
         _ => None,
     }
 }
@@ -256,14 +262,44 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
             let n = ts.iter().filter(has).count();
             Ok((200, json!({"name": one_line(name), "tenants": n})))
         }
+        ("GET", ["v1", "upstream-proxy"]) => Ok((200, state.shared.way().status())),
+        ("PUT", ["v1", "upstream-proxy"]) => {
+            let told = serde_json::from_slice::<way::Told>(&r.body);
+            // not its text: people write passwords in a URL
+            let told = told.map_err(|e| {
+                Refused(
+                    400,
+                    format!("body: not {{\"proxy\": …}} (line {})", e.line()),
+                )
+            })?;
+            let new = told.way().map_err(|e| Refused(422, e))?;
+            let changed = state.set_way(new)?;
+            let mut v = state.shared.way().status();
+            v["changed"] = changed.into();
+            Ok((200, v))
+        }
+        ("POST", ["v1", "upstream-proxy", "forget"]) => {
+            if let Way::Proxy(p) = state.shared.way() {
+                p.forget();
+            }
+            Ok((200, state.shared.way().status()))
+        }
+        ("POST", ["v1", "upstream-proxy", "check"]) => {
+            let error = match state.shared.way() {
+                Way::Proxy(p) => p.check(&state.shared).await.err(),
+                w => w.closed().map(|no| no.full),
+            };
+            Ok((200, json!({"ok": error.is_none(), "error": error})))
+        }
         ("POST", ["v1", "requests:check"]) => Ok((200, manage::check(state, &r.body).await?)),
         (
             _,
             [
                 "v1",
                 "version" | "status" | "health" | "tenants" | "requests:check" | "events"
-                | "logins",
+                | "logins" | "upstream-proxy",
             ]
+            | ["v1", "upstream-proxy", "forget" | "check"]
             | ["v1", "tenants", _]
             | ["v1", "tenants", _, "stop" | "rules" | "ca" | "bundle"]
             | ["v1", "events", _, "answer"]
@@ -350,6 +386,7 @@ fn status(state: &State) -> Value {
             "listener": state.shared.events.has_listener(),
             "error": state.shared.memory.error(),
         },
+        "upstream_proxy": state.shared.way().status(),
         // whether the host has given a way to the agent of the person
         "signing": {"agent": state.shared.signer.is_there()},
         "last_reload": reload.map(|(at, r)| json!({"at_unix": at, "ok": r.is_ok(), "error": r.err()})),

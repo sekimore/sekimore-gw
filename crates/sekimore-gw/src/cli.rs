@@ -168,6 +168,13 @@ fn status_line(v: &Value) -> String {
             l.push_str(&format!(", no secrets ({})", one_line(&e)));
         }
     }
+    let proxy = &v["upstream_proxy"];
+    if let Some(url) = proxy["url"].as_str() {
+        l.push_str(&format!(", through the proxy {}", one_line(&url)));
+    }
+    if let Some(e) = proxy["error"]["why"].as_str() {
+        l.push_str(&format!(", no way out ({})", one_line(&e)));
+    }
     if let Some(e) = v["last_reload"]["error"].as_str() {
         l.push_str(&format!(", last reload failed ({})", one_line(&e)));
     }

@@ -171,6 +171,13 @@ pub fn run(config_path: PathBuf) -> i32 {
         );
         return 2;
     }
+    let way = match crate::way::of_file(&config.upstream_proxy) {
+        Ok(w) => w,
+        Err(e) => {
+            error!("not starting: {e}");
+            return 2;
+        }
+    };
     let memory = crate::secrets::Memory::new();
     let room = match config.forge_memory_mib {
         Some(mib) => Room::new(usize::try_from(mib << 20).unwrap_or(usize::MAX)),
@@ -214,6 +221,7 @@ pub fn run(config_path: PathBuf) -> i32 {
                 logins: Arc::default(),
                 signer: crate::signing::Signer::start(&config.api_socket),
                 room,
+                way: watch::Sender::new(way),
             }),
             records,
             records_config: config.records.clone(),
@@ -368,6 +376,17 @@ impl State {
     pub fn while_listed<T>(&self, key: &Key, f: impl FnOnce() -> T) -> Option<T> {
         let keys = self.approval_keys.read().unwrap_or_else(|p| p.into_inner());
         keys.contains(key).then(f)
+    }
+
+    /// The way out as the host says it; whether that changed something.
+    pub fn set_way(&self, way: crate::way::Way) -> Result<bool, Refused> {
+        // a reload in between is not undone
+        let config = self.config.lock().unwrap_or_else(|p| p.into_inner());
+        if config.upstream_proxy != sekimore_gw_config::UpstreamProxy::FromApi {
+            let why = "the configuration does not leave the upstream proxy to the API (upstream_proxy: {from_api: true})";
+            return Err(Refused(409, why.into()));
+        }
+        Ok(self.shared.set_way(way))
     }
 
     /// An empty list leaves the ones there are.
@@ -606,8 +625,9 @@ async fn reload(state: &Arc<State>) {
                     c.mode, state.mode
                 ))
             }
-        });
-    let new = match new {
+        })
+        .and_then(|c| Ok((crate::way::of_file(&c.upstream_proxy)?, c)));
+    let (way, new) = match new {
         Ok(c) => c,
         Err(e) => {
             // the reason can quote the file: it is in the status
@@ -630,6 +650,10 @@ async fn reload(state: &Arc<State>) {
         }
         if new.records != state.records_config {
             warning!("records changes on the next start");
+        }
+        // what the host said stays
+        if new.upstream_proxy != config.upstream_proxy || state.mode == Mode::Standalone {
+            state.shared.set_way(way);
         }
         state.set_upstream(upstream_servers(&new));
         state.shared.set_filter(address_filter(&new, state.wires()));

@@ -479,6 +479,9 @@ python3 "$here/signing.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- forge.*: git and the API of a forge, judged, with the token of the person
 python3 "$here/relay.py" "$OUT" "$LOG" || fails=$((fails + 1))
 
+# --- proxy.*: all that goes out through an upstream proxy, a real squid
+python3 "$here/proxy.py" "$OUT" "$LOG" || fails=$((fails + 1))
+
 pkill -f 'sekimore-gw serve'
 {
   echo "# sekimore-gw netns test"

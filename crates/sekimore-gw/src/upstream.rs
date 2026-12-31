@@ -268,8 +268,8 @@ impl Own {
             Some(rule.clone()),
             |ip| !sent.under.still(Some(ip)),
             |to| {
-                sent.ip.store((*to.ip()).into(), Ordering::Relaxed);
-                sent.rec.connecting(to, self.rt.is_private(*to.ip()), &rule);
+                sent.ip.store(to.at().into(), Ordering::Relaxed);
+                sent.rec.connecting(to, &rule);
             },
         );
         let (tcp, _) = reached.await.map_err(|e| Not {
@@ -280,7 +280,10 @@ impl Own {
         let response = exchange(host, &tls, tcp, request).await;
         let mut response = response.map_err(|e| match body.refusal() {
             Some(r) => failed(r.why.into()),
-            None => failed(e),
+            None => Not {
+                error: SendError::Failed(e.told),
+                full: e.full,
+            },
         })?;
         let status = response.status();
         sent.status.store(status.as_u16(), Ordering::Relaxed);
@@ -625,6 +628,7 @@ mod tests {
         .unwrap();
         let shared = tenant::Shared {
             room: sekimore_gw_forge_http::Room::new(0),
+            way: watch::Sender::default(),
             resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
             // only here: the forge of the test is at a loopback address
             filter: watch::Sender::new(Arc::new(AddressFilter::new(&[]))),

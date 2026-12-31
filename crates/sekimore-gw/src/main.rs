@@ -16,6 +16,7 @@ mod signing;
 mod tenant;
 mod terminate;
 mod upstream;
+mod way;
 mod wipe;
 
 #[global_allocator]
