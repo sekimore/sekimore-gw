@@ -267,7 +267,7 @@ async fn lists_of_refs_for_a_push_are_read_two_at_a_time() {
     let first = async {
         tokio::select! { _ = ask() => {}, () = sleep(Duration::from_secs(10)) => {} }
     };
-    tokio::join!(first, ask(), ask());
+    let _ = tokio::join!(first, ask(), ask());
     assert_eq!(up.count(), 5);
 }
 
