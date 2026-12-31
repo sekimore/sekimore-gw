@@ -129,14 +129,27 @@ fn params(days: u32) -> CertificateParams {
 
 /// Checks a real server's certificate against the certificates in the file `roots`.
 pub fn client(roots: &Path) -> Result<Arc<ClientConfig>, String> {
+    client_with(roots, None)
+}
+
+/// The same, with the certificates in `more` (PEM) besides.
+pub fn client_with(roots: &Path, more: Option<&[u8]>) -> Result<Arc<ClientConfig>, String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", roots.display());
-    let pem = std::fs::read(roots).map_err(|e| at(&e))?;
     let mut store = RootCertStore::empty();
     // one that this TLS library cannot use is left out, as others do
-    let (good, _) = store
-        .add_parsable_certificates(CertificateDer::pem_slice_iter(&pem).filter_map(Result::ok));
-    if good == 0 {
-        return Err(at(&"no certificates in it"));
+    let mut add = |pem: &[u8]| {
+        let all = CertificateDer::pem_slice_iter(pem).filter_map(Result::ok);
+        store.add_parsable_certificates(all).0
+    };
+    let own = more.map(&mut add);
+    if own == Some(0) {
+        return Err("no certificate in it that can be used (PEM)".into());
+    }
+    match std::fs::read(roots) {
+        Ok(pem) if add(&pem) > 0 || own.is_some() => {}
+        Ok(_) => return Err(at(&"no certificates in it")),
+        Err(e) if own.is_none() => return Err(at(&e)),
+        Err(_) => {}
     }
     let mut c = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()

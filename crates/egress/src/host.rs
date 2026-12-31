@@ -10,11 +10,13 @@ use crate::Peek;
 /// The request line and headers must arrive within this many bytes.
 pub const MAX_HEAD: usize = 8 * 1024;
 
-/// Hop-by-hop headers the gateway drops before adding its own `Connection: close`.
+/// Hop-by-hop headers the gateway drops before adding its own `Connection: close`. What is for a
+/// proxy is not the zone's to say.
 const DROPPED: &[&str] = &[
     "connection",
     "keep-alive",
     "proxy-connection",
+    "proxy-authorization",
     "upgrade",
     "te",
 ];
@@ -36,6 +38,10 @@ pub struct Request {
     /// Bytes of the head, the blank line included
     pub head_len: usize,
     pub body_len: u64,
+    /// The first line, in its parts
+    pub method: String,
+    pub target: String,
+    pub version: String,
     /// The head as forwarded: hop-by-hop headers dropped, `Connection: close` added
     pub forward: Vec<u8>,
 }
@@ -156,6 +162,9 @@ pub fn request(buf: &[u8]) -> Result<Request, Peek> {
         host: h.to_string(),
         head_len: end,
         body_len: body_len.unwrap_or(0),
+        method: method.into(),
+        target: target.into(),
+        version: version.into(),
         forward,
     })
 }

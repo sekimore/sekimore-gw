@@ -13,6 +13,7 @@ sekimore-gw-core.workspace = true
 base64.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

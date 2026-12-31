@@ -5,6 +5,7 @@
 
 pub mod host;
 pub mod judge;
+pub mod proxy;
 pub mod sni;
 pub mod tls;
 

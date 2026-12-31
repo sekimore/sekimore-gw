@@ -610,6 +610,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "sekimore-gw-core",
+ "zeroize",
 ]
 
 [[package]]
