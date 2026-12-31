@@ -438,10 +438,10 @@ POST /v1/requests:check
   ```
   {"names": ["org/app", "org/site"],
    "lines": [{"host": "github.com", "subject": "repository", "of": [0, 1], "text": "push main",
-              "what": "push", "value": "main", "added": true, "effect": "opens", "weight": "harm"}]}
+              "what": "push", "added": true, "effect": "opens", "weight": "harm"}]}
   ```
   `of` are places in `names`. `subject` is `repository`, `board`, or `forge` for the forge as a whole, with
-  no names. `what` is a permission or a setting.
+  no names. `what` is a permission or a setting, and the `text` begins with it or is more in words.
 - `weight` is `harm` or `ordinary`; take any other, and a missing one, as `harm`. Lines of other keys have
   none. `harm` have merging and where a merge goes, approving pull requests and resolving their threads,
   starting workflows, releases, deleting, force push, tags, signing that is not required and who may sign,

@@ -133,7 +133,7 @@ c("shown", [e for e in shown if "credential goes to" in e[0] or "judged by" in e
   [("%s api %s: the credential goes to %s and %s" % (GITS, API, GITS, API), "opens"), ("%s judged by these rules" % GITS, "closes")])
 r = check(HOSTS + FORGE + SECRET, approved=HOSTS, forges_together=True)[1]["changes"]
 said, names = r["forges"]["lines"], r["forges"]["names"]
-c("what can do harm is told apart", [(x["what"], x["value"]) for x in said if x["weight"] == "harm" and x["subject"] == "forge"], [("api", API)])
+c("what can do harm is told apart", [x["what"] for x in said if x["weight"] == "harm" and x["subject"] == "forge"], ["api"])
 c("put together they are the same ones", sorted((" ".join([x["host"], n, x["text"]] if n else [x["host"], x["text"]]), x["effect"]) for x in said for n in ([names[i] for i in x["of"]] or [None])),
   sorted(e for e in shown if e[0].startswith(GITS + " ")))
 c("and not among the others", [x["entry"] for x in r["added"] if x["key"] == "forges"], [])

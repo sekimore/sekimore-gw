@@ -78,7 +78,6 @@ pub struct About {
     pub subject: Subject,
     /// A permission or a setting
     pub what: &'static str,
-    pub value: Option<String>,
     pub weight: Weight,
 }
 
@@ -121,7 +120,6 @@ pub struct OfMany {
     pub of: Vec<usize>,
     pub text: String,
     pub what: &'static str,
-    pub value: Option<String>,
     pub added: bool,
     pub effect: Effect,
     #[serde(serialize_with = "weight")]
@@ -158,7 +156,6 @@ pub fn together(gone: &[Change], come: &[Change]) -> Together {
             of: Vec::new(),
             text: text.into(),
             what: a.what,
-            value: a.value.clone(),
             added,
             effect: c.effect,
             weight: a.weight,
@@ -197,22 +194,19 @@ enum Beside {
 
 impl Beside {
     fn about(&self, host: &str) -> About {
-        let (what, value, weight) = match self {
-            Beside::Ssh(h) => ("ssh", h.as_str(), Weight::Harm),
-            Beside::Below(h) => ("names_below", h.as_str(), Weight::Harm),
-            Beside::Zone(i, _) => ("closed_in", ZONES[*i], Weight::Ordinary),
+        let (what, weight) = match self {
+            Beside::Ssh(_) => ("ssh", Weight::Harm),
+            Beside::Below(_) => ("names_below", Weight::Harm),
+            Beside::Zone(..) => ("closed_in", Weight::Ordinary),
         };
         About {
             host: host.into(),
             subject: Subject::Forge,
             what,
-            value: Some(value.into()),
             weight,
         }
     }
 }
-
-const ZONES: [&str; 2] = ["sandbox", "trusted"];
 
 impl Zones {
     fn open(&self, host: &str) -> bool {
@@ -256,7 +250,7 @@ impl Zones {
                 let hosts = [r.host.clone(), r.api.clone()];
                 let cut: Vec<&String> = hosts.iter().filter(|h| !uncut.allows_name(h)).collect();
                 if let [cut] = cut[..] {
-                    let zone = ZONES[i];
+                    let zone = ["sandbox", "trusted"][i];
                     let line = format!(
                         "{name} closed in the {zone} zone, all of it: {cut} is not allowed there"
                     );
@@ -287,7 +281,6 @@ struct Says {
     text: String,
     does: Does,
     what: &'static str,
-    value: Option<String>,
     weight: Weight,
 }
 
@@ -297,18 +290,13 @@ impl Says {
             text: text.into(),
             does,
             what,
-            value: None,
             weight,
         }
     }
 
     /// One of a list.
-    fn one(what: &'static str, value: String, weight: Weight) -> Says {
-        Says {
-            text: format!("{what} {value}"),
-            value: Some(value),
-            ..Says::new("", Does::Grants, what, weight)
-        }
+    fn one(what: &'static str, value: &str, weight: Weight) -> Says {
+        Says::new(&format!("{what} {value}"), Does::Grants, what, weight)
     }
 
     fn permission(p: Permission) -> Says {
@@ -331,7 +319,6 @@ fn lines(relays: &[Arc<Relay>]) -> Lines {
                 host: h.clone(),
                 subject,
                 what: s.what,
-                value: s.value,
                 weight: s.weight,
             };
             out.insert(line, (s.does, about));
@@ -339,13 +326,12 @@ fn lines(relays: &[Arc<Relay>]) -> Lines {
         let judged = Says::new(JUDGED, Does::Restricts, "judged", Weight::Ordinary);
         add(Subject::Forge, judged);
         let text = format!("api {}: the credential goes to {h} and {}", r.api, r.api);
-        let api = Says {
-            value: Some(r.api.clone()),
-            ..Says::new(&text, Does::Names, "api", Weight::Harm)
-        };
-        add(Subject::Forge, api);
+        add(
+            Subject::Forge,
+            Says::new(&text, Does::Names, "api", Weight::Harm),
+        );
         for p in r.log_hosts.patterns() {
-            let host = Says::one("log_hosts", p.to_string(), Weight::Ordinary);
+            let host = Says::one("log_hosts", &p.to_string(), Weight::Ordinary);
             add(Subject::Forge, host);
         }
         for b in r.forge.boards() {
@@ -450,15 +436,15 @@ fn of_repo(r: &Repo) -> Vec<Says> {
     }
     out.push(Says::new(WRITE, Grants, WRITE, Ordinary));
     for p in &r.push {
-        out.push(Says::one("push", shown(p), push_weight(r, p)));
+        out.push(Says::one("push", &shown(p), push_weight(r, p)));
     }
     let tags = r.tags.iter();
-    out.extend(tags.map(|p| Says::one("tags", shown(p), Harm)));
+    out.extend(tags.map(|p| Says::one("tags", &shown(p), Harm)));
     if r.bases.is_empty() {
         out.push(Says::new(ANY_BASE, Grants, "any_base", base_weight(r, "*")));
     }
     let bases = r.bases.iter();
-    out.extend(bases.map(|p| Says::one("bases", shown(p), base_weight(r, p))));
+    out.extend(bases.map(|p| Says::one("bases", &shown(p), base_weight(r, p))));
     let signing = r.signing == Signing::Required;
     for (is, text, does, what, weight) in [
         (r.delete, "delete", Grants, "delete", Harm),
@@ -496,7 +482,7 @@ fn of_repo(r: &Repo) -> Vec<Says> {
     out.extend(
         r.signers
             .names()
-            .map(|k| Says::one("signers", k.to_string(), Harm)),
+            .map(|k| Says::one("signers", &k.to_string(), Harm)),
     );
     if r.signers.is_empty() {
         out.push(Says::new(ANY_SIGNER, Grants, "any_signer", Harm));
@@ -956,8 +942,14 @@ mod tests {
                 "[{{host: github.com, repos: [{{name: o/r, mode: read-write, push: [{push}]}}]}}]"
             )
         };
-        let (as_text, one) = (r#""a\\u{202e}/*""#, r#""a\u202e/*""#);
-        let new = weights(&rw(as_text), &rw(&format!("{as_text}, {one}")));
+        // the one that would read as the other is refused
+        let as_text = docs(&rw(r#""a\\u{202e}/*""#));
+        let e = read(&as_text, |_| true).unwrap_err().0;
+        assert!(
+            e.contains("no name of a branch or tag has a \\ in it"),
+            "{e}"
+        );
+        let new = weights(&rw("b/*"), &rw(r#"b/*, "a\u202e/*""#));
         assert_eq!(
             new,
             [("github.com o/r push a\\u{202e}/*".into(), Weight::Ordinary)]
@@ -1051,7 +1043,7 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({"names": ["org/r12"], "lines": [{"host": "github.com", "subject": "repository",
-                "of": [0], "text": "pr:merge", "what": "pr:merge", "value": null, "added": true,
+                "of": [0], "text": "pr:merge", "what": "pr:merge", "added": true,
                 "effect": "opens", "weight": "harm"}]})
         );
         let gone = both(&doc(12, ", pr:merge"), &doc(12, ""));
@@ -1061,7 +1053,7 @@ mod tests {
         );
         let push = both("", &doc(1, "").replace("me/*", "'a\u{202e}b/*'"));
         let push = push.lines.iter().find(|l| l.what == "push").unwrap();
-        assert_eq!(push.value.as_deref(), Some("a\\u{202e}b/*"));
+        assert_eq!(push.text, "push a\\u{202e}b/*");
     }
 
     #[test]
@@ -1081,15 +1073,15 @@ mod tests {
                 repos.join(", ")
             )
         };
-        let size = |y: &str| {
+        let size = |old: &str, y: &str| {
             assert!(y.len() < crate::rules::MAX_RULES_BYTES);
             let n = count(&docs(y));
             assert!(n <= crate::rules::MAX_ENTRIES, "{n}");
-            let t = both("", y);
+            let t = both(old, y);
             let lines: usize = t.lines.iter().map(|l| l.of.len().max(1)).sum();
             (lines, serde_json::to_vec(&t).unwrap().len())
         };
-        let (lines, bytes) = size(&doc(1950, &|_| ", push: []".into()));
+        let (lines, bytes) = size("", &doc(1950, &|_| ", push: []".into()));
         assert!(lines > 80_000 && bytes < 600_000, "{lines} {bytes}");
         // each one another
         let deny = |i: usize| {
@@ -1098,7 +1090,15 @@ mod tests {
                 every[i % every.len()]
             )
         };
-        let (lines, bytes) = size(&doc(650, &deny));
+        let (lines, bytes) = size("", &doc(650, &deny));
         assert!(lines > 28_000 && bytes < 600_000, "{lines} {bytes}");
+        // every repository exchanged for another: all are gone and all are new. The host takes 1 MiB
+        let new = doc(1950, &|_| ", push: []".into());
+        let (lines, bytes) = size(&new.replace("repository-", "repositorx-"), &new);
+        assert!(lines > 160_000 && bytes < 1_000_000, "{lines} {bytes}");
+        // the longest patterns, of what takes the most room
+        let long = |i: usize| format!(", push: ['{}{i:04}/*']", "\u{202e}".repeat(83));
+        let (_, bytes) = size("", &doc(800, &long));
+        assert!(bytes < 1_000_000, "{bytes}");
     }
 }
