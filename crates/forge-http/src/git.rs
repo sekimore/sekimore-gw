@@ -39,7 +39,7 @@ const MAX_ANSWER: usize = 4 << 20;
 const START: usize = 2 << 20;
 /// How much of a push is judged at a time: inflated it is a thousand times as much at most.
 const PIECE: usize = 1 << 10;
-/// How long a request waits for others to end.
+/// How long a request waits for others to end: for its place, and for its turn at a list of refs.
 const PLACE: Duration = Duration::from_secs(20);
 /// For the refs, or for the answer to a question.
 const SOON: Duration = Duration::from_secs(60);
@@ -104,7 +104,9 @@ pub async fn judge(
             ("git-fetch", stream(&git, "advertisement", r))
         }
         (Step::Refs, Service::ReceivePack) => {
-            let _turn = ask.turns.refs.acquire().await;
+            // while a forge says nothing, those that wait keep places a fetch could have
+            let turn = timeout(PLACE, ask.turns.refs.acquire()).await;
+            let _turn = turn.map_err(|_| refuse(&busy()))?;
             let room = &ask.turns.room;
             let mut held = room.take(START).await.map_err(|d| refuse(&d))?;
             let (a, _) = advertisement(ask, &git, &mut held).await?;

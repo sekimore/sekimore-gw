@@ -43,6 +43,8 @@ use crate::upstream::{Answered, Own};
 const NEXT_REQUEST: Duration = Duration::from_secs(120);
 /// For the head of a request or a response; also how much of a body is read at once.
 const MAX_BUF: usize = 64 * 1024;
+/// How much TLS keeps for a zone that does not read. The HTTP side has as much as `MAX_BUF` besides.
+const ZONE_BUF: usize = 16 * 1024;
 /// How long the rest of a refused request is read and dropped, so that its client gets to read
 /// the refusal.
 const DRAIN_REFUSED: Duration = Duration::from_secs(30);
@@ -131,14 +133,17 @@ impl Runtime {
             first: first.into(),
             meter: meter.clone(),
         };
-        let zone = match timeout(PEEK_TIMEOUT, tls.accept(io)).await {
+        let mut zone = match timeout(PEEK_TIMEOUT, tls.accept(io)).await {
             Ok(Ok(z)) => z,
             // what a client says that does not trust the tenant's CA
             Ok(Err(e)) => return fail(format!("TLS with the client: {e}")),
             Err(_) => return fail("TLS with the client: timed out".into()),
         };
+        // what the zone does not read stays here
+        zone.get_mut().1.set_buffer_limit(Some(ZONE_BUF));
         rec.passes();
         log("allow");
+        let _end = OnEnd;
         let session = Session {
             rt: self,
             to: &to,
@@ -162,6 +167,15 @@ impl Runtime {
         let (up, down) = meter.bytes();
         rec.end(Some((up, down)), end);
         log(&format!("done up={up} down={down} end={end}"));
+    }
+}
+
+/// Dropped after all that a connection had.
+struct OnEnd;
+
+impl Drop for OnEnd {
+    fn drop(&mut self) {
+        crate::wipe::give_back();
     }
 }
 
