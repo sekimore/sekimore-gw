@@ -127,7 +127,8 @@ secrets:
   zones with 500 connections each, 64 of them fetches that they do not read, took the service from 23 to
   208 MiB.
 - Not tested with the real GitHub yet, only with a small server that plays it. This does it, with one
-  sign-in, in two new private repositories (Docker is all it needs):
+  sign-in, in two new private repositories. It needs Docker, and runs on your own machine, not in a
+  container:
 
 ```
 test/accept/github.sh
@@ -563,10 +564,10 @@ POST /v1/logins
 - `host` has to resolve to a public address, like every destination. A server at a private address
   cannot be reached in this version.
 
-**Tokens are limited.** As far as we know, GitHub keeps 10 tokens for one user, app and set of scopes and
-revokes the oldest when there is one more. Every program that signs in with the same client ID counts, so
-many sign-ins on one account can end a token that another installation still uses. An own client ID keeps
-them apart.
+**Tokens are limited.** GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token
+that was never used, or else the one that was not used for the longest time. Every program that signs in
+with the same client ID counts, so many sign-ins on one account can end a token of an installation that is
+seldom used. An own client ID keeps them apart.
 
 ### For administrators
 
