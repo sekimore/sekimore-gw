@@ -209,6 +209,30 @@ pub struct Shared {
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
 
 impl Shared {
+    /// Reads the host's own addresses again, and has every connection look whether it may go on if
+    /// they are others.
+    pub fn see_host(&self) {
+        let now = sekimore_gw_net::netns::host_addresses();
+        let error = now.as_ref().err().map(ToString::to_string);
+        let changed = self.filter.send_if_modified(|f| {
+            let new = (**f).clone().with_host(now.ok());
+            let other = **f != new;
+            if other {
+                *f = Arc::new(new);
+            }
+            other
+        });
+        match error {
+            Some(e) if changed => {
+                warning!(
+                    "the host's own addresses are not known: no private address is opened: {e}"
+                );
+            }
+            None if changed => info!("the host's own addresses changed"),
+            _ => {}
+        }
+    }
+
     pub fn set_filter(&self, new: AddressFilter) {
         self.filter.send_if_modified(|now| {
             let other = **now != new;
@@ -549,8 +573,19 @@ impl Runtime {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn filter(&self) -> Arc<AddressFilter> {
+    pub(crate) fn filter(&self) -> Arc<AddressFilter> {
         self.shared.filter.borrow().clone()
+    }
+
+    /// To be asked right before one of `ips` is answered or connected to: a private address can
+    /// have become the host's own since it was looked at last.
+    fn filter_for(&self, mut ips: impl Iterator<Item = Ipv4Addr>) -> Arc<AddressFilter> {
+        let now = self.filter();
+        if !ips.any(|ip| now.standing(ip) == Standing::Private) {
+            return now;
+        }
+        self.shared.see_host();
+        self.filter()
     }
 
     /// Opens the listeners in the namespace and starts serving them.
@@ -647,13 +682,17 @@ impl Runtime {
                 Some(wire::reply(&req, rcode, &[]))
             }
             Plan::Resolve(req, name) => {
-                let rule = rules.set.rule_for(&name);
+                let rule = rules.set.rule_for(&name, None);
                 let mut q = Question::new(self.records.clone(), &name, rule);
                 let up = self.resolve(&name, &mut q).await;
                 // the rules may have changed while the upstream was asked
                 let rules = self.rules();
                 let (reply, ips, why) = if rules.set.resolves(&name) {
-                    let filter = self.filter();
+                    let given = match &up {
+                        Some(Upstream::Addresses(a)) => a.as_slice(),
+                        _ => &[],
+                    };
+                    let filter = self.filter_for(given.iter().map(|(ip, _)| *ip));
                     let may = |ip| rules.set.may_reach(&filter, &name, None, ip);
                     answer::finish(&req, up, may)
                 } else {
@@ -795,6 +834,7 @@ impl Runtime {
             Some(Upstream::Addresses(a)) => a.into_iter().map(|(ip, _)| ip).collect::<Vec<_>>(),
             _ => vec![],
         };
+        self.filter_for(addrs.iter().copied());
         let Some(ip) = judge::pick(&addrs, prefer, |ip| self.may_reach(name, port, ip)) else {
             return Err(NoWay::plain(format!(
                 "{name} does not resolve to an address that may be reached"
@@ -890,7 +930,7 @@ impl Runtime {
         let rule = if kind == Kind::NamedTcp {
             Some(format!("{name}:{port}"))
         } else {
-            rules.set.rule_for(&name)
+            rules.set.rule_for(&name, Some(port))
         };
         let handler = match kind {
             Kind::NamedTcp => None,

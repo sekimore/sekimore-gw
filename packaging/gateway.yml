@@ -24,8 +24,8 @@ mode: standalone
 #   total_mib: 512    # at most, for all; 64 or more
 
 # Addresses no tenant may reach, besides the built-in private, loopback, link-local and other
-# special ranges and the host's own addresses (as found at start and on reload; list an address
-# the host gets later here). CIDRs, or single addresses.
+# special ranges and the host's own addresses (read again every 2 seconds). CIDRs, or single
+# addresses.
 # deny: [203.0.113.0/24]
 
 # The most memory for what the handlers of `forges` hold, in MiB: 256 to 1024. Left out: 35 % of the

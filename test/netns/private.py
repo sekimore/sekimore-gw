@@ -6,6 +6,7 @@ and one of the service's own networks at 192.168.127.0/24.
   private.py OUT_DIR GW_LOG
 """
 
+import socket
 import subprocess
 import time
 
@@ -32,6 +33,15 @@ def records(stream, name):
     all_ = api("GET", "/v1/records/tenant/%s?limit=500" % stream)[1]["records"]
     return [r for r in all_ if r.get("name") == name]
 
+
+# a TLS connection to corp.example that says whether it still passes when it is told to go on
+OPEN = """import socket,ssl,sys
+x=ssl.create_default_context(); x.check_hostname=False; x.verify_mode=0
+t=x.wrap_socket(socket.create_connection(("%s",443),3),server_hostname="corp.example"); t.settimeout(5); t.recv(200)
+print("ready",flush=True); sys.stdin.readline()
+try: t.sendall(b"ping\\n"); print(len(t.recv(400))>0)
+except OSError: print(False)
+""" % IN
 
 config("managed")
 gw = start()
@@ -89,6 +99,54 @@ c("near the metadata address", (apply("a", "allow_private: [{host: near.example,
                                 dns("a", "near.example")), (200, yes("100.100.100.201")))
 c.done("refused as a range: link-local, loopback, multicast; inside an approved range and still refused: the other zone, the gateway's own address there, what the machine has for the gateway (192.168.127.254), a metadata address in 100.64.0.0/10; its neighbour is answered")
 
+# the machine gets an address in an approved range while the service runs, with a web server on it
+c = Checks("private.own-later")
+apply("a", "allow_private: [{host: own.example, range: 10.20.0.0/16}, {host: corp.example, range: 10.20.0.0/16}]\n")
+own = "10.20.5.1"
+c("before: only the name's answer", dns("a", "own.example"), yes(own))
+web = subprocess.Popen(["python3", "-c", """import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b"server own\\n")
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()"""])
+for _ in range(50):
+    try:
+        socket.create_connection(("127.0.0.1", 80), 1).close()
+        break
+    except OSError:
+        time.sleep(0.1)
+subprocess.run(["ip", "link", "add", "late0", "type", "dummy"], check=True)
+subprocess.run(["ip", "link", "set", "late0", "up"], check=True)
+subprocess.run(["ip", "addr", "add", own + "/24", "dev", "late0"], check=True)
+# at once: not after the next look at the addresses
+c("HTTP", http("a", "own.example", own), refused)
+c("DNS", dns("a", "own.example"), NX)
+here = subprocess.run(["python3", __file__.replace("private.py", "probe.py"), "http", own, "80", "--host", "x"], capture_output=True, text=True).stdout
+c("control: it answers on the machine", here, lambda g: g.startswith("ok server own"))
+c("another host in the range", http("a", "corp.example", IN), corp)
+# an open connection to an address that becomes the machine's own
+p = subprocess.Popen(["ip", "netns", "exec", "zone-a", "python3", "-c", OPEN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+c("opened", p.stdout.readline().strip(), "ready")
+ended = lambda: sum("to=%s:443" % IN in l and "no longer allowed" in l for l in open(LOG))
+before = ended()
+subprocess.run(["ip", "addr", "add", "10.20.0.9/29", "dev", "late0"], check=True)
+time.sleep(3)
+c("closed by the gateway", ended() - before, 1)
+c("an open connection", p.communicate("\n", timeout=20)[0].strip(), "False")
+apply("a", "allow_private: [{host: own.example, range: 10.20.5.0/25}, {host: corp.example, range: 10.20.0.0/16}]\n")
+c("status", tenants()["a"]["allow_private_closed"], ["own.example in 10.20.5.0/25"])
+subprocess.run(["ip", "link", "del", "late0"], check=True)
+time.sleep(3)
+c("gone again", (dns("a", "own.example"), tenants()["a"]["allow_private_closed"]), (yes(own), []))
+web.kill()
+c.done("the machine gets %s in an approved range, without a reload: the name that points there is NXDOMAIN and refused at once, though a web server is there; an open connection to a network the machine comes into ends; an entry that opens nothing is named in the status; when the address goes, the range is open as before" % own)
+
+c = Checks("private.port")
+c("apply", apply("a", "allow_domains: [corp.example]\nallow_private:\n- {host: corp.example, range: 10.20.0.0/16, ports: [443]}\n- {host: other.example, range: 10.20.0.0/16, ports: [80]}\n")[0], 200)
+got = tls("a", "corp.example", IN), http("a", "corp.example", IN)
+c("443 and 80", got, lambda g: corp(g[0]) and refused(g[1]))
+c.done("a name open at 443 in its range, and at both ports at public addresses: at 80 its private address is refused, also where another name opens that port there")
+
 c = Checks("private.ssh")
 c("apply", apply("a", "allow_private: [{host: corp-git.example, range: 10.20.0.0/16, ports: [22]}]\n")[0], 200)
 before = probe("a", "tcp", GITIN, "22")
@@ -103,18 +161,11 @@ c.done("ports: [22]: SSH passes once the zone was given the address for the name
 
 c = Checks("private.withdrawn")
 apply("a", CORP)
-code = """import socket,ssl,sys
-x=ssl.create_default_context(); x.check_hostname=False; x.verify_mode=0
-t=x.wrap_socket(socket.create_connection(("%s",443),3),server_hostname="corp.example"); t.settimeout(5); t.recv(200)
-print("ready",flush=True); sys.stdin.readline()
-try: t.sendall(b"ping\\n"); print(len(t.recv(400))>0)
-except OSError: print(False)
-""" % IN
 for rules, want in ((CORP + "allow_domains: [allowed.example]\n", "True"),
                     ("allow_domains: [corp.example]\n", "False"),
                     (CORP.replace("10.20.0.0/16", "10.20.0.0/29"), "False")):
     apply("a", CORP)
-    p = subprocess.Popen(["ip", "netns", "exec", "zone-a", "python3", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    p = subprocess.Popen(["ip", "netns", "exec", "zone-a", "python3", "-c", OPEN], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     c("opened", p.stdout.readline().strip(), "ready")
     c("rules", apply("a", rules)[0], 200)
     c("open connection under %r" % rules, p.communicate("\n", timeout=20)[0].strip(), want)

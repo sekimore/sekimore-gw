@@ -101,19 +101,22 @@ impl RuleSet {
             })
     }
 
-    /// The entry that allows `name` (normalized) for DNS: the narrowest of the last layer that
-    /// adds it, or a `host:port`.
-    pub fn rule_for(&self, name: &str) -> Option<String> {
-        if self.allows_public_name(name) {
+    /// The entry that allows `name` (normalized), at `port` or, for DNS, at any: the narrowest of
+    /// the last layer that adds it, a `host:port`, or the first one for a private range.
+    pub fn rule_for(&self, name: &str, port: Option<u16>) -> Option<String> {
+        let web = port.is_none_or(|p| matches!(p, 80 | 443));
+        if web && self.allows_public_name(name) {
             let of = |l: &Layer| {
                 let all = l.add.patterns().iter().filter(|p| p.matches(name));
                 all.max_by_key(|p| p.base().len()).map(|p| p.to_string())
             };
             return self.layers.iter().rev().find_map(of);
         }
-        let tcp = self.tcp.iter().find(|(h, _)| h == name);
+        let is = |p: &u16| port.is_none_or(|port| port == *p);
+        let tcp = self.tcp.iter().find(|(h, p)| h == name && is(p));
+        let mut private = self.private_of(name).filter(|e| e.ports().iter().any(is));
         tcp.map(|(h, p)| format!("{h}:{p}"))
-            .or_else(|| self.private_of(name).next().map(ToString::to_string))
+            .or_else(|| private.next().map(ToString::to_string))
     }
 
     /// The `(name, port)` pairs in effect, without those at private addresses.
@@ -291,10 +294,14 @@ mod tests {
         assert!(any(443, "10.20.1.1") && any(22, "10.20.1.1") && any(443, "198.51.100.1"));
         assert!(!any(80, "10.30.0.1") && !any(443, "10.40.0.1") && !any(443, "10.20.9.1"));
         assert_eq!(
-            r.rule_for("git.example").as_deref(),
+            r.rule_for("git.example", None).as_deref(),
             Some("git.example in 10.20.0.0/16")
         );
-        assert_eq!(r.rule_for("both.example").as_deref(), Some("both.example"));
+        assert_eq!(
+            r.rule_for("both.example", None).as_deref(),
+            Some("both.example")
+        );
+        assert_eq!(r.rule_for("git.example", Some(8443)), None);
     }
 
     #[test]
@@ -366,14 +373,17 @@ mod tests {
             ("git.example", Some("git.example:22")),
             ("other.example", None),
         ] {
-            assert_eq!(r.rule_for(name).as_deref(), want);
+            assert_eq!(r.rule_for(name, None).as_deref(), want);
         }
         let r = RuleSet::new(vec![base, own], AllowList::default());
         assert_eq!(
-            r.rule_for("a.b.example.com").as_deref(),
+            r.rule_for("a.b.example.com", None).as_deref(),
             Some("*.example.com")
         );
-        assert_eq!(r.rule_for("example.com").as_deref(), Some(".example.com"));
+        assert_eq!(
+            r.rule_for("example.com", None).as_deref(),
+            Some(".example.com")
+        );
     }
 
     #[test]

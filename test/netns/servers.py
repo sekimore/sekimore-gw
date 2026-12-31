@@ -51,6 +51,7 @@ ZONE = {
     "corp-git.example": "10.20.0.30",
     "away.example": "10.21.0.10",
     "mix.example": ["10.21.0.10", "10.20.0.10", "198.51.100.10"],
+    "own.example": "10.20.5.1",
     "lo.example": "127.0.0.1",
     "multi.example": "224.0.0.9",
     "zone.example": "10.100.2.2",

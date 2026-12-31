@@ -229,6 +229,13 @@ pub fn run(config_path: PathBuf) -> i32 {
         );
         tokio::spawn(record::watch_guards(state.clone()));
         tokio::spawn(record::watch_disk(state.clone()));
+        let shared = state.shared.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(HOST_EVERY).await;
+                shared.see_host();
+            }
+        });
         let api = match crate::api::listen(&config.api_socket) {
             Ok(l) => l,
             Err(e) => {
@@ -379,6 +386,9 @@ impl State {
     }
 }
 
+/// How long an open connection can go on to an address that has become the host's own.
+const HOST_EVERY: Duration = Duration::from_secs(2);
+
 type Network = (std::net::Ipv4Addr, u8);
 
 fn wire(t: &Tenant) -> Network {
@@ -387,21 +397,21 @@ fn wire(t: &Tenant) -> Network {
 
 /// The built-in refused ranges, the configured `deny`, and the host's own IPv4 addresses (an
 /// allowed name pointing at the gateway host must not reach its services). No rule for a private
-/// range opens the networks the host is on or `wires`, those of the zones.
+/// range opens the networks the host is on or `wires`, those of the zones. The host's come and go:
+/// `Shared::see_host` keeps them as they are.
 fn try_address_filter(c: &Config, wires: Vec<Network>) -> std::io::Result<AddressFilter> {
-    let host = netns::host_addresses()?;
-    let own = host.iter().map(|(ip, _)| (*ip, 32));
-    let never: Vec<_> = c.deny.iter().copied().chain(own).collect();
-    let near = c.tenants.iter().map(wire).chain(wires);
-    let near: Vec<_> = near.chain(host.iter().copied()).collect();
-    Ok(AddressFilter::with_extra(&never, &near))
+    Ok(without_host(c, wires).with_host(Some(netns::host_addresses()?)))
+}
+
+fn without_host(c: &Config, wires: Vec<Network>) -> AddressFilter {
+    let near: Vec<_> = c.tenants.iter().map(wire).chain(wires).collect();
+    AddressFilter::with_extra(&c.deny, &near)
 }
 
 fn address_filter(c: &Config, wires: Vec<Network>) -> AddressFilter {
-    try_address_filter(c, wires).unwrap_or_else(|e| {
+    try_address_filter(c, wires.clone()).unwrap_or_else(|e| {
         warning!("the host's own addresses are not known: no private address is opened: {e}");
-        // all of them are as near as it can be
-        AddressFilter::with_extra(&c.deny, sekimore_gw_core::private::RANGES)
+        without_host(c, wires).with_host(None)
     })
 }
 

@@ -18,8 +18,8 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   one peer MAC and one peer IPv4 source, ARP only for that pair, IPv6 off, DHCP dropped, and
   nothing addressed to the gateway but DNS, ping and requests for signatures. It cannot be turned off.
 - DNS from the tenant's `allow_domains` and `allow_tcp` hosts; answers pointing at private,
-  loopback, link-local or other special addresses, the host's own addresses (read at start,
-  on reload and when a tenant is created: list one that comes later in `deny`) or the `deny` ranges are dropped. IPv4 only.
+  loopback, link-local or other special addresses, the host's own addresses (read again every 2
+  seconds) or the `deny` ranges are dropped. IPv4 only.
   A host at a private address needs an entry of its own (below).
 - Egress: TCP is redirected to the gateway, judged by the TLS SNI (443) or the HTTP `Host` (80)
   without terminating TLS, and connected to the name as the gateway resolves it, never to the
@@ -63,8 +63,13 @@ allow_private:
 - Of the answers for the name only those in the range are given and used. The address is checked
   again for each connection, and open ones are closed when the entry goes.
 - Never opened, also inside a range: the networks of the zones and those the gateway's machine is
-  on, the metadata addresses of clouds, and `deny`. Loopback, link-local and multicast addresses
+  on, the metadata addresses of clouds, 100.100.100.100 (a common VPN's own service), and `deny`. The
+  machine's addresses are read again before a private one is answered or connected to; an open
+  connection to one that becomes the machine's own ends within 2 seconds. A range that is all inside
+  such a network opens nothing: `allow_private_closed` in the tenant's status has it. Loopback, link-local and multicast addresses
   cannot be a range.
+- **The gateway cannot tell the address of the person's computer in its own network.** If it is in the
+  range and the name points there, it is reached like any other. Leave it out of the range.
 - In a `config.yml` (managed mode) an entry can be in `trusted.add` too, and `trusted.remove` with
   the name closes it there. `ceiling: { deny_private: true }` in the person's settings forbids all.
 - Not done: signing in to a forge at a private address (`POST /v1/logins`), IPv6, other ports.
