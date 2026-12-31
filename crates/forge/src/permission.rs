@@ -2,55 +2,66 @@
 
 use std::fmt;
 
+use Weight::{Harm, Ordinary};
+
+/// How much a person who approves has to look at something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weight {
+    /// It can destroy something, publish or run something, or take a person's judgement away
+    Harm,
+    Ordinary,
+}
+
 /// Every permission there is. A name outside this table is refused when the rules are read, so a
 /// typing mistake never becomes a rule that silently does nothing.
 ///
-/// Two of them reach further than their names say, which the person who approves has to know:
+/// Three of them reach further than their names say, which the person who approves has to know:
 ///
 /// - `ci:dispatch` starts any workflow that takes a dispatch, on any branch, with any inputs. What
 ///   the workflow does with the repository's secrets, a deployment for one, comes with it.
+/// - `pr:review` approves pull requests in the person's name.
 /// - Whoever may write a text the forge reads for closing words (`pr:create`, `pr:merge`, a push)
 ///   can close issues with it, by `Fixes org/other#5` also in other repositories the person may
 ///   write to: the forge does that with the person's rights, and the gateway does not judge texts.
-const ALL: &[&str] = &[
-    "ci:dispatch",
-    "ci:read",
-    "ci:rerun",
-    "issue:assign",
-    "issue:check",
-    "issue:close",
-    "issue:comment",
-    "issue:comment_delete",
-    "issue:comment_update",
-    "issue:create",
-    "issue:label",
-    "issue:milestone",
-    "issue:read",
-    "issue:update",
-    "pr:assign",
-    "pr:check",
-    "pr:close",
-    "pr:comment",
-    "pr:comment_delete",
-    "pr:comment_update",
-    "pr:create",
-    "pr:label",
-    "pr:merge",
-    "pr:milestone",
-    "pr:read",
-    "pr:request_review",
-    "pr:resolve",
-    "pr:review",
-    "project:add_item",
-    "project:read",
-    "project:update_item",
-    "release:create",
-    "release:publish",
-    "release:read",
-    "repo:read",
-    "search:read",
-    "security:dismiss",
-    "security:read",
+const ALL: &[(&str, Weight)] = &[
+    ("ci:dispatch", Harm),
+    ("ci:read", Ordinary),
+    ("ci:rerun", Harm),
+    ("issue:assign", Ordinary),
+    ("issue:check", Ordinary),
+    ("issue:close", Ordinary),
+    ("issue:comment", Ordinary),
+    ("issue:comment_delete", Harm),
+    ("issue:comment_update", Ordinary),
+    ("issue:create", Ordinary),
+    ("issue:label", Ordinary),
+    ("issue:milestone", Ordinary),
+    ("issue:read", Ordinary),
+    ("issue:update", Ordinary),
+    ("pr:assign", Ordinary),
+    ("pr:check", Ordinary),
+    ("pr:close", Ordinary),
+    ("pr:comment", Ordinary),
+    ("pr:comment_delete", Harm),
+    ("pr:comment_update", Ordinary),
+    ("pr:create", Ordinary),
+    ("pr:label", Ordinary),
+    ("pr:merge", Harm),
+    ("pr:milestone", Ordinary),
+    ("pr:read", Ordinary),
+    ("pr:request_review", Ordinary),
+    ("pr:resolve", Ordinary),
+    ("pr:review", Harm),
+    ("project:add_item", Ordinary),
+    ("project:read", Ordinary),
+    ("project:update_item", Ordinary),
+    ("release:create", Harm),
+    ("release:publish", Harm),
+    ("release:read", Ordinary),
+    ("repo:read", Ordinary),
+    ("search:read", Ordinary),
+    ("security:dismiss", Harm),
+    ("security:read", Ordinary),
 ];
 
 /// One permission, `resource:action`.
@@ -60,13 +71,18 @@ pub struct Permission(&'static str);
 impl Permission {
     pub fn parse(s: &str) -> Result<Self, String> {
         ALL.iter()
-            .find(|k| **k == s)
-            .map(|k| Permission(k))
+            .find(|(k, _)| *k == s)
+            .map(|(k, _)| Permission(k))
             .ok_or_else(|| format!("{s:?} is not a permission"))
     }
 
     pub fn all() -> impl Iterator<Item = Permission> {
-        ALL.iter().map(|k| Permission(k))
+        ALL.iter().map(|(k, _)| Permission(k))
+    }
+
+    pub fn weight(&self) -> Weight {
+        let of = ALL.iter().find(|(k, _)| *k == self.0);
+        of.map_or(Harm, |(_, w)| *w)
     }
 
     pub fn as_str(&self) -> &'static str {

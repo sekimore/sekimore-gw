@@ -131,6 +131,9 @@ r = check(HOSTS + FORGE + SECRET, approved=HOSTS)[1]
 shown = [(x["entry"], x["effect"]) for x in r["changes"]["added"]] if r.get("changes") else r
 c("shown", [e for e in shown if "credential goes to" in e[0] or "judged by" in e[0]],
   [("%s api %s: the credential goes to %s and %s" % (GITS, API, GITS, API), "opens"), ("%s judged by these rules" % GITS, "closes")])
+said = [x["forge"] for x in r["changes"]["added"] if x["key"] == "forges"] if r.get("changes") else []
+c("what can do harm is told apart", [(x["what"], x["value"]) for x in said if x["weight"] == "harm" and not x["repository"]], [("api", API)])
+c("each has a weight and a subject", [x for x in said if x["host"] != GITS or x["weight"] not in ("harm", "ordinary")], [])
 c("a token for a forge that is not in forges", apply("a", HOSTS + SECRET)[0], 422)
 c("a token added in another way", apply("a", HOSTS + FORGE + SECRET.replace("as: forge", "as: bearer"))[0], 422)
 c("the API of github.com elsewhere", apply("a", "allow_domains: [github.com, %s]\nforges: [{host: github.com, api: %s}]\n" % (API, API))[0], 422)

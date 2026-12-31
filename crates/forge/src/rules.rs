@@ -488,7 +488,7 @@ pub(crate) fn valid_full_name(name: &str) -> bool {
 ///
 /// The name comes from the zone, so the matcher keeps one point to return to and never goes
 /// exponential, whatever the pattern.
-pub(crate) fn glob(pattern: &str, text: &str) -> bool {
+pub fn glob(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0, 0);
     let mut back: Option<(usize, usize)> = None;

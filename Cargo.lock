@@ -585,6 +585,7 @@ dependencies = [
  "sekimore-gw-forge",
  "sekimore-gw-signing",
  "serde",
+ "serde_json",
  "serde_yaml_ng",
 ]
 

@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use sekimore_gw_core::RuleSet;
+use sekimore_gw_forge::permission::{Permission, Weight};
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
-use sekimore_gw_forge::rules::{Mode, Repo, Signing};
+use sekimore_gw_forge::rules::{Mode, Repo, Signing, glob};
+use serde::Serialize;
 
 use crate::ConfigError;
 use crate::request::{Change, Effect, Line};
@@ -69,6 +71,28 @@ pub fn count(docs: &[RelayDoc]) -> usize {
         .sum()
 }
 
+/// What a line of `forges` is about, for a screen that says once what is equal and first what can
+/// do harm. The line itself is `<host> <repository or board> <rest>`, without the second part
+/// where the forge as a whole is meant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct About {
+    pub host: String,
+    pub repository: Option<String>,
+    pub board: Option<String>,
+    /// A permission or a setting
+    pub what: &'static str,
+    pub value: Option<String>,
+    #[serde(serialize_with = "weight")]
+    pub weight: Weight,
+}
+
+fn weight<S: serde::Serializer>(w: &Weight, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match w {
+        Weight::Harm => "harm",
+        Weight::Ordinary => "ordinary",
+    })
+}
+
 /// A document as it is in effect in the two zones.
 #[derive(Default)]
 pub struct Zones {
@@ -87,6 +111,26 @@ enum Beside {
     /// Any host of a forge in one of the zones
     Zone(usize, [String; 2]),
 }
+
+impl Beside {
+    fn about(&self, host: &str) -> About {
+        let (what, value, weight) = match self {
+            Beside::Ssh(h) => ("ssh", h.as_str(), Weight::Harm),
+            Beside::Below(h) => ("names_below", h.as_str(), Weight::Harm),
+            Beside::Zone(i, _) => ("closed_in", ZONES[*i], Weight::Ordinary),
+        };
+        About {
+            host: host.into(),
+            repository: None,
+            board: None,
+            what,
+            value: Some(value.into()),
+            weight,
+        }
+    }
+}
+
+const ZONES: [&str; 2] = ["sandbox", "trusted"];
 
 impl Zones {
     fn open(&self, host: &str) -> bool {
@@ -130,7 +174,7 @@ impl Zones {
                 let hosts = [r.host.clone(), r.api.clone()];
                 let cut: Vec<&String> = hosts.iter().filter(|h| !uncut.allows_name(h)).collect();
                 if let [cut] = cut[..] {
-                    let zone = ["sandbox", "trusted"][i];
+                    let zone = ZONES[i];
                     let line = format!(
                         "{name} closed in the {zone} zone, all of it: {cut} is not allowed there"
                     );
@@ -143,7 +187,7 @@ impl Zones {
 }
 
 /// What one line of the rules in effect does while it is there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Does {
     /// Something passes that would not without it
     Grants,
@@ -153,7 +197,42 @@ enum Does {
     Names,
 }
 
-type Lines = BTreeSet<(String, Does)>;
+/// By what is shown.
+type Lines = BTreeMap<String, (Does, About)>;
+
+/// What a line says of a repository, a board or the forge.
+struct Says {
+    text: String,
+    does: Does,
+    what: &'static str,
+    value: Option<String>,
+    weight: Weight,
+}
+
+impl Says {
+    fn new(text: &str, does: Does, what: &'static str, weight: Weight) -> Says {
+        Says {
+            text: text.into(),
+            does,
+            what,
+            value: None,
+            weight,
+        }
+    }
+
+    /// One of a list.
+    fn one(what: &'static str, value: String, weight: Weight) -> Says {
+        Says {
+            text: format!("{what} {value}"),
+            value: Some(value),
+            ..Says::new("", Does::Grants, what, weight)
+        }
+    }
+
+    fn permission(p: Permission) -> Says {
+        Says::new(p.as_str(), Does::Grants, p.as_str(), p.weight())
+    }
+}
 
 /// The rules in effect as lines that each stand for themselves: allow and deny of both levels are
 /// worked out, and what is left out is there with its default.
@@ -161,23 +240,39 @@ fn lines(relays: &[Arc<Relay>]) -> Lines {
     let mut out = Lines::new();
     for r in relays {
         let h = &r.host;
-        let mut add = |s: String, d: Does| out.insert((format!("{h} {s}"), d));
-        add(JUDGED.into(), Does::Restricts);
-        add(
-            format!("api {}: the credential goes to {h} and {}", r.api, r.api),
-            Does::Names,
-        );
+        let mut add = |repository: Option<&String>, board: Option<&String>, s: Says| {
+            let of = repository.or(board).map(|n| format!("{n} "));
+            let about = About {
+                host: h.clone(),
+                repository: repository.cloned(),
+                board: board.cloned(),
+                what: s.what,
+                value: s.value,
+                weight: s.weight,
+            };
+            let line = format!("{h} {}{}", of.unwrap_or_default(), s.text);
+            out.insert(line, (s.does, about));
+        };
+        let judged = Says::new(JUDGED, Does::Restricts, "judged", Weight::Ordinary);
+        add(None, None, judged);
+        let text = format!("api {}: the credential goes to {h} and {}", r.api, r.api);
+        let api = Says {
+            value: Some(r.api.clone()),
+            ..Says::new(&text, Does::Names, "api", Weight::Harm)
+        };
+        add(None, None, api);
         for p in r.log_hosts.patterns() {
-            add(format!("log_hosts {p}"), Does::Grants);
+            let host = Says::one("log_hosts", p.to_string(), Weight::Ordinary);
+            add(None, None, host);
         }
         for b in r.forge.boards() {
             for p in b.allowed() {
-                add(format!("{} {p}", b.name), Does::Grants);
+                add(None, Some(&b.name), Says::permission(p));
             }
         }
         for repo in r.forge.repos() {
-            for (s, d) in of_repo(repo) {
-                add(format!("{} {s}", repo.name), d);
+            for s in of_repo(repo) {
+                add(Some(&repo.name), None, s);
             }
         }
     }
@@ -188,6 +283,8 @@ const WRITE: &str = "git-push";
 /// As a pattern cannot be written, so that none looks like it.
 const ANY_BASE: &str = "bases: any";
 const ANY_SIGNER: &str = "signers: any key, and a PGP signature is not verified";
+const UNSIGNED: &str = "signing: not required";
+const UNSIGNED_TAGS: &str = "signed_tags: not required";
 /// Without it a host that is allowed passes as any other does.
 const JUDGED: &str = "judged by these rules";
 
@@ -203,43 +300,90 @@ fn shown(p: &str) -> String {
     out
 }
 
-fn of_repo(r: &Repo) -> Vec<(String, Does)> {
+/// Branches of these folders are where releases come from, by custom.
+const SHARED: [&str; 5] = ["release", "releases", "hotfix", "hotfixes", "production"];
+
+/// A push is ordinary to a folder of branches that nothing says others build on. Which branch is
+/// the default one, or protected, is not in the rules, so any other name counts as one that is.
+fn push_weight(r: &Repo, pattern: &str) -> Weight {
+    let own = match pattern.split_once('/') {
+        Some((dir, _)) => {
+            !dir.is_empty()
+                && !dir.contains(['*', '?'])
+                && !SHARED.contains(&dir.to_ascii_lowercase().as_str())
+        }
+        None => false,
+    };
+    let is_base = r.is_named_base(pattern) || r.bases.iter().any(|b| glob(pattern, b));
+    match own && !is_base {
+        true => Weight::Ordinary,
+        false => Weight::Harm,
+    }
+}
+
+fn of_repo(r: &Repo) -> Vec<Says> {
     use Does::{Grants, Restricts};
-    let mut out = vec![("git-fetch".to_string(), Grants)];
-    out.extend(r.allowed().map(|p| (p.to_string(), Grants)));
+    use Weight::{Harm, Ordinary};
+    let mut out = vec![Says::new("git-fetch", Grants, "git-fetch", Ordinary)];
+    out.extend(r.allowed().map(Says::permission));
     if r.mode == Mode::ReadOnly {
         return out;
     }
-    out.push((WRITE.into(), Grants));
-    let each = |what: &'static str, list: &[String]| -> Vec<(String, Does)> {
-        let line = |p: &String| (format!("{what} {}", shown(p)), Grants);
-        list.iter().map(line).collect()
-    };
-    out.extend(each("push", &r.push));
-    out.extend(each("tags", &r.tags));
-    if r.bases.is_empty() {
-        out.push((ANY_BASE.into(), Grants));
+    out.push(Says::new(WRITE, Grants, WRITE, Ordinary));
+    for p in &r.push {
+        out.push(Says::one("push", shown(p), push_weight(r, p)));
     }
-    out.extend(each("bases", &r.bases));
-    for (is, what, does) in [
-        (r.delete, "delete", Grants),
-        (r.force_push, "force_push", Grants),
-        (r.merge_any_head, "merge_any_head", Grants),
-        (r.delete_merged_branch, "delete_merged_branch", Grants),
-        (r.signed_tags, "signed_tags", Restricts),
+    let tags = r.tags.iter();
+    out.extend(tags.map(|p| Says::one("tags", shown(p), Harm)));
+    // where a merge can go, if one may merge
+    let merges = r.allowed().any(|p| p.as_str() == "pr:merge");
+    let base = if merges { Harm } else { Ordinary };
+    if r.bases.is_empty() {
+        out.push(Says::new(ANY_BASE, Grants, "any_base", base));
+    }
+    let bases = r.bases.iter();
+    out.extend(bases.map(|p| Says::one("bases", shown(p), base)));
+    let signing = r.signing == Signing::Required;
+    for (is, text, does, what, weight) in [
+        (r.delete, "delete", Grants, "delete", Harm),
+        (r.force_push, "force_push", Grants, "force_push", Harm),
         (
-            r.signing == Signing::Required,
-            "signing required",
-            Restricts,
+            r.merge_any_head,
+            "merge_any_head",
+            Grants,
+            "merge_any_head",
+            Harm,
         ),
+        (
+            r.delete_merged_branch,
+            "delete_merged_branch",
+            Grants,
+            "delete_merged_branch",
+            Harm,
+        ),
+        (
+            r.signed_tags,
+            "signed_tags",
+            Restricts,
+            "signed_tags",
+            Ordinary,
+        ),
+        (!r.signed_tags, UNSIGNED_TAGS, Grants, "unsigned_tags", Harm),
+        (signing, "signing required", Restricts, "signing", Ordinary),
+        (!signing, UNSIGNED, Grants, "unsigned", Harm),
     ] {
         if is {
-            out.push((what.into(), does));
+            out.push(Says::new(text, does, what, weight));
         }
     }
-    out.extend(r.signers.names().map(|k| (format!("signers {k}"), Grants)));
+    // one more key is one more that may sign
+    out.extend(
+        r.signers
+            .names()
+            .map(|k| Says::one("signers", k.to_string(), Harm)),
+    );
     if r.signers.is_empty() {
-        out.push((ANY_SIGNER.into(), Grants));
+        out.push(Says::new(ANY_SIGNER, Grants, "any_signer", Harm));
     }
     out
 }
@@ -254,17 +398,19 @@ pub fn changes(old: &Zones, new: &Zones) -> (Vec<Change>, Vec<Change>) {
     let (was, is) = (old.beside(), new.beside());
     let differ = |from: &BTreeMap<String, Beside>, to: &BTreeMap<String, Beside>| {
         let one = |(entry, b): (&String, &Beside)| {
-            let (before, after) = (old.passes(b), new.passes(b));
+            let effect = match (old.passes(b), new.passes(b)) {
+                (false, true) => Effect::Opens,
+                (true, false) => Effect::Closes,
+                _ => Effect::None,
+            };
+            let about = b.about(entry.split(' ').next().unwrap_or_default());
             Change {
                 line: Line {
                     key: "forges",
                     entry: entry.clone(),
                 },
-                effect: match (before, after) {
-                    (false, true) => Effect::Opens,
-                    (true, false) => Effect::Closes,
-                    _ => Effect::None,
-                },
+                effect,
+                forge: Some(Box::new(weighed(about, effect, false))),
             }
         };
         let only = from.iter().filter(|(e, _)| !to.contains_key(*e));
@@ -273,6 +419,15 @@ pub fn changes(old: &Zones, new: &Zones) -> (Vec<Change>, Vec<Change>) {
     gone.extend(differ(&was, &is));
     come.extend(differ(&is, &was));
     (gone, come)
+}
+
+/// What opens by a line that permits nothing itself can do harm: a restriction that ends, another
+/// place for the credential.
+fn weighed(mut a: About, effect: Effect, grants: bool) -> About {
+    if effect == Effect::Opens && !grants {
+        a.weight = Weight::Harm;
+    }
+    a
 }
 
 /// `was_open` and `open` say whether any zone reaches a host before and after.
@@ -288,7 +443,7 @@ fn permitted(
     };
     let (old, new) = (lines(old), lines(new));
     let differ = |from: &Lines, to: &Lines, added: bool| {
-        let one = |(entry, does): &(String, Does)| {
+        let one = |(entry, (does, about)): (&String, &(Does, About))| {
             // `<host> <repository> <rest>`
             let mut parts = entry.splitn(3, ' ');
             let of = format!(
@@ -297,8 +452,10 @@ fn permitted(
                 parts.next().unwrap_or_default()
             );
             let rest = parts.next().unwrap_or_default();
-            let there =
-                |set: &Lines, what: &str| set.contains(&(format!("{of} {what}"), Does::Grants));
+            let there = |set: &Lines, what: &str| {
+                set.get(&format!("{of} {what}"))
+                    .is_some_and(|(d, _)| *d == Does::Grants)
+            };
             // one of a list does not open what "any" had open already
             let narrows = match rest.split(' ').next() {
                 Some("bases") => there(to, ANY_BASE),
@@ -316,9 +473,7 @@ fn permitted(
                 },
                 (Does::Grants, false) if kept => Effect::Opens,
                 // the whole forge goes, and nothing comes in its place
-                (Does::Names, false)
-                    if !to.iter().any(|(e, _)| e.starts_with(&format!("{host} "))) =>
-                {
+                (Does::Names, false) if !to.keys().any(|e| e.starts_with(&format!("{host} "))) => {
                     Effect::Closes
                 }
                 (Does::Grants, _) if narrows => Effect::None,
@@ -335,15 +490,19 @@ fn permitted(
                 Effect::Closes if !added && !was_open(host) => Effect::None,
                 e => e,
             };
+            // a line that is gone and opens something was a limit, whatever it said
+            let grants = added && *does == Does::Grants;
             Change {
                 line: Line {
                     key: "forges",
                     entry: entry.clone(),
                 },
                 effect,
+                forge: Some(Box::new(weighed(about.clone(), effect, grants))),
             }
         };
-        from.difference(to).map(one).collect()
+        let only = from.iter().filter(|(e, _)| !to.contains_key(*e));
+        only.map(one).collect()
     };
     (differ(&old, &new, false), differ(&new, &old, true))
 }
@@ -446,11 +605,11 @@ mod tests {
             ),
             (
                 rw("bases: [main], signed_tags: false"),
-                vec!["-!o/r signed_tags"],
+                vec!["-!o/r signed_tags", "+!o/r signed_tags: not required"],
             ),
             (
                 rw("bases: [main], signing: required"),
-                vec!["+.o/r signing required"],
+                vec!["-.o/r signing: not required", "+.o/r signing required"],
             ),
             (
                 format!("{base}, log_hosts: [.x.example]"),
@@ -470,6 +629,7 @@ mod tests {
                     "-.o/r push a",
                     "- o/r signed_tags",
                     "-.o/r signers: any key, and a PGP signature is not verified",
+                    "-.o/r signing: not required",
                 ],
             ),
         ] {
@@ -482,7 +642,7 @@ mod tests {
         );
         assert_eq!(
             diff(&rw("bases: [main], signing: required"), &base),
-            ["-!o/r signing required"]
+            ["-!o/r signing required", "+!o/r signing: not required"]
         );
         // a denial on either level takes the permission away
         let all = "permissions: {allow: [pr:read, pr:create]}";
@@ -537,5 +697,171 @@ mod tests {
             (come[0].line.entry.as_str(), come[0].effect),
             (want, Effect::Opens)
         );
+    }
+
+    fn weights(old: &str, new: &str) -> Vec<(String, Weight)> {
+        let of = |y: &str| if y.is_empty() { vec![] } else { relays(y) };
+        let (gone, come) = permitted(&of(old), &of(new), |_| true, |_| true);
+        let all = gone.into_iter().chain(come);
+        all.map(|c| (c.line.entry, c.forge.unwrap().weight))
+            .collect()
+    }
+
+    #[test]
+    fn what_can_do_harm_is_exactly_this() {
+        let every: Vec<&str> = Permission::all().map(|p| p.as_str()).collect();
+        let every = every.join(", ");
+        let all = format!(
+            "[{{host: github.com, log_hosts: [.x.example], permissions: {{allow: [{every}]}}, repos: [
+              {{name: o/r, mode: read-write, push: [me/*, main], tags: [v*], bases: [main], delete: true,
+                force_push: true, merge_any_head: true, delete_merged_branch: true, signing: required, signers: [ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f]}},
+              {{name: o/s, mode: read-write, signed_tags: false}}]}}]"
+        );
+        let of = |w: Weight, repo: &str| -> Vec<String> {
+            let start = format!("github.com {repo} ");
+            let all = weights("", &all).into_iter().filter(|(_, is)| *is == w);
+            all.filter_map(|(e, _)| e.strip_prefix(&start).map(str::to_string))
+                .collect()
+        };
+        let harm = of(Weight::Harm, "o/r");
+        assert_eq!(
+            harm,
+            [
+                "bases main",
+                "ci:dispatch",
+                "ci:rerun",
+                "delete",
+                "delete_merged_branch",
+                "force_push",
+                "issue:comment_delete",
+                "merge_any_head",
+                "pr:comment_delete",
+                "pr:merge",
+                "pr:review",
+                "push main",
+                "release:create",
+                "release:publish",
+                "security:dismiss",
+                "signers SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA",
+                "tags v*",
+            ]
+        );
+        let ordinary = of(Weight::Ordinary, "o/r");
+        for e in [
+            "push me/*",
+            "signing required",
+            "signed_tags",
+            "git-push",
+            "pr:create",
+        ] {
+            assert!(ordinary.iter().any(|o| o == e), "{e}: {ordinary:?}");
+        }
+        let missing = of(Weight::Harm, "o/s");
+        for e in [ANY_BASE, ANY_SIGNER, UNSIGNED, UNSIGNED_TAGS] {
+            assert!(missing.iter().any(|o| o == e), "{e}: {missing:?}");
+        }
+        assert_eq!(of(Weight::Harm, "api").len(), 1);
+    }
+
+    #[test]
+    fn a_push_is_ordinary_only_to_a_folder_nobody_builds_on() {
+        let base = |b: &str| {
+            let y = format!(
+                "[{{host: github.com, repos: [{{name: o/r, mode: read-write, bases: [{b}]}}]}}]"
+            );
+            relays(&y)[0].forge.repos()[0].clone()
+        };
+        let r = base("main, team/next, 'stable/*'");
+        for p in ["me/*", "sekimore/x", "a/b/*"] {
+            assert_eq!(push_weight(&r, p), Weight::Ordinary, "{p}");
+        }
+        for p in [
+            "main",
+            "*",
+            "**",
+            "x",
+            "x*",
+            "*/x",
+            "m?/x",
+            "/x",
+            "release/*",
+            "Release/1",
+            "team/*",
+            "team/next",
+            "stable/1",
+            "stable/*",
+        ] {
+            assert_eq!(push_weight(&r, p), Weight::Harm, "{p}");
+        }
+        // any base: no name is one
+        assert_eq!(push_weight(&base("'*'"), "main"), Weight::Harm);
+    }
+
+    #[test]
+    fn a_limit_that_goes_can_do_harm() {
+        let rw = |more: &str| {
+            format!(
+                "[{{host: github.com, repos: [{{name: o/r, mode: read-write, push: [me/*], {more}}}]}}]"
+            )
+        };
+        let w = weights(&rw("signing: required"), &rw("signing: optional"));
+        let line = |e: &str| (format!("github.com o/r {e}"), Weight::Harm);
+        assert_eq!(w, [line("signing required"), line(UNSIGNED)]);
+        let gone = weights(&rw("bases: [main]"), "");
+        let judged = format!("github.com {JUDGED}");
+        assert!(gone.contains(&(judged, Weight::Harm)), "{gone:?}");
+    }
+
+    #[test]
+    fn a_line_says_what_it_is_about() {
+        let (_, come) = permitted(
+            &[],
+            &relays(
+                "[{host: github.com, repos: [{name: o/r, mode: read-write, push: [\"a\\u202eb/*\"]}],
+                   boards: [{name: users/o/projects/1, permissions: {allow: [project:read]}}]}]",
+            ),
+            |_| true,
+            |_| true,
+        );
+        let of = |end: &str| {
+            let c = come.iter().find(|c| c.line.entry.ends_with(end));
+            serde_json::to_value(c.unwrap()).unwrap()
+        };
+        let line = |entry: &str,
+                    repo: Option<&str>,
+                    board: Option<&str>,
+                    what: &str,
+                    value: Option<&str>,
+                    weight: &str| {
+            serde_json::json!({"key": "forges", "entry": entry, "effect": "opens", "forge":
+                {"host": "github.com", "repository": repo, "board": board, "what": what, "value": value, "weight": weight}})
+        };
+        let push = "a\\u{202e}b/*";
+        let entry = format!("github.com o/r push {push}");
+        assert_eq!(
+            of("b/*"),
+            line(&entry, Some("o/r"), None, "push", Some(push), "ordinary")
+        );
+        let (board, entry) = (
+            "users/o/projects/1",
+            "github.com users/o/projects/1 project:read",
+        );
+        assert_eq!(
+            of("project:read"),
+            line(entry, None, Some(board), "project:read", None, "ordinary")
+        );
+        let entry =
+            "github.com api api.github.com: the credential goes to github.com and api.github.com";
+        assert_eq!(
+            of("api.github.com"),
+            line(entry, None, None, "api", Some("api.github.com"), "harm")
+        );
+        // the text is the names and the rest, for whoever puts lines together
+        for c in &come {
+            let a = c.forge.as_ref().unwrap();
+            let of = a.repository.as_ref().or(a.board.as_ref());
+            let start = of.map_or(format!("{} ", a.host), |n| format!("{} {n} ", a.host));
+            assert!(c.line.entry.starts_with(&start), "{c:?}");
+        }
     }
 }

@@ -83,6 +83,9 @@ pub struct Change {
     #[serde(flatten)]
     pub line: Line,
     pub effect: Effect,
+    /// Of a line of `forges`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forge: Option<Box<crate::forges::About>>,
 }
 
 /// What a requested `config.yml` would change against the approved one.
@@ -240,7 +243,11 @@ pub fn changes(
         lines
             .into_iter()
             .zip(effects)
-            .map(|((line, _), effect)| Change { line, effect })
+            .map(|((line, _), effect)| Change {
+                line,
+                effect,
+                forge: None,
+            })
             .collect()
     };
     let (mut removed, mut added): (Vec<Change>, Vec<Change>) =
@@ -277,7 +284,11 @@ pub fn changes(
         out.opens |= effect == Effect::Opens;
         let line = signing_line();
         let side = if is { &mut out.added } else { &mut out.removed };
-        side.push(Change { line, effect });
+        side.push(Change {
+            line,
+            effect,
+            forge: None,
+        });
     }
     secret_changes(approved, requested, &mut out)?;
     Ok(out)
@@ -302,6 +313,7 @@ fn secret_changes(
                 entry: entry.clone(),
             },
             effect,
+            forge: None,
         };
         let gone = old.iter().filter(|l| !new.contains(l));
         out.removed.extend(gone.map(|l| change(l, Effect::Closes)));
