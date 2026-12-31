@@ -18,8 +18,9 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   one peer MAC and one peer IPv4 source, ARP only for that pair, IPv6 off, DHCP dropped, and
   nothing addressed to the gateway but DNS, ping and requests for signatures. It cannot be turned off.
 - DNS from the tenant's `allow_domains` and `allow_tcp` hosts; answers pointing at private,
-  loopback, link-local or other special addresses, the host's own addresses (read at start,
-  on reload and when a tenant is created: list one that comes later in `deny`) or the `deny` ranges are dropped. IPv4 only.
+  loopback, link-local or other special addresses, the host's own addresses (read again every 2
+  seconds) or the `deny` ranges are dropped. IPv4 only.
+  A host at a private address needs an entry of its own (below).
 - Egress: TCP is redirected to the gateway, judged by the TLS SNI (443) or the HTTP `Host` (80)
   without terminating TLS, and connected to the name as the gateway resolves it, never to the
   address the peer chose. Plain HTTP passes one request per connection (`Connection: close`).
@@ -41,6 +42,37 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   sekimore-gw records tenant/sandbox/conn --last 20
   ```
 - Records of what each tenant did, kept on disk (below).
+
+## Hosts at private addresses
+
+`allow_domains` and `allow_tcp` never open a private address, wherever an allowed name points. A
+host behind a VPN or on the network of an office has an entry with its name and its range together:
+
+```yaml
+allow_private:
+  - { host: git.corp.example, range: 10.20.0.0/16 }
+  - { host: build.corp.example, range: 10.20.7.12, ports: [22, 443] }
+```
+
+- `host` is one whole name, no wildcard. It needs no entry in `allow_domains`; without one it is
+  open in the range only, not at a public address.
+- `range` is in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10, and not wider than
+  /16. Write it as narrow as you can: who answers for the name chooses the host in it. A host in
+  two ranges has two entries.
+- `ports` are of 22, 80 and 443; 80 and 443 when left out.
+- Of the answers for the name only those in the range are given and used. The address is checked
+  again for each connection, and open ones are closed when the entry goes.
+- Never opened, also inside a range: the networks of the zones and those the gateway's machine is
+  on, the metadata addresses of clouds, 100.100.100.100 (a common VPN's own service), and `deny`. The
+  machine's addresses are read again before a private one is answered or connected to; an open
+  connection to one that becomes the machine's own ends within 2 seconds. A range that is all inside
+  such a network opens nothing: `allow_private_closed` in the tenant's status has it. Loopback, link-local and multicast addresses
+  cannot be a range.
+- **The gateway cannot tell the address of the person's computer in its own network.** If it is in the
+  range and the name points there, it is reached like any other. Leave it out of the range.
+- In a `config.yml` (managed mode) an entry can be in `trusted.add` too, and `trusted.remove` with
+  the name closes it there. `ceiling: { deny_private: true }` in the person's settings forbids all.
+- Not done: signing in to a forge at a private address (`POST /v1/logins`), IPv6, other ports.
 
 ## Judged requests
 
@@ -72,7 +104,7 @@ The zone has to trust the tenant's CA for these names: see [the bundle](#the-bun
   name of such a server.
 - The certificate of the CA does not limit it to these names, and it is valid for 10 years. A zone that
   trusts it trusts whatever the gateway answers for. Put it only into the zone it is for.
-- The names are exact, in lower case, and have to be in `allow_domains` as well. They are not reachable
+- The names are exact, in lower case, and have to be in `allow_domains` (or `allow_private`) as well. They are not reachable
   over plain HTTP. With `mode: managed` the rule documents cannot have `domain_handlers`.
 - The real server's certificate is checked against `/etc/ssl/certs/ca-certificates.crt`, read at start
   and on reload. If it is not good, nothing is sent and the client gets 502 with the reason.
@@ -305,6 +337,7 @@ trusted:                          # what differs for the trusted zone
 schema: 1
 ceiling:
   deny_domains: [gist.example]    # nothing opens these, on any port
+  deny_private: true              # nor any host at a private address
 projects:
   shop:
     trusted: { add: [status.example] }
@@ -442,13 +475,16 @@ POST /v1/requests:check
   ```
   `of` are places in `names`. `subject` is `repository`, `board`, or `forge` for the forge as a whole, with
   no names. `what` is a permission or a setting, and the `text` begins with it or is more in words.
-- `weight` is `harm` or `ordinary`; take any other, and a missing one, as `harm`. Lines of other keys have
-  none. `harm` have merging and where a merge goes, approving pull requests and resolving their threads,
+- `weight` is `harm` or `ordinary`; take any other, and a missing one, as `harm`. `harm` have merging and where a merge goes, approving pull requests and resolving their threads,
   starting workflows, releases, deleting, force push, tags, signing that is not required and who may sign,
   the hosts the credential goes to, what nobody judges, and a limit that goes away. A push has it unless it is to a
   folder of branches (`me/*`) that is not a base of pull requests and not called `release` or the like, in a
   repository where nobody may merge, delete or force push: which branch is the default one is not in the rules.
 - A push, a label or a comment can start workflows of the repository. That is not in the weights.
+- Of the lines in `added` and `removed` those that open a host at a private address have
+  `"weight": "harm"`, also a `trusted.remove` that ends and so opens one again: show them first. The
+  other lines there have no `weight`. An entry reads `git.corp.example in 10.20.0.0/16`, with
+  ` on ports 22, 443` when it names them.
 - `over_ceiling` and `held_back` are about every entry of the document, changed or not. `whole`:
   nothing of the entry is left; otherwise a part of its wildcard is cut.
 - `held_back` are the entries that do nothing, or less than they say, because of the person's own
@@ -729,6 +765,7 @@ GET /v1/records/tenant/sandbox/conn?after=5&limit=100
   `start` marks a new making of the tenant, with its `instance`.
 - Not recorded, but for those names: HTTP paths, queries, headers and bodies, and the text of rule documents. A `Host`
   with more in it than a name is recorded as `null`. All text is printable ASCII, the rest escaped.
+- `"private": true` is with a private address that was answered or connected to.
 - Recording never holds up traffic or decides about it. What is over the rate of a stream, or finds
   the disk full or not answering, is left out and counted: in `lost`, in the status, and by a
   record `lost` in the stream once it can be written (`passed`: it had left the gateway; `stayed`:

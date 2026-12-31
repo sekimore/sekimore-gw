@@ -24,8 +24,8 @@ mode: standalone
 #   total_mib: 512    # at most, for all; 64 or more
 
 # Addresses no tenant may reach, besides the built-in private, loopback, link-local and other
-# special ranges and the host's own addresses (as found at start and on reload; list an address
-# the host gets later here). CIDRs, or single addresses.
+# special ranges and the host's own addresses (read again every 2 seconds). CIDRs, or single
+# addresses.
 # deny: [203.0.113.0/24]
 
 # The most memory for what the handlers of `forges` hold, in MiB: 256 to 1024. Left out: 35 % of the
@@ -47,6 +47,10 @@ tenants: []
 #    # TCP to these hosts, judged by the address this tenant's DNS answered for the name
 #    # (only port 22 for now). Separate from allow_domains, which is judged by SNI or Host.
 #    allow_tcp: ["git.example:22"]
+#    # Hosts at a private address: neither list above opens one. The range is /16 or narrower;
+#    # ports are of 22, 80 and 443, the last two when left out.
+#    allow_private:
+#      - { host: git.corp.example, range: 10.20.0.0/16 }
 #    # TLS to these is terminated and each request judged; the zone has to trust the certificate
 #    # that `sekimore-gw ca sandbox` prints. read-only: reading, git clone and git fetch.
 #    # forward: everything. Each name has to be in allow_domains as well.

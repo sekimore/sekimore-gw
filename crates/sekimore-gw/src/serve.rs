@@ -207,7 +207,7 @@ pub fn run(config_path: PathBuf) -> i32 {
             manage: crate::manage::Manage::default(),
             shared: Arc::new(Shared {
                 resolver: RwLock::new(Arc::new(Resolver::new(servers))),
-                filter: watch::Sender::new(Arc::new(address_filter(&config))),
+                filter: watch::Sender::new(Arc::new(address_filter(&config, Vec::new()))),
                 upstream_tls: RwLock::new(Arc::new(upstream_tls(&config))),
                 events: Arc::default(),
                 memory,
@@ -229,6 +229,13 @@ pub fn run(config_path: PathBuf) -> i32 {
         );
         tokio::spawn(record::watch_guards(state.clone()));
         tokio::spawn(record::watch_disk(state.clone()));
+        let shared = state.shared.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(HOST_EVERY).await;
+                shared.see_host();
+            }
+        });
         let api = match crate::api::listen(&config.api_socket) {
             Ok(l) => l,
             Err(e) => {
@@ -327,9 +334,10 @@ impl State {
     /// The upstream resolvers and the host's own addresses as they are now. The host can have
     /// got them after the service started, so this runs before each tenant that comes later.
     pub fn refresh_shared(&self) -> std::io::Result<()> {
-        // held to the end, so a reload in between is not undone
+        // held to the end, so a reload in between is not undone, nor a zone made at the same time
         let config = self.config.lock().unwrap_or_else(|p| p.into_inner());
-        self.shared.set_filter(try_address_filter(&config)?);
+        self.shared
+            .set_filter(try_address_filter(&config, self.wires())?);
         self.set_upstream(upstream_servers(&config));
         if crate::tenant::read(&self.shared.resolver)
             .servers()
@@ -340,6 +348,14 @@ impl State {
             ));
         }
         Ok(())
+    }
+
+    /// The networks of the zones there are. Asked for under the lock of `config`.
+    fn wires(&self) -> Vec<Network> {
+        self.lock_tenants()
+            .values()
+            .map(|t| wire(t.cfg()))
+            .collect()
     }
 
     /// The keys that sign rules, as the file has them. Nothing the API does changes them.
@@ -370,18 +386,32 @@ impl State {
     }
 }
 
-/// The built-in refused ranges, the configured `deny`, and the host's own IPv4 addresses (an
-/// allowed name pointing at the gateway host must not reach its services).
-fn try_address_filter(c: &Config) -> std::io::Result<AddressFilter> {
-    let own = netns::host_addresses()?.into_iter().map(|ip| (ip, 32));
-    let all: Vec<_> = c.deny.iter().copied().chain(own).collect();
-    Ok(AddressFilter::with_extra(&all))
+/// How long an open connection can go on to an address that has become the host's own.
+const HOST_EVERY: Duration = Duration::from_secs(2);
+
+type Network = (std::net::Ipv4Addr, u8);
+
+fn wire(t: &Tenant) -> Network {
+    (t.address, t.prefix)
 }
 
-fn address_filter(c: &Config) -> AddressFilter {
-    try_address_filter(c).unwrap_or_else(|e| {
-        warning!("the host's own addresses are not known, so not refused: {e}");
-        AddressFilter::with_extra(&c.deny)
+/// The built-in refused ranges, the configured `deny`, and the host's own IPv4 addresses (an
+/// allowed name pointing at the gateway host must not reach its services). No rule for a private
+/// range opens the networks the host is on or `wires`, those of the zones. The host's come and go:
+/// `Shared::see_host` keeps them as they are.
+fn try_address_filter(c: &Config, wires: Vec<Network>) -> std::io::Result<AddressFilter> {
+    Ok(without_host(c, wires).with_host(Some(netns::host_addresses()?)))
+}
+
+fn without_host(c: &Config, wires: Vec<Network>) -> AddressFilter {
+    let near: Vec<_> = c.tenants.iter().map(wire).chain(wires).collect();
+    AddressFilter::with_extra(&c.deny, &near)
+}
+
+fn address_filter(c: &Config, wires: Vec<Network>) -> AddressFilter {
+    try_address_filter(c, wires.clone()).unwrap_or_else(|e| {
+        warning!("the host's own addresses are not known: no private address is opened: {e}");
+        without_host(c, wires).with_host(None)
     })
 }
 
@@ -602,7 +632,7 @@ async fn reload(state: &Arc<State>) {
             warning!("records changes on the next start");
         }
         state.set_upstream(upstream_servers(&new));
-        state.shared.set_filter(address_filter(&new));
+        state.shared.set_filter(address_filter(&new, state.wires()));
         *state
             .shared
             .upstream_tls

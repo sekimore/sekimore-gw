@@ -11,7 +11,9 @@
 - HTTP on the same two addresses, port 80: the body is "server <name> host=<Host>"; the
   connection stays open for more requests unless the request says "Connection: close"; each
   request is printed as "http host=<Host>"
-- a banner on 198.51.100.30:22 ("SSH-2.0-git") and 198.51.100.20:22 ("SSH-2.0-elsewhere")
+- the same on two private addresses: 10.20.0.10 ("corp") and 10.21.0.10 ("away")
+- a banner on 198.51.100.30:22 ("SSH-2.0-git") and 198.51.100.20:22 ("SSH-2.0-elsewhere"),
+  10.20.0.30:22 and 10.20.0.10:22
 
 The addresses of read.example and the others at 198.51.100.40 are served by terminate.py.
 
@@ -45,8 +47,23 @@ ZONE = {
     "forge.example": "198.51.100.40",
     "api.forge.example": "198.51.100.40",
     "x.logs.example": "198.51.100.40",
+    "corp.example": "10.20.0.10",
+    "corp-git.example": "10.20.0.30",
+    "away.example": "10.21.0.10",
+    "mix.example": ["10.21.0.10", "10.20.0.10", "198.51.100.10"],
+    "own.example": "10.20.5.1",
+    "lo.example": "127.0.0.1",
+    "multi.example": "224.0.0.9",
+    "zone.example": "10.100.2.2",
+    "gateway.example": "10.100.1.1",
+    "host.example": "192.168.127.254",
+    "meta.example": "100.100.100.200",
+    "near.example": "100.100.100.201",
 }
-NAMES = {"198.51.100.10": "good", "198.51.100.20": "elsewhere", "198.51.100.30": "git"}
+# the first question gets the first answer, all later ones the second; for a second each
+MOVING = {"moving.example": ["10.20.0.10", "10.21.0.10"]}
+NAMES = {"198.51.100.10": "good", "198.51.100.20": "elsewhere", "198.51.100.30": "git",
+         "10.20.0.10": "corp", "10.21.0.10": "away"}
 
 
 class Threaded(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -64,13 +81,18 @@ def dns_reply(q):
     question = q[12:i + 5]
     name = ".".join(labels)
     print("dns name=%s" % name, flush=True)
-    ip = ZONE.get(name)
-    if ip is None:
+    ips, ttl = ZONE.get(name), 60
+    if name in MOVING:
+        ips, ttl = MOVING[name][0], 1
+        if qtype == 1 and len(MOVING[name]) > 1:
+            MOVING[name].pop(0)
+    if ips is None:
         return q[:2] + struct.pack("!HHHHH", 0x8183, 1, 0, 0, 0) + question
     if qtype != 1:
         return q[:2] + struct.pack("!HHHHH", 0x8180, 1, 0, 0, 0) + question
-    rr = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(ip)
-    return q[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + question + rr
+    ips = [ips] if isinstance(ips, str) else ips
+    rr = b"".join(b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, ttl, 4) + socket.inet_aton(ip) for ip in ips)
+    return q[:2] + struct.pack("!HHHHH", 0x8180, 1, len(ips), 0, 0) + question + rr
 
 
 def dns_udp():
@@ -158,9 +180,10 @@ def main():
 
     ctx.sni_callback = remember
     jobs = [(dns_udp, ())]
-    for addr in ("198.51.100.10", "198.51.100.20"):
+    for addr in ("198.51.100.10", "198.51.100.20", "10.20.0.10", "10.21.0.10"):
         jobs += [(tls_server, (addr, ctx)), (http_server, (addr,))]
-    jobs += [(banner, ("198.51.100.30", "SSH-2.0-git")), (banner, ("198.51.100.20", "SSH-2.0-elsewhere"))]
+    jobs += [(banner, ("198.51.100.30", "SSH-2.0-git")), (banner, ("198.51.100.20", "SSH-2.0-elsewhere")),
+             (banner, ("10.20.0.30", "SSH-2.0-corp")), (banner, ("10.20.0.10", "SSH-2.0-corp-web"))]
     ts = [threading.Thread(target=f, args=args, daemon=True) for f, args in jobs]
     for t in ts:
         t.start()
