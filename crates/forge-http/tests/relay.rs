@@ -26,7 +26,7 @@ api: api.example
 log_hosts: [.logs.example]
 permissions: { allow: [pr:read, pr:create, pr:merge, issue:read, ci:read, project:read, repo:read] }
 repos:
-- { name: org/app, mode: read-write, push: ['me/*'], bases: [main], signing: required }
+- { name: org/app, mode: read-write, push: ['me/*'], bases: [main], signing: required, delete_merged_branch: true }
 - { name: org/docs }
 boards: [{ name: orgs/org/projects/3 }]
 ";
@@ -822,7 +822,7 @@ async fn calls_of_the_api() {
         rules["repos"][0],
         json!({
             "name": "org/app", "mode": "read-write", "push": ["me/*"], "tags": [], "bases": ["main"],
-            "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": false, "signed_tags": true,
+            "delete": false, "force_push": false, "merge_any_head": false, "delete_merged_branch": true, "signed_tags": true,
             "signing": "required",
             "permissions": ["ci:read", "issue:read", "pr:create", "pr:merge", "pr:read", "project:read", "repo:read"],
         })
@@ -1116,6 +1116,34 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
         // a hint can be to send it again, and without an answer nobody knows
         let never = !matches!(reply, "HINT" | "NO ANSWER" | "NOT SENT");
         assert_eq!(text.contains("again does not help"), never, "{text}");
+    }
+    // the merge is made, and then there is no credential for what is left to do
+    for reply in ["NO ANSWER", "NO SECRET", "HINT", "NOT SENT", "LOST"] {
+        let w = World::new(move |what, _| {
+            let repo = json!({"full_name": "org/app"});
+            let says = match what {
+                w if w.contains("/pulls/7/merge") => {
+                    json!({"sha": "a", "merged": true}).to_string()
+                }
+                w if w.contains("/pulls/7") => json!({
+                    "number": 7, "state": "open", "user": {"login": "me"},
+                    "head": {"ref": "me/x", "sha": "a".repeat(40), "repo": repo},
+                    "base": {"ref": "main", "repo": repo},
+                })
+                .to_string(),
+                _ => reply.into(),
+            };
+            (200, vec![], says)
+        })
+        .await;
+        let merge = "/repos/org/app/pulls/7/merge";
+        let (r, why) = w
+            .call("api.example", "PUT", merge, r#"{"delete_branch": true}"#)
+            .await;
+        let text = String::from_utf8_lossy(r.body()).to_string();
+        assert_eq!(why.as_deref(), Some("maybe_done"), "{reply}: {text}");
+        assert!(!text.contains("nothing was sent"), "{text}");
+        assert!(w.forge.log().iter().any(|l| l.contains("PUT")), "{reply}");
     }
     // nothing went out yet that changes anything
     let w = World::new(|_, _| (200, vec![], "LOST".into())).await;

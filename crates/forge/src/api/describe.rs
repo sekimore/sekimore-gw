@@ -242,8 +242,9 @@ pub fn guide() -> String {
         "\
 Repositories and boards are given in full: repo is org/app, board is orgs/org/projects/3 or
 users/name/projects/3. `rules` says which ones there are and what is permitted on each.
-A refusal has a message that says what to do; sending the same again does not help. One of the kind
-upstream_sign_in, no_credential or no_answer needs the person. After maybe_done, look before you try again.
+A refusal has a message that says what to do; sending the same again does not help unless it says so.
+One of the kind upstream_sign_in or no_credential needs the person, and so does no_answer if it stays.
+After maybe_done, look before you try again.
 
 Lists come in pages: per_page up to 100, then page or after from the Link header. No Link: that was
 the last page. For project.list, project.fields and pr.threads: first, then after = endCursor.

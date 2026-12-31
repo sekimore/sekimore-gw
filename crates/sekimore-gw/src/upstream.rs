@@ -661,6 +661,12 @@ mod tests {
                     let b64 = |v: &str| base64::engine::general_purpose::STANDARD.encode(v);
                     let mut a = json!({"tenant": "a", "name": "forge"});
                     match answers.next().unwrap() {
+                        Some("HINT") => {
+                            a["missing"] = true.into();
+                            a["hint"] = "run\u{1b}[1m\r\nx \u{202e}now".into();
+                        }
+                        // no answer that can be used
+                        Some("BAD") => {}
                         Some(v) => a["value_base64"] = b64(v).into(),
                         None => a["missing"] = true.into(),
                     }
@@ -1004,6 +1010,17 @@ mod tests {
             panic!()
         };
         assert_eq!(why, "secret forge: not set on the host");
+        // told apart by the kind of answer
+        let s = stage("hint", RULES, &[Some("HINT"), Some("BAD")]).await;
+        assert_eq!(s.own().credential("git.example").as_deref(), Some("forge"));
+        let e = s.own().send(out("git.example", GIT, "/", empty())).await;
+        let SendError::NoCredential { hint: Some(h), .. } = e.unwrap_err() else {
+            panic!()
+        };
+        assert_eq!(h, "run [1m x now");
+        s.rt.rules().secrets.forget("forge");
+        let e = s.own().send(out("git.example", GIT, "/", empty())).await;
+        assert!(matches!(e, Err(SendError::NoAnswer(_))));
         let no_secret = RULES.lines().take(2).collect::<Vec<_>>().join("\n");
         s.rt.set_rules(rules(&no_secret));
         let e = s.own().send(out("git.example", GIT, "/", empty())).await;

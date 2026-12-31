@@ -186,6 +186,8 @@ async fn call(
     let subject = exchange.subject().to_string();
     loop {
         let mut is_log = false;
+        // whether a step before this one may have changed something
+        let before = writing.load(Ordering::Relaxed);
         let reply = match step {
             Step::Send(q) => {
                 writing.store(exchange.is_writing(), Ordering::Relaxed);
@@ -237,9 +239,9 @@ async fn call(
         };
         let (head, body) = reply
             .map_err(|e| match e {
-                SendError::Failed(_) => lost(writing, failed(ask, &e)),
-                // nothing was sent
-                e => failed(ask, &e),
+                // this step was not sent, and there was none before it that counts
+                e if !before && !matches!(e, SendError::Failed(_)) => failed(ask, &e),
+                e => lost(writing, failed(ask, &e)),
             })?
             .into_parts();
         let most = if is_log { MAX_LOG } else { MAX_REPLY };
