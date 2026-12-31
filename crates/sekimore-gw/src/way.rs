@@ -48,7 +48,7 @@ use crate::tenant::{CONNECT_TIMEOUT, NoWay, Shared, read};
 /// For the answer of a proxy: it connects to the server first.
 const REPLY_TIME: Duration = Duration::from_secs(30);
 /// For its word on a password alone: that comes before it connects to a server.
-const PROOF_TIME: Duration = Duration::from_secs(10);
+const PROOF_TIME: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 /// For another connection that is trying the password.
 const TURN_TIME: Duration = Duration::from_secs(45);
 /// A password the proxy refused is tried again after that: it can have been the proxy's fault.
@@ -257,6 +257,16 @@ enum Shown {
     Proven(Basic),
     /// The others wait until it is settled.
     Trial(Basic, OwnedMutexGuard<Auth>),
+}
+
+/// Of a proxy, to a `CONNECT`.
+enum Word {
+    Said(Said),
+    /// It has all of it and says nothing: it connects to the server, which it does only once it took
+    /// the password.
+    Connecting,
+    /// It cannot be asked.
+    None,
 }
 
 impl Shown {
@@ -479,14 +489,23 @@ impl Proxy {
 
     /// What the proxy says to `CONNECT` for port 443 of `name`, on a connection that is for nothing
     /// else. That is its own word; the answer to a plain request can be the server's.
-    async fn asked(&self, shared: &Shared, name: &str, auth: Option<&str>) -> Option<Said> {
-        let said = timeout(PROOF_TIME, async {
-            let mut up = self.connect(shared).await.ok()?;
-            up.write_all(&proxy::connect(name, 443, auth)).await.ok()?;
-            up.flush().await.ok()?;
-            self.head(&mut up).await.ok()
+    async fn asked(&self, shared: &Shared, name: &str, auth: Option<&str>) -> Word {
+        let Ok(mut up) = self.connect(shared).await else {
+            return Word::None;
+        };
+        let ask = proxy::connect(name, 443, auth);
+        let sent = timeout(PROOF_TIME, async {
+            up.write_all(&ask).await?;
+            up.flush().await
         });
-        said.await.ok().flatten()
+        if !matches!(sent.await, Ok(Ok(()))) {
+            return Word::None;
+        }
+        match timeout(PROOF_TIME, self.head(&mut up)).await {
+            Ok(Ok(said)) => Word::Said(said),
+            Ok(Err(_)) => Word::None,
+            Err(_) => Word::Connecting,
+        }
     }
 
     /// Has a password that was not taken yet judged before it goes with a plain request.
@@ -494,8 +513,15 @@ impl Proxy {
         let Shown::Trial(v, mut g) = shown else {
             return Ok(shown);
         };
-        let Some(said) = self.asked(shared, name, Some(&v)).await else {
-            return Ok(Shown::Trial(v, g));
+        let said = match self.asked(shared, name, Some(&v)).await {
+            Word::Said(s) => s,
+            // a zone can name a server that does not answer: that is not to leave it open. If this
+            // was wrong, the next 407 to a CONNECT says so
+            Word::Connecting => {
+                g.proven = true;
+                return Ok(Shown::Proven(v));
+            }
+            Word::None => return Ok(Shown::Trial(v, g)),
         };
         match said.status {
             407 => {
@@ -518,7 +544,7 @@ impl Proxy {
         let own = match (&shown, said.status) {
             (Shown::Trial(..), _) | (_, ..=406 | 408..) => said,
             (_, 407) => match self.asked(shared, name, shown.value()).await {
-                Some(s) if s.status == 407 => s,
+                Word::Said(s) if s.status == 407 => s,
                 _ => return,
             },
         };
@@ -1091,6 +1117,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let answer = says(&head);
         saw.lock().unwrap().push(head);
+        if answer == "never" {
+            return std::future::pending().await;
+        }
         let _ = s.write_all(answer.as_bytes()).await;
         let _ = s.flush().await;
         if answer.starts_with("HTTP/1.1 200") && answer.ends_with("tunnel") {
@@ -1292,6 +1321,27 @@ mod tests {
                 assert_eq!(st.asked.load(Ordering::Relaxed), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_and_says_407_takes_no_password_away() {
+        let says: Says = |h| match h.starts_with("CONNECT") {
+            // it connects to the server
+            true if basic(h) != WANTS => "never".into(),
+            _ => WANTS.into(),
+        };
+        let st = stage(says, Some("right one"), None).await;
+        let p = st.proxy(false, Some("gw"), None);
+        let (s, _) = plain(&st, &p).await;
+        assert!(s.contains("(407)"), "{s}");
+        // the one before the request, that, and the question that follows; none has an answer
+        until(|| st.saw.lock().unwrap().len() == 3).await;
+        tokio::time::sleep(PROOF_TIME + Duration::from_millis(300)).await;
+        assert!(p.lock_trouble().is_none(), "{:?}", p.lock_trouble());
+        assert!(p.auth().lock().await.proven);
+        let saw = st.saw.lock().unwrap().clone();
+        let asked = |h: &&String| h.starts_with("CONNECT a.example:443 ");
+        assert_eq!((saw.len(), saw.iter().filter(asked).count()), (3, 2));
     }
 
     #[tokio::test]

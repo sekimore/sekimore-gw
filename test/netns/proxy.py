@@ -258,8 +258,18 @@ for user in (USER, None):
     c("the others", (passes(tls("a", "allowed.example")), http("allowed.example")), (True, "ok server good host=allowed.example"))
     c("no trouble", trouble(), "")
     c("asked for the password", len(host.asked) - n, 1 if user else 0)
+# port 443 of it drops everything, so squid says nothing to a CONNECT, and the password is not taken yet
+sh(*wan("nft", "add table ip silent; add chain ip silent in { type filter hook input priority 0; }; add rule ip silent in tcp dport 443 drop"), check=True)
+way(None)
 way(URL, USER)
-c.done("a server behind squid that answers 407 costs only its own request: the password stays, others get through, and status has no trouble; the same without a user")
+s = Since()
+silent = sh("ip", "netns", "exec", "zone-a", "curl", "-sS", "--max-time", "25", "--resolve", "allowed.example:80:" + GOOD, "http://allowed.example/407")
+c("the answer of the silent one", silent.stdout + silent.stderr, lambda x: "refused on the way out (407)" in x)
+sh(*wan("nft", "delete table ip silent"), check=True)
+c("the others after it", (passes(tls("a", "allowed.example")), trouble()), (True, ""))
+c("squid passed the 407 on", [x[3] for x in s() if x[1] == "GET"], ["TCP_MISS/407"])
+way(URL, USER)
+c.done("a server behind squid that answers 407 costs only its own request, also when its port 443 does not answer and the password was not taken yet: the password stays, others get through, and status has no trouble; the same without a user")
 
 # --- proxy.changed: the way changes while a connection is being made
 c = Checks("proxy.changed")
