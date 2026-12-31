@@ -7,10 +7,13 @@
 //! schema: 1                            # optional; 1 when left out
 //! allow_domains: [pypi.org, .pythonhosted.org]
 //! allow_tcp: ["git.example:22"]
+//! allow_private:                       # hosts at a private address: the name and where it is
+//!   - { host: git.corp.example, range: 10.20.0.0/16 }   # ports: [22, 443]; 80 and 443 without
 //! forges:                              # git and its API, judged; see sekimore_gw_forge::relay
 //!   - host: github.com
 //!     repos: [{ name: org/app, mode: read-write }]
 //! trusted:                             # what differs for the trusted zone
+//!   # an entry of allow_private can be in it too
 //!   add: ["*.cloud.example", "deploy.example:22"]
 //!   remove: [pypi.org]
 //! secrets: {}                          # see `secrets`
@@ -22,6 +25,7 @@
 //! schema: 1
 //! ceiling:
 //!   deny_domains: [gist.example]       # what no project can open
+//!   deny_private: false                # true: no host at a private address either
 //! projects:
 //!   shop:
 //!     trusted: { add: [status.example], remove: [] }
@@ -31,7 +35,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use sekimore_gw_core::{AllowList, Layer, RuleSet};
+use sekimore_gw_core::{AllowList, Layer, PrivateHost, RuleSet};
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
 use sekimore_gw_signing::Fingerprint;
 use serde::Deserialize;
@@ -52,11 +56,14 @@ pub const MAX_ENTRIES: usize = 2000;
 /// `[` and `{` in one document (see `yaml`). Lists can also be written with `- `.
 pub const MAX_BRACKETS: usize = 250;
 pub const MAX_PROJECT_NAME: usize = 64;
+/// Hosts at private addresses in one list: the first look at a connection goes through them.
+pub const MAX_PRIVATE: usize = 64;
 
 pub(crate) const PROJECT_KEYS: &[&str] = &[
     "schema",
     "allow_domains",
     "allow_tcp",
+    "allow_private",
     "forges",
     "secrets",
     "trusted",
@@ -72,13 +79,77 @@ pub(crate) const NOT_YET: &[&str] = &[
     "profiles",
 ];
 
+/// One host at a private address, as it is written.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateDoc {
+    host: String,
+    range: String,
+    #[serde(default)]
+    ports: Option<Vec<u16>>,
+}
+
+/// An entry of `trusted.add`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Added {
+    Text(String),
+    Private(PrivateDoc),
+}
+
+impl<'de> Deserialize<'de> for Added {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Added, D::Error> {
+        struct One;
+        impl<'de> serde::de::Visitor<'de> for One {
+            type Value = Added;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, or a mapping with host and range")
+            }
+
+            fn visit_str<E>(self, s: &str) -> Result<Added, E> {
+                Ok(Added::Text(s.into()))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, m: A) -> Result<Added, A::Error> {
+                let m = serde::de::value::MapAccessDeserializer::new(m);
+                PrivateDoc::deserialize(m).map(Added::Private)
+            }
+        }
+        d.deserialize_any(One)
+    }
+}
+
+/// Checks one list of them.
+pub(crate) fn private_hosts<'a>(
+    docs: impl IntoIterator<Item = &'a PrivateDoc>,
+    at: &str,
+) -> Result<Vec<PrivateHost>, ConfigError> {
+    let mut out: Vec<PrivateHost> = Vec::new();
+    for d in docs {
+        let e = PrivateHost::new(&d.host, &d.range, d.ports.as_deref())
+            .map_err(|e| ConfigError(format!("{at}: {e}")))?;
+        let same = |o: &PrivateHost| o.host() == e.host() && o.range() == e.range();
+        if out.iter().any(same) {
+            return err(format!("{at}: {} in {} is listed twice", d.host, d.range));
+        }
+        if out.len() == MAX_PRIVATE {
+            return err(format!(
+                "{at}: more than {MAX_PRIVATE} hosts at private addresses"
+            ));
+        }
+        out.push(e);
+    }
+    Ok(out)
+}
+
 /// The difference one side writes for the trusted zone. An entry is a domain as in
-/// `allow_domains`, or `host:port` as in `allow_tcp`.
+/// `allow_domains`, `host:port` as in `allow_tcp`, or (only added) a mapping as in
+/// `allow_private`. A host removed is removed at every address.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Diff {
     #[serde(default)]
-    pub add: Vec<String>,
+    pub add: Vec<Added>,
     #[serde(default)]
     pub remove: Vec<String>,
 }
@@ -93,6 +164,8 @@ pub struct Project {
     pub allow_domains: Vec<String>,
     #[serde(default)]
     pub allow_tcp: Vec<String>,
+    #[serde(default)]
+    pub allow_private: Vec<PrivateDoc>,
     #[serde(default)]
     pub forges: Vec<RelayDoc>,
     #[serde(default)]
@@ -128,6 +201,8 @@ struct GitSigning {
 pub struct Ceiling {
     #[serde(default)]
     pub deny_domains: Vec<String>,
+    #[serde(default)]
+    pub deny_private: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -217,7 +292,15 @@ impl Diff {
     }
 
     pub(crate) fn layer(&self, at: &str) -> Result<Layer, ConfigError> {
-        let (add, add_tcp) = split(&self.add, &format!("{at}.add"))?;
+        let (mut texts, mut private) = (Vec::new(), Vec::new());
+        for a in &self.add {
+            match a {
+                Added::Text(t) => texts.push(t),
+                Added::Private(p) => private.push(p),
+            }
+        }
+        let (add, add_tcp) = split(&texts, &format!("{at}.add"))?;
+        let add_private = private_hosts(private, &format!("{at}.add"))?;
         let (remove, remove_tcp) = split(&self.remove, &format!("{at}.remove"))?;
         if add.overlaps(&remove) || add_tcp.iter().any(|e| remove_tcp.contains(e)) {
             return err(format!("{at}: the same entry is in both add and remove"));
@@ -227,13 +310,18 @@ impl Diff {
             remove_tcp,
             add,
             add_tcp,
+            add_private,
         })
     }
 }
 
 /// Domains and `host:port` entries of one list.
-fn split(entries: &[String], at: &str) -> Result<(AllowList, Vec<(String, u16)>), ConfigError> {
-    let (tcp, names): (Vec<&String>, Vec<&String>) = entries.iter().partition(|e| e.contains(':'));
+fn split<S: AsRef<str>>(
+    entries: &[S],
+    at: &str,
+) -> Result<(AllowList, Vec<(String, u16)>), ConfigError> {
+    let all = entries.iter().map(AsRef::as_ref);
+    let (tcp, names): (Vec<&str>, Vec<&str>) = all.partition(|e| e.contains(':'));
     Ok((list(&names, at)?, parse_tcp(&tcp, at)?))
 }
 
@@ -274,7 +362,8 @@ impl Project {
         let p: Project = typed(m)?;
         check_schema(p.schema)?;
         let forges = crate::forges::count(&p.forges);
-        check_count(p.allow_domains.len() + p.allow_tcp.len() + p.trusted.len() + forges)?;
+        let own = p.allow_domains.len() + p.allow_tcp.len() + p.allow_private.len();
+        check_count(own + p.trusted.len() + forges)?;
         // every entry is checked, also those the tenant at hand does not use
         p.base()?;
         p.trusted.layer("trusted")?;
@@ -289,26 +378,30 @@ impl Project {
     /// The secrets for one zone. That a host gets one does not open it: the rules do.
     pub fn secrets(&self, trusted: bool) -> Result<Vec<Binding>, ConfigError> {
         let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
-        let mut allows = vec![&base.add];
-        if trusted {
-            allows.push(&diff.add);
-        }
-        self.secrets.of_zone(trusted, &allows, &self.relays()?)
+        let allows = |h: &str| opens_web(&base, h) || trusted && opens_web(&diff, h);
+        self.secrets.of_zone(trusted, allows, &self.relays()?)
     }
 
     /// The forges, whichever zone they are for: `forges_of` has those of one.
     pub fn relays(&self) -> Result<Vec<Arc<Relay>>, ConfigError> {
-        let allow = list(&self.allow_domains, "allow_domains")?;
-        crate::forges::read(&self.forges, |h| allow.allows_normalized(h))
+        let base = self.base()?;
+        crate::forges::read(&self.forges, |h| opens_web(&base, h))
     }
 
     pub(crate) fn base(&self) -> Result<Layer, ConfigError> {
         Ok(Layer {
             add: list(&self.allow_domains, "allow_domains")?,
             add_tcp: parse_tcp(&self.allow_tcp, "allow_tcp")?,
+            add_private: private_hosts(&self.allow_private, "allow_private")?,
             ..Layer::default()
         })
     }
+}
+
+/// Whether HTTPS to `host`, a whole name, is among what the layer adds.
+pub(crate) fn opens_web(l: &Layer, host: &str) -> bool {
+    let mut private = l.add_private.iter();
+    l.add.allows_normalized(host) || private.any(|e| e.host() == host && e.ports().contains(&443))
 }
 
 impl Settings {
@@ -381,7 +474,14 @@ pub(crate) fn both_or_none(
         }
     }
     let deny = s.deny()?;
-    let set = RuleSet::new(layers.clone(), deny.clone());
+    let make = |layers, deny| {
+        let set = RuleSet::new(layers, deny);
+        match s.ceiling.deny_private {
+            true => set.without_private(),
+            false => set,
+        }
+    };
+    let set = make(layers.clone(), deny.clone());
     let alone: Vec<String> = p
         .relays()?
         .iter()
@@ -393,7 +493,7 @@ pub(crate) fn both_or_none(
     }
     let all: Vec<String> = deny.patterns().iter().map(|p| p.to_string()).collect();
     let deny = list(&[all, alone].concat(), "ceiling.deny_domains")?;
-    Ok((RuleSet::new(layers, deny), Some(set)))
+    Ok((make(layers, deny), Some(set)))
 }
 
 /// The key git in one tenant of `project` can sign with. Not in the trusted zone: that one asks the
@@ -777,5 +877,136 @@ forges:
         ] {
             assert!(Settings::read(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    const PRIVATE: &str = "allow_domains: [pypi.org]\nallow_private:\n\
+        - { host: git.example, range: 10.20.0.0/16 }\n\
+        - host: git.example\n  range: 10.30.0.0/24\n  ports: [22]\n\
+        trusted:\n  add: [status.example, { host: db.example, range: 192.168.7.9, ports: [443] }]\n";
+
+    #[test]
+    fn hosts_at_private_addresses_per_zone() {
+        let p = Project::read(PRIVATE.as_bytes(), &[]).unwrap();
+        let of = |settings: &str, trusted| {
+            let s = Settings::read(settings.as_bytes()).unwrap();
+            let set = effective(&p, &s, "shop", trusted).unwrap();
+            let all: Vec<String> = set.private().iter().map(|e| e.to_string()).collect();
+            all.join("; ")
+        };
+        let both = "git.example in 10.20.0.0/16; git.example in 10.30.0.0/24 on port 22";
+        assert_eq!(of("{}", false), both);
+        let db = "db.example in 192.168.7.9/32 on port 443";
+        assert_eq!(of("{}", true), format!("{both}; {db}"));
+        for none in ["{ deny_private: true }", "{ deny_domains: [.example.org] }"] {
+            let got = of(&format!("ceiling: {none}"), true);
+            assert_eq!(got.is_empty(), none.contains("private"), "{none}: {got}");
+        }
+        assert_eq!(of("ceiling: { deny_domains: [git.example] }", true), db);
+        // the person's own difference, both ways
+        let own = "projects: { shop: { trusted: { remove: ['git.example:22', db.example], \
+                   add: [{ host: nas.example, range: 10.40.0.0/16 }] } } }";
+        assert_eq!(of(own, false), both);
+        assert_eq!(
+            of(own, true),
+            "git.example in 10.20.0.0/16; nas.example in 10.40.0.0/16"
+        );
+    }
+
+    #[test]
+    fn a_private_host_that_does_not_read_refuses_the_document() {
+        for (bad, says) in [
+            ("[git.example]", "allow_private: "),
+            ("[{ host: git.example }]", "missing field `range`"),
+            ("[{ range: 10.20.0.0/16 }]", "missing field `host`"),
+            (
+                "[{ host: git.example, range: 10.20.0.0/16, port: 22 }]",
+                "unknown field",
+            ),
+            (
+                "[{ host: git.example, range: 10.0.0.0/8 }]",
+                "wider than /16",
+            ),
+            (
+                "[{ host: git.example, range: 169.254.0.0/16 }]",
+                "not in a private range",
+            ),
+            (
+                "[{ host: git.example, range: 10.20.0.0/16, ports: [] }]",
+                "ports: ",
+            ),
+            (
+                "[{ host: '*.git.example', range: 10.20.0.0/16 }]",
+                "no wildcard",
+            ),
+            (
+                "[{ host: git.example, range: 10.20.0.0/16 }, { host: git.example, range: 10.20.0.0/16, ports: [22] }]",
+                "listed twice",
+            ),
+        ] {
+            let got = e(&format!("allow_private: {bad}\n"));
+            assert!(got.contains(says), "{bad}: {got}");
+            assert!(!got.contains('\n'));
+        }
+        let got = e("trusted: { add: [{ host: git.example, range: 10.0.0.0/8 }] }\n");
+        assert!(
+            got.contains("trusted.add: range: 10.0.0.0/8 is wider"),
+            "{got}"
+        );
+        assert!(e("trusted: { add: [1] }\n").contains("a string, or a mapping"));
+        assert!(
+            e("trusted: { remove: [{ host: a.example, range: 10.2.0.0/16 }] }\n")
+                .contains("string")
+        );
+        assert!(e("allow_domains: [{ host: a.example, range: 10.2.0.0/16 }]\n").contains("string"));
+        assert!(se("ceiling: { deny_private: 1 }\n").contains("ceiling"));
+        let many: String = (0..=MAX_PRIVATE)
+            .map(|i| format!("- host: h{i}.example\n  range: 10.20.0.0/16\n"))
+            .collect();
+        assert!(e(&format!("allow_private:\n{many}")).contains("more than 64"));
+    }
+
+    #[test]
+    fn a_forge_at_a_private_address_is_judged_like_any_other() {
+        let text = "allow_private:\n\
+            - { host: git.corp.example, range: 10.20.0.0/16 }\n\
+            - { host: api.git.corp.example, range: 10.20.0.0/16 }\n\
+            forges: [{ host: git.corp.example, api: api.git.corp.example }]\n\
+            secrets: { forge: { zone: sandbox, to: [git.corp.example, api.git.corp.example], as: forge } }\n";
+        let p = Project::read(text.as_bytes(), &[]).unwrap();
+        assert_eq!(p.secrets(false).unwrap().len(), 2);
+        let of = |text: &str, settings: &str, trusted| {
+            let p = Project::read(text.as_bytes(), &[]).unwrap();
+            let s = Settings::read(settings.as_bytes()).unwrap();
+            let set = effective(&p, &s, "shop", trusted).unwrap();
+            (set.private().len(), forges_of(&p, &set).unwrap().len())
+        };
+        assert_eq!(of(text, "{}", false), (2, 1));
+        // half of it is none
+        assert_eq!(
+            of(
+                text,
+                "ceiling: { deny_domains: [api.git.corp.example] }",
+                false
+            ),
+            (0, 0)
+        );
+        assert_eq!(of(text, "ceiling: { deny_private: true }", false), (0, 0));
+        // taken from a zone and opened there again as a private host: still judged
+        let again = format!(
+            "{text}trusted:\n  remove: [.git.corp.example]\n  add:\n\
+             \x20 - {{ host: git.corp.example, range: 10.20.0.0/16 }}\n\
+             \x20 - {{ host: api.git.corp.example, range: 10.20.0.0/16 }}\n"
+        );
+        assert_eq!(of(&again, "{}", true), (2, 1));
+        let only_ssh = text.replacen(
+            "range: 10.20.0.0/16 }",
+            "range: 10.20.0.0/16, ports: [22] }",
+            1,
+        );
+        assert!(
+            e(&only_ssh).contains("is not in allow_domains"),
+            "{}",
+            e(&only_ssh)
+        );
     }
 }

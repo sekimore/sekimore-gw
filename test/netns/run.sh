@@ -37,7 +37,7 @@ cleanup() {
   pkill -f 'sekimore-gw serve' 2>/dev/null
   pkill -f "$here/servers.py" 2>/dev/null
   for n in zone-a zone-b wan gwt-a gwt-b gwt-c gwt-d gw-parked; do ip netns delete "$n" 2>/dev/null; done
-  ip link delete wan0 2>/dev/null
+  ip link delete wan0 2>/dev/null; ip link delete near0 2>/dev/null
   for l in $(ip -o link show | awk -F': ' '{ print $2 }' | grep -E '^(wa|wb|wc|gx)' | cut -d@ -f1); do ip link delete "$l" 2>/dev/null; done
 }
 cleanup
@@ -63,7 +63,11 @@ ip link set wan1 netns wan
 ip addr add 198.51.100.1/24 dev wan0; ip link set wan0 up
 ip -n wan link set wan1 name eth0
 for a in $GOOD $ELSE $GIT 198.51.100.40 $UPDNS; do ip -n wan addr add $a/24 dev eth0; done
+# private addresses behind a route, not in a network of the service itself; and one that is
+for a in 10.20.0.10 10.20.0.30 10.21.0.10; do ip -n wan addr add $a/32 dev eth0; done
+ip link add near0 type dummy; ip addr add 192.168.127.2/24 dev near0; ip link set near0 up
 ip -n wan link set eth0 up; ip -n wan link set lo up
+for r in 10.20.0.0/15 100.100.0.0/16; do ip route add $r via $GOOD dev wan0; done
 ip -n wan route add default via 198.51.100.1
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=upstream.test \
   -keyout "$OUT/key.pem" -out "$OUT/cert.pem" >/dev/null 2>&1 || die "openssl"
@@ -456,6 +460,8 @@ row gw.tenant.limits INFO "not in this test yet (the per-tenant limits are in th
 # --- api.*: tenants and rules through the API (mode: managed)
 kill -9 "$GW_PID"; wait "$GW_PID" 2>/dev/null
 python3 "$here/managed.py" "$OUT" "$LOG" || fails=$((fails + 1))
+# --- private.*: hosts at private addresses, by name and range
+python3 "$here/private.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- api.approval.*: the signature that rules need
 python3 "$here/approvals.py" "$OUT" "$LOG" || fails=$((fails + 1))
 # --- tls.*: names whose TLS is terminated, with the real git and curl

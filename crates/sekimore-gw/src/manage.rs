@@ -637,6 +637,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
         token: random().or_else(|e| refuse(500, format!("no random numbers: {e}")))?,
     };
     let (names, tcp) = set.counts();
+    let private = set.private().len();
     let rules = TenantRules {
         set,
         // the other handlers are not in the rule documents yet
@@ -664,7 +665,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
         }
     }
     info!(
-        "tenant {name} rules revision={} project={} trusted={} approval={} key={} allow_domains={names} allow_tcp={tcp}",
+        "tenant {name} rules revision={} project={} trusted={} approval={} key={} allow_domains={names} allow_tcp={tcp} allow_private={private}",
         applied.revision, applied.project, applied.trusted, applied.approval_id, applied.key
     );
     Ok(Outcome {

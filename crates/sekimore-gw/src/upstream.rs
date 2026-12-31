@@ -47,6 +47,7 @@ struct Under {
     name: String,
     handler: HandlerKind,
     host: String,
+    port: u16,
     relay: Arc<Relay>,
     secret: Option<Binding>,
 }
@@ -63,7 +64,8 @@ impl Under {
     }
 
     fn still(&self, ip: Option<Ipv4Addr>) -> bool {
-        self.rt.under(|r| self.holds(r)) && !ip.is_some_and(|ip| self.rt.is_denied(ip))
+        let may = |ip| self.rt.may_reach(&self.host, self.port, ip);
+        self.rt.under(|r| self.holds(r)) && ip.is_none_or(may)
     }
 }
 
@@ -195,6 +197,7 @@ impl Own {
                 name: self.name.clone(),
                 handler: self.handler,
                 host: o.host.clone(),
+                port: self.port,
                 relay,
                 secret: secret.cloned(),
             },
@@ -256,16 +259,16 @@ impl Own {
         };
         let head = *request.method() == Method::HEAD;
         let request = request.map(|b| Watched::over(b, sent, Way::Up, None));
-        let rule = rules.set.rule_for(host);
+        let rule = rules.set.rule_for(host, Some(self.port));
         let rule = rule.unwrap_or_else(|| format!("log_hosts of {}", sent.under.relay.host));
         let reached = self.rt.reach(
             host,
             self.port,
             None,
             Some(rule.clone()),
-            |ip| !sent.under.still(ip),
+            |ip| !sent.under.still(Some(ip)),
             |to| {
-                sent.ip.store(to.ip_bits(), Ordering::Relaxed);
+                sent.ip.store(to.at().into(), Ordering::Relaxed);
                 sent.rec.connecting(to, &rule);
             },
         );
@@ -1066,6 +1069,43 @@ mod tests {
                 .unwrap()
                 .contains("127.0.0.1:1")
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_to_a_private_forge_goes_on_only_in_the_range() {
+        let private = "allow_private: [{ host: git.example, range: 10.20.0.0/16 }, \
+                       { host: api.git.example, range: 10.30.0.0/16 }]\n\
+                       forges: [{ host: git.example, api: api.git.example }]\n";
+        let s = stage("private", private, &[]).await;
+        s.rt.shared().set_filter(AddressFilter::default());
+        let relay = s.rt.rules().forge("git.example").unwrap().clone();
+        let still = |host: &str, port, ip: &str| {
+            let under = Under {
+                rt: s.rt.clone(),
+                name: "git.example".into(),
+                handler: HandlerKind::Forge,
+                host: host.into(),
+                port,
+                relay: relay.clone(),
+                secret: None,
+            };
+            under.still(Some(ip.parse().unwrap()))
+        };
+        assert!(still("git.example", 443, "10.20.1.1"));
+        assert!(still("api.git.example", 443, "10.30.1.1"));
+        for (host, port, ip) in [
+            ("api.git.example", 443, "10.20.1.1"),
+            ("api.git.example", 443, "198.51.100.1"),
+            ("git.example", 443, "10.30.1.1"),
+            ("git.example", 22, "10.20.1.1"),
+        ] {
+            assert!(!still(host, port, ip), "{host}:{port} at {ip}");
+        }
+        // the machine comes into that network
+        let near = Some(vec![(Ipv4Addr::new(10, 20, 9, 9), 16)]);
+        s.rt.shared()
+            .set_filter(AddressFilter::default().with_host(near));
+        assert!(!still("git.example", 443, "10.20.1.1"));
     }
 
     #[tokio::test]

@@ -23,7 +23,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Uri};
-use sekimore_gw_core::normalize_host;
+use sekimore_gw_core::{Standing, normalize_host};
 use sekimore_gw_handler::full;
 use sekimore_gw_records::{Kind, Records};
 use serde::Deserialize;
@@ -192,7 +192,10 @@ impl Forge for Shared {
             let up = async {
                 way.closed().map_or(Ok(()), Err)?;
                 let resolved = read(&self.resolver).resolve(host).await;
-                let to = self.dest(&way, host, 443, None, &resolved)?;
+                let filter = self.filter.borrow().clone();
+                // of no zone, so no rule of one opens a private address for it
+                let may = |ip| filter.standing(ip) == Standing::Public;
+                let to = self.dest(&way, host, 443, None, &resolved, may, false)?;
                 self.connect(&way, &to).await
             };
             // the person who signs in may know why

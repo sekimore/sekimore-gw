@@ -4,7 +4,7 @@ there only while "the VPN" is up. Run by run.sh after relay.py. Standard library
 
   proxy.py OUT_DIR GW_LOG
 
-squid listens on 10.77.0.2: 3128 wants a user and a password (Basic), 3129 as well and over TLS, 3127
+squid listens on 10.77.0.2 and, wanting nothing, on 10.20.0.50:80, which is behind a route. On the first 3128 wants a user and a password (Basic), 3129 as well and over TLS, 3127
 wants nothing. It has names of its own that no DNS server knows. Its access log says what went
 through it.
 """
@@ -21,6 +21,7 @@ D = tempfile.mkdtemp()
 os.chmod(D, 0o755)
 PROXY, USER, PASSWORD = "10.77.0.2", "gateway", 'Pr0xy "p&ss%w\\rd'
 URL = "http://proxy.example:3128"
+FAR, CORP, CORP_GIT = "10.20.0.50", "10.20.0.10", "10.20.0.30"
 CONFIG = "allow_domains: [allowed.example, only-proxy.example, inner.example, nowhere.example, private.example, db.internal, read.example]"
 
 
@@ -127,9 +128,10 @@ with open(D + "/squid.conf", "w") as f:
     f.write("""
 http_port %(p)s:3127 name=open
 http_port %(p)s:3128
+http_port %(f)s:80 name=far
 https_port %(p)s:3129 tls-cert=%(d)s/cert.pem tls-key=%(d)s/cert.key
 auth_param basic program /usr/lib/squid/basic_ncsa_auth %(d)s/passwd
-acl open myportname open
+acl open myportname open far
 acl known proxy_auth REQUIRED
 acl good_ports port 443
 acl CONNECT method CONNECT
@@ -149,10 +151,11 @@ pid_filename %(d)s/squid.pid
 coredump_dir %(d)s
 max_filedescriptors 1024
 shutdown_lifetime 1 second
-""" % {"p": PROXY, "d": D})
+""" % {"p": PROXY, "f": FAR, "d": D})
 shutil.chown(D, "proxy", "proxy")
 os.chmod(D + "/cert.key", 0o644)
 sh("ip", "-n", "wan", "addr", "add", PROXY + "/24", "dev", "eth0", check=True)
+sh("ip", "-n", "wan", "addr", "add", FAR + "/32", "dev", "eth0", check=True)
 squid = subprocess.Popen(wan("squid", "-N", "-f", D + "/squid.conf"), stdout=open(D + "/squid.out", "w"), stderr=subprocess.STDOUT)
 vpn(True)
 for _ in range(400):
@@ -170,18 +173,29 @@ config("managed", "upstream_proxy: {from_api: true}\n")
 gw = start()
 host = Host()
 create("a")
-apply("a", CONFIG)
+PRIVATE = CONFIG + "\nallow_private: [{host: corp.example, range: 10.20.0.0/16}, {host: corp-git.example, range: 10.20.0.0/16, ports: [22]}]\n"
+apply("a", PRIVATE)
+
+
+def corp(s):
+    return s.startswith("ok server corp ")
+
+
 
 # --- proxy.not-said
 c = Checks("proxy.not-said")
 c("DNS", dns("a", "allowed.example"), lambda s: "rcode=2" in s)
 c("TLS", tls("a", "allowed.example"), refused)
+c("a host opened by allow_private", (dns("a", "corp.example"), tls("a", "corp.example", CORP), http("corp.example", ip=CORP)),
+  lambda x: "rcode=2" in x[0] and refused(x[1]) and refused(x[2]))
 c("why", trouble(), lambda s: "the host has not said yet" in s)
 c("the CLI", sh("sekimore-gw", "status").stdout, lambda s: "no way out (the host has not said yet" in s)
 c("there is none", way(None), (200, {"state": "none", "changed": True}))
 c("DNS then", dns("a", "allowed.example"), YES)
 c("TLS then", tls("a", "allowed.example"), passes)
-c.done("before the host says whether there is a proxy nothing goes out and status says why; once it says that there is none, the way is straight")
+c("the private host then", tls("a", "corp.example", CORP), corp)
+apply("a", CONFIG)
+c.done("before the host says whether there is a proxy nothing goes out, not to a host opened by allow_private either, and status says why; once it says that there is none, the way is straight")
 
 # --- proxy.auth
 c = Checks("proxy.auth")
@@ -244,6 +258,55 @@ c("TLS after it is up", tls("a", "allowed.example"), passes)
 c("no trouble any more", trouble(), "")
 c("a check then", api("POST", "/v1/upstream-proxy/check"), (200, {"ok": True, "error": None}))
 c.done("without the VPN nothing gets out, and status says that there is no connection to the proxy and that the VPN may not be up; once it is up the next connection works, with nothing to do")
+
+# --- proxy.private: hosts opened by name and range (allow_private) go straight there
+c = Checks("proxy.private")
+apply("a", PRIVATE)
+s = Since()
+c("DNS", dns("a", "corp.example"), "ok rcode=0 answers=" + CORP)
+c("TLS", tls("a", "corp.example", CORP), corp)
+c("the record", passed(), lambda r: (r["to"], r.get("private"), "via" in r, "address" in r) == (CORP + ":443", True, False, False))
+c("HTTP", http("corp.example", ip=CORP), corp)
+dns("a", "corp-git.example")
+c("SSH", probe("a", "tcp", CORP_GIT, "22"), "ok SSH-2.0-corp")
+c("squid saw none of it", s(), [])
+c("a public host still goes through it", (passes(tls("a", "allowed.example")), [x[2] for x in s()]), (True, ["allowed.example:443"]))
+vpn(False)
+c("without the proxy", (corp(tls("a", "corp.example", CORP)), refused(tls("a", "allowed.example"))), (True, True))
+vpn(True)
+# known to squid only: once with an entry for a range, once with allow_domains alone
+s = Since()
+held = Hold("a", "only-proxy.example")
+c("open through squid", held.opened, lambda x: x.startswith("open"))
+apply("a", PRIVATE.replace("[{", "[{host: only-proxy.example, range: 10.20.0.0/16}, {"))
+c("the gateway alone looks it up", (dns("a", "only-proxy.example"), tls("a", "only-proxy.example", "192.0.2.1")), lambda x: x[0] == NX and refused(x[1]))
+# squid writes a tunnel down at its end
+c("squid was asked at most for the first", [x[2] for x in s() if "only-proxy" in x[2]], lambda x: len(x) < 2)
+apply("a", PRIVATE.replace("only-proxy.example, ", "").replace("[{", "[{host: only-proxy.example, range: 10.20.0.0/16}, {"))
+c("the open one, without allow_domains", held.end(), lambda x: x != ECHO)
+c("squid had one in all", [x[2] for x in s() if "only-proxy" in x[2]], ["only-proxy.example:443"])
+c.done("with a proxy a host opened by allow_private gets TLS, HTTP and SSH straight from the gateway, also while the proxy is away; squid sees none of it. A name with such an entry that only squid knows is refused and squid not asked; a connection through squid ends when the name is left with a private range alone")
+
+# --- proxy.own-address: the proxy itself, as a zone would like to have it
+c = Checks("proxy.own-address")
+BOTH = "allow_domains: [allowed.example, proxy.example, far-proxy.example]\n"
+apply("a", BOTH)
+s = Since()
+c("by allow_domains", (dns("a", "proxy.example"), tls("a", "proxy.example", PROXY), http("proxy.example", ip=PROXY)), lambda x: x[0] == NX and refused(x[1]) and refused(x[2]))
+c("squid was not asked", s(), [])
+way("http://far-proxy.example:80")
+c("the other one carries", (passes(tls("a", "allowed.example")), [x[2] for x in s()]), (True, ["allowed.example:443"]))
+c("by allow_domains", (dns("a", "far-proxy.example"), http("far-proxy.example", ip=FAR)), lambda x: x[0] == NX and refused(x[1]))
+apply("a", BOTH + "allow_private: [{host: corp.example, range: 10.20.0.0/16}]\n")
+c("its address in the range of another name", (http("far-proxy.example", ip=FAR), http("corp.example", ip=FAR)), lambda x: refused(x[0]) and corp(x[1]))
+c("squid got nothing of that", s()[1:], [])
+apply("a", BOTH + "allow_private: [{host: far-proxy.example, range: 10.20.0.50, ports: [80]}]\n")
+c("a rule that names it", (dns("a", "far-proxy.example"), http("far-proxy.example", ip=FAR)), lambda x: x[0] == "ok rcode=0 answers=" + FAR and not refused(x[1]))
+apply("a", BOTH + "allow_private: [{host: proxy.example, range: 10.77.0.0/24}]\n")
+c("a rule for one in a network of the gateway", (dns("a", "proxy.example"), tls("a", "proxy.example", PROXY)), lambda x: x[0] == NX and refused(x[1]))
+way(URL, USER)
+apply("a", CONFIG)
+c.done("allow_domains does not open the address of the proxy, nor does a range it is in when that is for another name; an entry of allow_private with its name does, but not where the gateway is itself in that network")
 
 # --- proxy.password
 c = Checks("proxy.password")

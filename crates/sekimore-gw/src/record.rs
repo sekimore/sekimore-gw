@@ -123,9 +123,10 @@ impl Question {
         first.add(&self.rule, 1, 0, self.name.len() as u64, 0);
     }
 
-    pub fn answered(mut self, rcode: u16, answers: &[String], why: &str) {
+    /// `private`: one of the answers is opened by an entry of `allow_private`.
+    pub fn answered(mut self, rcode: u16, answers: &[String], private: bool, why: &str) {
         self.done = true;
-        self.push(Some(rcode), answers, why);
+        self.push(Some(rcode), answers, private, why);
     }
 
     /// It was for a connection, whose record says what became of it.
@@ -133,14 +134,20 @@ impl Question {
         self.done = true;
     }
 
-    fn push(&self, rcode: Option<u16>, answers: &[String], why: &str) {
+    fn push(&self, rcode: Option<u16>, answers: &[String], private: bool, why: &str) {
         let kind = if self.asked {
             Kind::Done
         } else {
             Kind::Refused
         };
         // allowed names are asked for by address only
-        let fields = || query(&self.name, 1, rcode, self.asked, answers, why);
+        let fields = || {
+            let mut v = query(&self.name, 1, rcode, self.asked, answers, why);
+            if private {
+                v["private"] = true.into();
+            }
+            v
+        };
         self.streams.dns.push(kind, "query", fields);
     }
 }
@@ -148,7 +155,7 @@ impl Question {
 impl Drop for Question {
     fn drop(&mut self) {
         if self.asked && !self.done {
-            self.push(None, &[], CUT_OFF);
+            self.push(None, &[], false, CUT_OFF);
         }
     }
 }
@@ -443,6 +450,9 @@ impl Requests {
 /// Where a connection goes; through an upstream proxy it is a name.
 fn put_dest(m: &mut Map<String, Value>, to: &Dest) {
     m.insert("to".into(), to.to_string().into());
+    if to.private {
+        m.insert("private".into(), true.into());
+    }
     if to.proxied {
         m.insert("via".into(), "upstream proxy".into());
         if to.ip.is_none() {

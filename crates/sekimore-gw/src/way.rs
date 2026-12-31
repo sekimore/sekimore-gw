@@ -128,13 +128,16 @@ pub struct Dest {
     pub port: u16,
     /// As the gateway knows it. None: only the proxy does, and it is not checked
     pub ip: Option<Ipv4Addr>,
+    /// Only an entry of `allow_private` opens it. Never through the proxy
+    pub private: bool,
     pub proxied: bool,
 }
 
 impl Dest {
-    /// 0 for none
-    pub fn ip_bits(&self) -> u32 {
-        self.ip.map_or(0, u32::from)
+    /// What the rules are asked about: an address that is not known counts as a public one, which
+    /// 192.0.2.1 is to them and no host has (`Cache::stand_in`).
+    pub fn at(&self) -> Ipv4Addr {
+        self.ip.unwrap_or(Ipv4Addr::new(192, 0, 2, 1))
     }
 }
 
@@ -859,6 +862,7 @@ mod tests {
     use super::*;
     use crate::events::Events;
     use crate::secrets::Memory;
+    use sekimore_gw_core::{AllowList, Layer, PrivateHost, RuleSet};
     use sekimore_gw_egress::tls::Ca;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1177,8 +1181,20 @@ mod tests {
         };
         let proxy = st.way().unwrap();
         let at = |ip: &str| Some(Upstream::Addresses(vec![(ip.parse().unwrap(), 9)]));
+        let rules = RuleSet::new(
+            vec![Layer {
+                add: AllowList::parse(&["both.example"]).unwrap(),
+                add_private: ["corp.example", "both.example", "db.internal"]
+                    .map(|h| PrivateHost::new(h, "10.20.0.0/16", None).unwrap())
+                    .into(),
+                ..Layer::default()
+            }],
+            AllowList::default(),
+        );
         let dest = |w: &Way, n: &str, u: &Option<Upstream>| {
-            sh.dest(w, n, 443, None, u)
+            let filter = sh.filter.borrow().clone();
+            let may = |ip| rules.may_reach(&filter, n, Some(443), ip);
+            sh.dest(w, n, 443, None, u, may, rules.names_private(n))
                 .map(|d| (d.to_string(), d.ip.is_some()))
                 .map_err(|e| e.full)
         };
@@ -1202,7 +1218,7 @@ mod tests {
                 dest(&proxy, "a.example", &u),
                 Ok(("a.example:443".into(), false))
             );
-            for n in ["db", "db.internal", "nas.local"] {
+            for n in ["db", "x.internal", "nas.local"] {
                 assert!(
                     dest(&proxy, n, &u)
                         .unwrap_err()
@@ -1214,6 +1230,20 @@ mod tests {
         for ip in ["10.0.0.1", "127.0.0.1", "169.254.169.254"] {
             assert!(dest(&proxy, "a.example", &at(ip)).is_err(), "{ip}");
         }
+        // opened by a private range: straight there, and looked up by the gateway alone
+        for n in ["corp.example", "both.example", "db.internal"] {
+            assert_eq!(
+                dest(&proxy, n, &at("10.20.0.9")),
+                Ok(("10.20.0.9:443".into(), true))
+            );
+            assert!(dest(&proxy, n, &at("10.21.0.9")).is_err());
+            assert!(dest(&proxy, n, &None).is_err());
+        }
+        assert!(dest(&proxy, "corp.example", &public).is_err());
+        assert_eq!(
+            dest(&proxy, "both.example", &public),
+            Ok(("both.example:443".into(), true))
+        );
     }
 
     #[test]

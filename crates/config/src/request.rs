@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sekimore_gw_core::{AllowList, Layer, Pattern, RuleSet};
+use sekimore_gw_core::{AllowList, Layer, Pattern, PrivateHost, RuleSet};
 use sekimore_gw_forge::relay::Relay;
 use serde::Serialize;
 use serde_yaml_ng::Value;
@@ -83,9 +83,19 @@ pub struct Change {
     #[serde(flatten)]
     pub line: Line,
     pub effect: Effect,
+    /// Of a line that opens a host at a private address: that can do harm
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight: Option<Weight>,
     /// Of a line of `forges`
     #[serde(skip)]
     pub forge: Option<Box<crate::forges::About>>,
+}
+
+/// What a person has to look at first. The lines of `forges` have the same word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weight {
+    Harm,
 }
 
 /// What a requested `config.yml` would change against the approved one.
@@ -154,6 +164,20 @@ impl Project {
         }
         Ok(out)
     }
+
+    /// Every entry for a host at a private address, which `lines` does not have: what it opens is
+    /// a name and a range together.
+    fn private_lines(&self) -> Result<Vec<(Line, PrivateHost)>, ConfigError> {
+        let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
+        let of = |key, all: Vec<PrivateHost>| {
+            all.into_iter().map(move |e| {
+                let entry = e.to_string();
+                (Line { key, entry }, e)
+            })
+        };
+        let base = of("allow_private", base.add_private);
+        Ok(base.chain(of("trusted.add", diff.add_private)).collect())
+    }
 }
 
 /// What passes under one set of rules and not under another.
@@ -161,6 +185,8 @@ impl Project {
 struct Differs {
     names: Vec<String>,
     tcp: Vec<(String, u16)>,
+    /// The same at private addresses
+    private: Vec<(String, u16)>,
 }
 
 /// The changed lines, found by the name at the end of their entry.
@@ -214,6 +240,8 @@ pub fn changes(
 
     let mut of_removed = vec![Effect::None; removed.len()];
     let mut of_added = vec![Effect::None; added.len()];
+    // what opens a private address without being an entry for one: a removal that ends
+    let mut opens_private = vec![false; removed.len()];
     let mut any = false;
     for trusted in [false, true] {
         let before = match approved {
@@ -223,7 +251,7 @@ pub fn changes(
         let after = effective(requested, s, project, trusted)?;
         let gone = differs(&before, &after, &names);
         let come = differs(&after, &before, &names);
-        any |= !come.names.is_empty() || !come.tcp.is_empty();
+        any |= !come.names.is_empty() || !come.tcp.is_empty() || !come.private.is_empty();
         for (lines, effects, is_added) in [
             (&removed, &mut of_removed, false),
             (&added, &mut of_added, true),
@@ -236,7 +264,7 @@ pub fn changes(
                     (allows == is_added) == (effect == Effect::Opens)
                         && (trusted || !l.key.starts_with("trusted."))
                 };
-                let mut mark = |name: &str, port: Option<u16>| {
+                let mut mark = |name: &str, port: Option<u16>, private: bool| {
                     for i in near.near(name) {
                         let Some((l, p)) = lines.get(i) else { continue };
                         let covers = match (l.port(), port) {
@@ -247,13 +275,20 @@ pub fn changes(
                             (None, Some(_)) => l.key == "trusted.remove",
                             (None, None) => true,
                         };
+                        let covers = covers && (!private || l.key == "trusted.remove");
                         if covers && works(l) && p.matches(name) {
                             effects[i] = effect;
+                            if private && effect == Effect::Opens {
+                                opens_private[i] = true;
+                            }
                         }
                     }
                 };
-                what.names.iter().for_each(|n| mark(n, None));
-                what.tcp.iter().for_each(|(n, p)| mark(n, Some(*p)));
+                what.names.iter().for_each(|n| mark(n, None, false));
+                let tcp = what.tcp.iter();
+                tcp.for_each(|(n, p)| mark(n, Some(*p), false));
+                let private = what.private.iter();
+                private.for_each(|(n, p)| mark(n, Some(*p), true));
             }
         }
     }
@@ -264,12 +299,16 @@ pub fn changes(
             .map(|((line, _), effect)| Change {
                 line,
                 effect,
+                weight: None,
                 forge: None,
             })
             .collect()
     };
     let (mut removed, mut added): (Vec<Change>, Vec<Change>) =
         (with(removed, of_removed), with(added, of_added));
+    for (c, _) in removed.iter_mut().zip(opens_private).filter(|(_, o)| *o) {
+        c.weight = Some(Weight::Harm);
+    }
     let zones = |p: &Project| -> Result<Zones, ConfigError> {
         Ok(Zones {
             relays: p.relays()?,
@@ -306,11 +345,63 @@ pub fn changes(
         side.push(Change {
             line,
             effect,
+            weight: None,
             forge: None,
         });
     }
+    private_changes(approved, requested, s, project, &mut out)?;
     secret_changes(approved, requested, &mut out)?;
     Ok(out)
+}
+
+/// The entries for hosts at private addresses. One opens where a part of its range is not open yet
+/// for its host at one of its ports; a wider range in place of a narrow one does.
+fn private_changes(
+    approved: Option<&Project>,
+    requested: &Project,
+    s: &Settings,
+    project: &str,
+    out: &mut Changes,
+) -> Result<(), ConfigError> {
+    let old = approved.map_or(Ok(Vec::new()), Project::private_lines)?;
+    let new = requested.private_lines()?;
+    let mut zones = Vec::new();
+    for trusted in [false, true] {
+        let before = match approved {
+            Some(p) => effective(p, s, project, trusted)?,
+            None => RuleSet::default(),
+        };
+        zones.push((trusted, before, effective(requested, s, project, trusted)?));
+    }
+    for (lines, others, is_added, side) in [
+        (&old, &new, false, &mut out.removed),
+        (&new, &old, true, &mut out.added),
+    ] {
+        for (line, e) in lines {
+            if others.iter().any(|(l, _)| l == line) {
+                continue;
+            }
+            let of_zone = |t: &bool| *t || line.key == "allow_private";
+            let works = zones.iter().filter(|(t, ..)| of_zone(t)).any(|(_, b, a)| {
+                let (with, without) = if is_added { (a, b) } else { (b, a) };
+                let is_open = |set: &RuleSet, p: &u16| set.opens_range(e.host(), *p, e.range());
+                let mut ports = e.ports().iter();
+                ports.any(|p| is_open(with, p) && !is_open(without, p))
+            });
+            let effect = match (works, is_added) {
+                (false, _) => Effect::None,
+                (true, true) => Effect::Opens,
+                (true, false) => Effect::Closes,
+            };
+            side.push(Change {
+                line: line.clone(),
+                effect,
+                weight: (effect == Effect::Opens).then_some(Weight::Harm),
+                forge: None,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A secret at another place opens, whatever was reachable there before: also where the ceiling
@@ -332,6 +423,7 @@ fn secret_changes(
                 entry: entry.clone(),
             },
             effect,
+            weight: None,
             forge: None,
         };
         let gone = old.iter().filter(|l| !new.contains(l));
@@ -384,7 +476,7 @@ fn differs(a: &RuleSet, b: &RuleSet, names: &[String]) -> Differs {
     Differs {
         names: names
             .iter()
-            .filter(|n| a.allows_name(n) && !b.allows_name(n))
+            .filter(|n| a.allows_public_name(n) && !b.allows_public_name(n))
             .cloned()
             .collect(),
         tcp: a
@@ -392,6 +484,13 @@ fn differs(a: &RuleSet, b: &RuleSet, names: &[String]) -> Differs {
             .iter()
             .filter(|e| !b_tcp.contains(e))
             .cloned()
+            .collect(),
+        private: a
+            .private()
+            .iter()
+            .flat_map(|e| e.ports().iter().map(move |p| (e, *p)))
+            .filter(|(e, p)| !b.opens_range(e.host(), *p, e.range()))
+            .map(|(e, p)| (e.host().to_string(), p))
             .collect(),
     }
 }
@@ -431,8 +530,8 @@ pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> 
         // whether it works, in each zone it is for: one in which the project has taken away the
         // other half itself is not closed for that
         let works = |set: &RuleSet| match (&pattern, line.port()) {
-            (Pattern::Exact(h), Some(port)) => set.allows_tcp(h, port),
-            (Pattern::Exact(h), None) => set.allows_name(h),
+            (Pattern::Exact(h), Some(port)) => set.allows_public_tcp(h, port),
+            (Pattern::Exact(h), None) => set.allows_public_name(h),
             _ => false,
         };
         let own: Vec<bool> = zones
@@ -460,6 +559,28 @@ pub fn over_ceiling(p: &Project, s: &Settings) -> Result<Vec<Cut>, ConfigError> 
                 whole: all,
                 by: by.iter().take(MAX_CUT_BY).map(|d| d.to_string()).collect(),
                 by_count: by.len(),
+            });
+        }
+    }
+    for (line, e) in p.private_lines()? {
+        let of_zone = |t: &bool| *t || line.key == "allow_private";
+        let works = |set: &RuleSet| {
+            let mut ports = e.ports().iter();
+            ports.any(|p| set.opens_range(e.host(), *p, e.range()))
+        };
+        let exact = Pattern::Exact(e.host().into());
+        let half: Vec<&str> = others(&relays, &exact).collect();
+        let denies = |d: &&Pattern| d.matches(e.host()) || half.iter().any(|h| d.matches(h));
+        let all = s.ceiling.deny_private.then(|| "deny_private".to_string());
+        let by = deny.patterns().iter().filter(denies);
+        let by: Vec<String> = all.into_iter().chain(by.map(|d| d.to_string())).collect();
+        let mut own = zones.iter().filter(|(t, _)| of_zone(t));
+        if !by.is_empty() {
+            out.push(Cut {
+                whole: !own.any(|(_, set)| works(set)),
+                line,
+                by_count: by.len(),
+                by: by.into_iter().take(MAX_CUT_BY).collect(),
             });
         }
     }
@@ -504,7 +625,7 @@ pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, C
         .for_each(|(n, p)| mark(n, Some(*p), &mut is_held));
     names
         .iter()
-        .filter(|n| now.allows_name(n))
+        .filter(|n| now.allows_public_name(n))
         .for_each(|n| mark(n, None, &mut passes));
 
     let mut out = Vec::new();
@@ -528,6 +649,29 @@ pub fn held_back(p: &Project, s: &Settings, project: &str) -> Result<Vec<Cut>, C
         out.push(Cut {
             line,
             whole: !passes,
+            by_count: by.len(),
+            by: by.into_iter().take(MAX_CUT_BY).collect(),
+        });
+    }
+    let before = effective(p, &without, project, true)?;
+    for (line, e) in p.private_lines()? {
+        let is_open = |set: &RuleSet, p: &u16| set.opens_range(e.host(), *p, e.range());
+        let lost = |p: &&u16| is_open(&before, p) && !is_open(&now, p);
+        if !e.ports().iter().any(|p| lost(&p)) {
+            continue;
+        }
+        let exact = Pattern::Exact(e.host().into());
+        let names = own
+            .remove
+            .patterns()
+            .iter()
+            .filter(|r| r.matches(e.host()) || others(&relays, &exact).any(|o| r.matches(o)));
+        let tcp = own.remove_tcp.iter().filter(|(h, _)| h == e.host());
+        let tcp = tcp.map(|(h, p)| format!("{h}:{p}"));
+        let by: Vec<String> = names.map(|r| r.to_string()).chain(tcp).collect();
+        out.push(Cut {
+            line,
+            whole: !e.ports().iter().any(|p| is_open(&now, p)),
             by_count: by.len(),
             by: by.into_iter().take(MAX_CUT_BY).collect(),
         });
@@ -1325,5 +1469,143 @@ mod tests {
         assert!(opens, "{lines:?}");
         let line = "-forges github.com judged by these rules opens".to_string();
         assert!(lines.contains(&line), "{lines:?}");
+    }
+
+    const GIT: &str = "allow_private: [{ host: git.example, range: 10.20.0.0/16 }]\n";
+
+    fn weights(old: &str, new: &str) -> Vec<(String, bool)> {
+        let c = changes(Some(&p(old)), &p(new), &s("{}"), "shop").unwrap();
+        let all = c.removed.iter().chain(&c.added);
+        all.map(|c| (c.line.key.to_string(), c.weight == Some(Weight::Harm)))
+            .collect()
+    }
+
+    #[test]
+    fn a_private_host_opens_and_can_do_harm() {
+        let line = "allow_private git.example in 10.20.0.0/16";
+        is(diff("{}", GIT), true, &[&format!("+{line} opens")]);
+        is(diff(GIT, "{}"), false, &[&format!("-{line} closes")]);
+        assert_eq!(weights("{}", GIT), [("allow_private".into(), true)]);
+        assert_eq!(weights(GIT, "{}"), [("allow_private".into(), false)]);
+        let first = changes(None, &p(GIT), &s("{}"), "shop").unwrap();
+        let first = serde_json::to_value(&first).unwrap();
+        assert_eq!(
+            first["added"][0],
+            serde_json::json!({"key": "allow_private", "entry": "git.example in 10.20.0.0/16",
+                "effect": "opens", "weight": "harm"})
+        );
+        // no other line has the word
+        let plain = changes(None, &p("allow_domains: [a.example]"), &s("{}"), "shop").unwrap();
+        let plain = serde_json::to_value(&plain).unwrap();
+        assert!(plain["added"][0].get("weight").is_none());
+
+        // for the trusted zone alone
+        let trusted = "trusted: { add: [{ host: git.example, range: 10.20.0.0/16 }] }";
+        let line = "trusted.add git.example in 10.20.0.0/16";
+        is(diff("{}", trusted), true, &[&format!("+{line} opens")]);
+        // what both zones have already
+        let both = format!("{GIT}{trusted}");
+        is(diff(GIT, &both), false, &[&format!("+{line} none")]);
+    }
+
+    #[test]
+    fn a_wider_range_or_another_port_opens_and_a_narrower_one_does_not() {
+        let with = |rest: &str| format!("allow_private: [{{ host: git.example, range: {rest} }}]");
+        let (wide, narrow) = (with("10.20.0.0/16"), with("10.20.3.0/24"));
+        is(
+            diff(&narrow, &wide),
+            true,
+            &[
+                "-allow_private git.example in 10.20.3.0/24 none",
+                "+allow_private git.example in 10.20.0.0/16 opens",
+            ],
+        );
+        is(
+            diff(&wide, &narrow),
+            false,
+            &[
+                "-allow_private git.example in 10.20.0.0/16 closes",
+                "+allow_private git.example in 10.20.3.0/24 none",
+            ],
+        );
+        let ssh = with("10.20.0.0/16, ports: [22, 80, 443]");
+        let (opens, lines) = diff(&wide, &ssh);
+        assert!(
+            opens && lines[1].ends_with("on ports 22, 80, 443 opens"),
+            "{lines:?}"
+        );
+        // the order of the ports is no change
+        is(
+            diff(&ssh, &with("10.20.0.0/16, ports: [443, 22, 80]")),
+            false,
+            &[],
+        );
+        // a name in allow_domains says nothing about the private address, and the other way round
+        let named = format!("allow_domains: [git.example]\n{GIT}");
+        is(
+            diff("allow_domains: [git.example]", &named),
+            true,
+            &["+allow_private git.example in 10.20.0.0/16 opens"],
+        );
+        is(
+            diff(GIT, &named),
+            true,
+            &["+allow_domains git.example opens"],
+        );
+    }
+
+    #[test]
+    fn a_removal_that_ends_opens_a_private_host_again() {
+        for (remove, port) in [
+            ("git.example", ""),
+            (".git.example", ""),
+            ("'git.example:22'", ", ports: [22]"),
+        ] {
+            let git = GIT.replace("/16", &format!("/16{port}"));
+            let less = format!("{git}trusted: {{ remove: [{remove}] }}");
+            let line = format!("trusted.remove {}", remove.trim_matches('\''));
+            is(diff(&git, &less), false, &[&format!("+{line} closes")]);
+            is(diff(&less, &git), true, &[&format!("-{line} opens")]);
+            assert_eq!(weights(&less, &git), [("trusted.remove".into(), true)]);
+        }
+    }
+
+    #[test]
+    fn a_private_host_under_the_ceiling_and_the_persons_settings() {
+        let config =
+            format!("{GIT}trusted: {{ add: [{{ host: db.example, range: 10.9.0.0/16 }}] }}");
+        let cut = |settings: &str| -> Vec<String> {
+            let c = over_ceiling(&p(&config), &s(settings)).unwrap();
+            c.iter()
+                .map(|c| format!("{} {} {}", c.line.entry, c.whole, c.by.join(",")))
+                .collect()
+        };
+        let (git, db) = ("git.example in 10.20.0.0/16", "db.example in 10.9.0.0/16");
+        assert!(cut("{}").is_empty());
+        assert_eq!(
+            cut("ceiling: { deny_private: true }"),
+            [
+                format!("{git} true deny_private"),
+                format!("{db} true deny_private")
+            ]
+        );
+        assert_eq!(
+            cut("ceiling: { deny_domains: [db.example] }"),
+            [format!("{db} true db.example")]
+        );
+        let c = diff_with("{}", &config, "ceiling: { deny_private: true }");
+        is(
+            c,
+            false,
+            &[
+                &format!("+allow_private {git} none"),
+                &format!("+trusted.add {db} none"),
+            ],
+        );
+        let own = "projects: { shop: { trusted: { remove: [git.example] } } }";
+        let held = held_back(&p(&config), &s(own), "shop").unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].line.entry.as_str(), held[0].whole), (git, true));
+        assert_eq!(held[0].by, ["git.example"]);
     }
 }

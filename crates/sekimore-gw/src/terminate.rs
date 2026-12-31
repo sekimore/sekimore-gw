@@ -345,11 +345,11 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
                     self.to.port,
                     None,
                     self.to.rule.clone(),
-                    &self.no_longer,
+                    |ip| (self.no_longer)(Some(ip)),
                     connecting,
                 )
                 .await?;
-            self.to.reached.store(at.ip_bits(), Ordering::Relaxed);
+            self.to.reached.store(at.at().into(), Ordering::Relaxed);
             let tls = read(&self.rt.shared().upstream_tls);
             let sent = exchange(name, &tls, tcp, request).await;
             sent.map_err(NoWay::plain)

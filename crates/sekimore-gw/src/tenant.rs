@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sekimore_gw_config::Tenant;
 use sekimore_gw_config::secrets::{As, Binding};
 use sekimore_gw_core::proxy::is_inside_name;
-use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet};
+use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet, Standing};
 use sekimore_gw_dns::answer::{self, Plan};
 use sekimore_gw_dns::cache::Cache;
 use sekimore_gw_dns::upstream::Resolver;
@@ -187,7 +187,7 @@ impl InForce {
     /// Whether a connection judged earlier is still allowed.
     fn still_allows(&self, kind: Kind, name: &str, port: u16) -> bool {
         match (self, kind) {
-            (InForce::Rules(r), Kind::Tls | Kind::Http) => r.set.allows_name(name),
+            (InForce::Rules(r), Kind::Tls | Kind::Http) => r.set.allows(name, port),
             (InForce::Rules(r), Kind::NamedTcp) => r.set.allows_tcp(name, port),
             _ => false,
         }
@@ -216,6 +216,30 @@ pub struct Shared {
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
 
 impl Shared {
+    /// Reads the host's own addresses again, and has every connection look whether it may go on if
+    /// they are others.
+    pub fn see_host(&self) {
+        let now = sekimore_gw_net::netns::host_addresses();
+        let error = now.as_ref().err().map(ToString::to_string);
+        let changed = self.filter.send_if_modified(|f| {
+            let new = (**f).clone().with_host(now.ok());
+            let other = **f != new;
+            if other {
+                *f = Arc::new(new);
+            }
+            other
+        });
+        match error {
+            Some(e) if changed => {
+                warning!(
+                    "the host's own addresses are not known: no private address is opened: {e}"
+                );
+            }
+            None if changed => info!("the host's own addresses changed"),
+            _ => {}
+        }
+    }
+
     pub fn set_filter(&self, new: AddressFilter) {
         self.filter.send_if_modified(|now| {
             let other = **now != new;
@@ -243,7 +267,10 @@ impl Shared {
 
     /// Where `name` is: at an address of its own or, with an upstream proxy, where that says. The
     /// proxy is not asked for a name that is known here and at a refused address only, nor for one
-    /// of a network inside.
+    /// of a network inside. `may`: which addresses it may be reached at. `own`: a rule has a
+    /// private range for the name, so only the gateway looks it up; at an address in there it is
+    /// connected to directly, as many proxies refuse those.
+    #[allow(clippy::too_many_arguments)]
     pub fn dest(
         &self,
         way: &Way,
@@ -251,13 +278,15 @@ impl Shared {
         port: u16,
         prefer: Option<Ipv4Addr>,
         resolved: &Option<Upstream>,
+        may: impl Fn(Ipv4Addr) -> bool,
+        own: bool,
     ) -> Result<Dest, NoWay> {
         let addrs = match resolved {
             Some(Upstream::Addresses(a)) => a.iter().map(|(ip, _)| *ip).collect::<Vec<_>>(),
             _ => vec![],
         };
-        let ip = judge::pick(&addrs, prefer, &self.filter.borrow());
-        let unknown = way.is_proxy() && way::is_unknown(resolved);
+        let ip = judge::pick(&addrs, prefer, may);
+        let unknown = !own && way.is_proxy() && way::is_unknown(resolved);
         if ip.is_none() && unknown && is_inside_name(name) {
             return Err(NoWay::plain(format!(
                 "{name} is a name inside of a network: it is not asked of the upstream proxy"
@@ -268,22 +297,24 @@ impl Shared {
                 "{name} does not resolve to an address that may be reached"
             )));
         }
+        let private = ip.is_some_and(|ip| self.filter.borrow().standing(ip) != Standing::Public);
         Ok(Dest {
             name: name.into(),
             port,
             ip,
-            proxied: way.is_proxy(),
+            private,
+            proxied: way.is_proxy() && !private,
         })
     }
 
     pub async fn connect(&self, way: &Way, to: &Dest) -> Result<Up, NoWay> {
         let name = &to.name;
         let ip = match (way, to.ip) {
-            (Way::Proxy(p), _) => {
+            (Way::Proxy(p), _) if to.proxied => {
                 let plain = judge::kind(to.port) == Some(Kind::Http);
                 return p.open(self, name, to.port, plain).await;
             }
-            (Way::Direct, Some(ip)) => ip,
+            (Way::Direct | Way::Proxy(_), Some(ip)) if !to.proxied => ip,
             _ => return Err(NoWay::plain(format!("no way to {name}"))),
         };
         let at = SocketAddrV4::new(ip, to.port);
@@ -490,8 +521,15 @@ impl Runtime {
         matches!(&*self.rules.borrow(), InForce::Rules(r) if is(r))
     }
 
-    pub(crate) fn is_denied(&self, ip: Ipv4Addr) -> bool {
-        self.shared.filter.borrow().is_denied(ip)
+    /// Whether `name` may be connected to at `ip` under the rules in force. Without rules `false`.
+    pub(crate) fn may_reach(&self, name: &str, port: u16, ip: Ipv4Addr) -> bool {
+        let filter = self.filter();
+        self.under(|r| r.set.may_reach(&filter, name, Some(port), ip))
+    }
+
+    /// For the records: whether it is one only an entry of `allow_private` opens.
+    pub(crate) fn is_private(&self, ip: Ipv4Addr) -> bool {
+        self.shared.filter.borrow().standing(ip) == Standing::Private
     }
 
     /// What this tenant can do at once with all of its forges.
@@ -621,8 +659,19 @@ impl Runtime {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn filter(&self) -> Arc<AddressFilter> {
+    pub(crate) fn filter(&self) -> Arc<AddressFilter> {
         self.shared.filter.borrow().clone()
+    }
+
+    /// To be asked right before one of `ips` is answered or connected to: a private address can
+    /// have become the host's own since it was looked at last.
+    fn filter_for(&self, mut ips: impl Iterator<Item = Ipv4Addr>) -> Arc<AddressFilter> {
+        let now = self.filter();
+        if !ips.any(|ip| now.standing(ip) == Standing::Private) {
+            return now;
+        }
+        self.shared.see_host();
+        self.filter()
     }
 
     /// Opens the listeners in the namespace and starts serving them.
@@ -643,17 +692,20 @@ impl Runtime {
         ])
     }
 
-    /// The A records of an allowed name, from the cache or the upstream, refused addresses
-    /// already dropped. The TTL is what is left of the cached one.
+    /// The A records of an allowed name, from the cache or the upstream: all of them, the caller
+    /// asks for each one whether it may be used. The TTL is what is left of the cached one.
     async fn resolve(&self, name: &str, q: &mut Question) -> Option<Upstream> {
         let now = Instant::now();
         let way = self.shared.way();
         if way.closed().is_some() {
             return None;
         }
-        // none: it was not known, which matters only with a proxy
+        // looked up here alone, whatever the proxy knows
+        let own = self.under(|r| r.set.names_private(name));
+        // none: it was not known, which matters only where the proxy is asked then
+        let or_proxy = way.is_proxy() && !own;
         let cached = self.cache().get(name, now);
-        if let Some((ips, left)) = cached.filter(|(ips, _)| !ips.is_empty() || way.is_proxy()) {
+        if let Some((ips, left)) = cached.filter(|(ips, _)| !ips.is_empty() || or_proxy) {
             return Some(Upstream::Addresses(
                 ips.into_iter().map(|ip| (ip, left)).collect(),
             ));
@@ -661,27 +713,25 @@ impl Runtime {
         let resolver = read(&self.shared.resolver);
         q.asking();
         let u = resolver.resolve(name).await;
-        if way.is_proxy() && way::is_unknown(&u) {
+        if or_proxy && way::is_unknown(&u) {
             let ttl = Duration::from_secs(UNKNOWN.into());
             self.cache().put(name, &[], ttl, now);
         }
         let u = u?;
         if let Upstream::Addresses(all) = &u {
-            let filter = self.filter();
-            let kept: Vec<Ipv4Addr> = all
-                .iter()
-                .map(|(ip, _)| *ip)
-                .filter(|ip| !filter.is_denied(*ip))
-                .collect();
+            let (filter, rules) = (self.filter(), self.rules());
+            let may = |ip: &Ipv4Addr| rules.set.may_reach(&filter, name, None, *ip);
+            let ips: Vec<Ipv4Addr> = all.iter().map(|(ip, _)| *ip).collect();
             let ttl = all
                 .iter()
                 .map(|(_, t)| *t)
                 .min()
                 .unwrap_or(0)
                 .clamp(1, answer::MAX_TTL);
-            if !kept.is_empty() {
+            // a name that points only at what is refused is asked for again
+            if ips.iter().any(may) {
                 self.cache()
-                    .put(name, &kept, Duration::from_secs(u64::from(ttl)), now);
+                    .put(name, &ips, Duration::from_secs(u64::from(ttl)), now);
             }
         }
         Some(u)
@@ -690,7 +740,7 @@ impl Runtime {
     /// With an upstream proxy, what a zone is told for a name whose address only that knows.
     fn stand_in(&self, name: &str, rules: &RuleSet, up: &Option<Upstream>) -> Option<Upstream> {
         let unknown = self.shared.way.borrow().is_proxy() && way::is_unknown(up);
-        if !unknown || is_inside_name(name) {
+        if !unknown || is_inside_name(name) || rules.names_private(name) {
             return None;
         }
         let ip = self.cache().stand_in(name, rules.is_tcp_name(name))?;
@@ -742,7 +792,7 @@ impl Runtime {
                 Some(wire::reply(&req, rcode, &[]))
             }
             Plan::Resolve(req, name) => {
-                let rule = rules.set.rule_for(&name);
+                let rule = rules.set.rule_for(&name, None);
                 let mut q = Question::new(self.records.clone(), &name, rule);
                 let up = self.resolve(&name, &mut q).await;
                 // the rules may have changed while the upstream was asked
@@ -750,7 +800,14 @@ impl Runtime {
                 let stand_in = self.stand_in(&name, &rules.set, &up);
                 let (reply, ips, why) = if rules.set.resolves(&name) {
                     let known = stand_in.is_none();
-                    let (r, ips, why) = answer::finish(&req, stand_in.or(up), &self.filter());
+                    let up = stand_in.or(up);
+                    let given = match &up {
+                        Some(Upstream::Addresses(a)) => a.as_slice(),
+                        _ => &[],
+                    };
+                    let filter = self.filter_for(given.iter().map(|(ip, _)| *ip));
+                    let may = |ip| rules.set.may_reach(&filter, &name, None, ip);
+                    let (r, ips, why) = answer::finish(&req, up, may);
                     let why = match known || ips.is_empty() {
                         true => why,
                         false => "allowed, address known only to the upstream proxy",
@@ -770,8 +827,9 @@ impl Runtime {
                     );
                 }
                 let shown: Vec<String> = ips.iter().map(|i| i.to_string()).collect();
+                let private = ips.iter().any(|ip| self.is_private(*ip));
                 let rcode = reply.get(3).map_or(0, |b| b & 0x0F);
-                q.answered(rcode.into(), &shown, why);
+                q.answered(rcode.into(), &shown, private, why);
                 self.dns_log(format_args!(
                     "dns tenant={} from={} name={:?} type=1 rcode={} answers={} {}",
                     self.cfg.name,
@@ -877,15 +935,14 @@ impl Runtime {
     }
 
     /// Connects to `name` as the gateway resolves it. `no_longer`: whether that address may not
-    /// be connected to for it any more; None where only an upstream proxy knows it. `connecting` is
-    /// told before the first packet.
+    /// be connected to for it any more. `connecting` is told before the first packet.
     pub(crate) async fn reach(
         &self,
         name: &str,
         port: u16,
         prefer: Option<Ipv4Addr>,
         rule: Option<String>,
-        no_longer: impl Fn(Option<Ipv4Addr>) -> bool,
+        no_longer: impl Fn(Ipv4Addr) -> bool,
         connecting: impl FnOnce(&Dest),
     ) -> Result<(Up, Dest), NoWay> {
         // a change of it later ends the connection (`egress`)
@@ -896,14 +953,21 @@ impl Runtime {
         let mut q = Question::new(self.records.clone(), name, rule);
         let resolved = self.resolve(name, &mut q).await;
         q.of_connection();
-        let to = self.shared.dest(&way, name, port, prefer, &resolved)?;
+        if let Some(Upstream::Addresses(a)) = &resolved {
+            self.filter_for(a.iter().map(|(ip, _)| *ip));
+        }
+        let own = self.under(|r| r.set.names_private(name));
+        let may = |ip| self.may_reach(name, port, ip);
+        let to = self
+            .shared
+            .dest(&way, name, port, prefer, &resolved, may, own)?;
         let gone = || NoWay::plain(format!("{name} is no longer allowed"));
-        if no_longer(to.ip) {
+        if no_longer(to.at()) {
             return Err(gone());
         }
         connecting(&to);
         let up = self.shared.connect(&way, &to).await?;
-        if no_longer(to.ip) {
+        if no_longer(to.at()) {
             return Err(gone());
         }
         Ok((up, to))
@@ -973,7 +1037,7 @@ impl Runtime {
         let rule = if kind == Kind::NamedTcp {
             Some(format!("{name}:{port}"))
         } else {
-            rules.set.rule_for(&name)
+            rules.set.rule_for(&name, Some(port))
         };
         let handler = match kind {
             Kind::NamedTcp => None,
@@ -985,12 +1049,14 @@ impl Runtime {
         // rules and refused addresses may have changed while the name was read and resolved, or
         // while connecting; both ways of passing ask again at each change
         let no_longer = |ip: Option<Ipv4Addr>| {
+            if ip.is_some_and(|ip| !self.may_reach(&name, port, ip)) {
+                return true;
+            }
             let now = self.rules.borrow();
             !now.still_allows(kind, &name, port)
                 || (kind != Kind::NamedTcp && now.handler(&name) != handler)
                 || now.secret(&name) != rules.secrets.for_host(&name)
                 || now.forge(&name) != rules.forge(&name)
-                || ip.is_some_and(|ip| self.shared.filter.borrow().is_denied(ip))
         };
         // looks before it waits, so a change since the last look is not missed
         // `reached`: the address it is connected to; 0 while there is none
@@ -1051,15 +1117,20 @@ impl Runtime {
             rec.fail(why)
         };
         let connected = self
-            .reach(&name, port, prefer, rule, &no_longer, |to| {
-                rec.connecting(to)
-            })
+            .reach(
+                &name,
+                port,
+                prefer,
+                rule,
+                |ip| no_longer(Some(ip)),
+                |to| rec.connecting(to),
+            )
             .await;
         let (mut up, to) = match connected {
             Ok(r) => r,
             Err(e) => return fail(&mut rec, &e.full),
         };
-        reached.store(to.ip_bits(), Ordering::Relaxed);
+        reached.store(to.at().into(), Ordering::Relaxed);
         // without what the gateway adds for a proxy: the credential has a length
         let sent_len = first.len() + http.as_ref().map_or(0, |r| r.forward.len());
         if let Some(req) = &http {

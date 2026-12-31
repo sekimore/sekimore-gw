@@ -294,21 +294,36 @@ fn ensure_parked() -> io::Result<()> {
     })
 }
 
-/// The IPv4 addresses of the host's own namespace (where the service runs).
-pub fn host_addresses() -> io::Result<Vec<std::net::Ipv4Addr>> {
-    Ok(parse_addresses(&ip(&["-j", "-4", "addr", "show"])?))
-}
-
-pub fn parse_addresses(json: &str) -> Vec<std::net::Ipv4Addr> {
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(json) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|l| l.get("addr_info")?.as_array())
-        .flatten()
-        .filter_map(|a| a.get("local")?.as_str()?.parse().ok())
-        .collect()
+/// The IPv4 addresses of the namespace the caller runs in (the host's, for the service), each with
+/// the prefix length of the network it is in, in order. Asks the kernel and runs no program, so it
+/// can be asked for each connection.
+pub fn host_addresses() -> io::Result<Vec<(std::net::Ipv4Addr, u8)>> {
+    let mut first = std::ptr::null_mut();
+    // SAFETY: an out-parameter of ours; freed below, once, when it was given.
+    if unsafe { libc::getifaddrs(&mut first) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    let mut at = first;
+    while !at.is_null() {
+        // SAFETY: an entry of the list, which is there until `freeifaddrs`.
+        let a = unsafe { &*at };
+        // SAFETY: the address and the mask are null or point to what their family says.
+        let ip = |s: *const libc::sockaddr| unsafe {
+            (!s.is_null() && i32::from((*s).sa_family) == libc::AF_INET)
+                .then(|| u32::from_be((*s.cast::<libc::sockaddr_in>()).sin_addr.s_addr))
+        };
+        if let Some(own) = ip(a.ifa_addr) {
+            let prefix = ip(a.ifa_netmask).map_or(32, |m| m.leading_ones() as u8);
+            out.push((own.into(), prefix));
+        }
+        at = a.ifa_next;
+    }
+    // SAFETY: what getifaddrs gave, and nothing points into it any more.
+    unsafe { libc::freeifaddrs(first) };
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 /// The guard's counters in the tenant's namespace.
@@ -340,11 +355,8 @@ mod tests {
     }
 
     #[test]
-    fn addresses_from_ip_json() {
-        let j = r#"[{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
-            {"ifname":"eth0","addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24},
-             {"family":"inet","local":"192.0.2.11","prefixlen":32}]},{"ifname":"x"}]"#;
-        let a: Vec<String> = parse_addresses(j).iter().map(|i| i.to_string()).collect();
-        assert_eq!(a, ["127.0.0.1", "192.0.2.10", "192.0.2.11"]);
+    fn the_addresses_of_this_machine() {
+        let all = host_addresses().unwrap_or_default();
+        assert!(all.contains(&(std::net::Ipv4Addr::LOCALHOST, 8)), "{all:?}");
     }
 }
