@@ -1120,7 +1120,7 @@ async fn a_change_whose_answer_is_lost_may_have_been_made() {
     // the merge is made, and then there is no credential for what is left to do
     for reply in ["NO ANSWER", "NO SECRET", "HINT", "NOT SENT", "LOST"] {
         let w = World::new(move |what, _| {
-            let repo = json!({"full_name": "org/app"});
+            let repo = json!({"full_name": "org/app", "default_branch": "main"});
             let says = match what {
                 w if w.contains("/pulls/7/merge") => {
                     json!({"sha": "a", "merged": true}).to_string()
