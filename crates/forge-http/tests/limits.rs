@@ -260,8 +260,15 @@ async fn lists_of_refs_for_a_push_are_read_two_at_a_time() {
         sleep(Duration::from_secs(1)).await;
         assert_eq!(up.count(), 2);
     };
-    let _ = tokio::join!(ask(), ask(), ask(), two);
-    assert_eq!(up.count(), 3);
+    let (_, _, third, ()) = tokio::join!(ask(), ask(), ask(), two);
+    // the forge says nothing for longer than one waits
+    assert_eq!((third.0, up.count()), (503, 2));
+    // and gets on: the third has its turn within that time
+    let first = async {
+        tokio::select! { _ = ask() => {}, () = sleep(Duration::from_secs(10)) => {} }
+    };
+    tokio::join!(first, ask(), ask());
+    assert_eq!(up.count(), 5);
 }
 
 #[tokio::test(start_paused = true)]
@@ -498,6 +505,24 @@ async fn so_many_fetches_are_open_at_once_in_a_zone() {
     let mut ended = ask(&z, pack).await.unwrap();
     while ended.body_mut().frame().await.is_some() {}
     assert!(ask(&z, pack).await.is_ok());
+}
+
+/// Lists of refs are read two at a time, and those that wait have places.
+#[tokio::test(start_paused = true)]
+async fn a_forge_that_says_nothing_does_not_keep_the_places_for_long() {
+    let (z, up) = (zone(&Room::new(1 << 30)), Up::new(|_| None));
+    let all = (0..64).map(|_| {
+        let (z, up) = (z.clone(), up.clone());
+        tokio::spawn(async move { call(&z, &up, "git.example", REFS, None).await.0 })
+    });
+    let (all, began) = (all.collect::<Vec<_>>(), tokio::time::Instant::now());
+    let mut got = Vec::new();
+    for a in all {
+        got.push(a.await.unwrap());
+    }
+    let of = |s| got.iter().filter(|g| **g == s).count();
+    assert_eq!((of(504), of(503)), (2, 62), "{got:?}");
+    assert!(began.elapsed() < Duration::from_secs(61));
 }
 
 #[tokio::test]

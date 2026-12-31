@@ -61,6 +61,24 @@ class Web(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(0.05)
             return self.wfile.write(b"0\r\n\r\n")
+        if path == "/endless":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b"10000\r\n" + b"x" * 65536 + b"\r\n")
+            except OSError:
+                self.close_connection = True
+                return
+        if path == "/silent":
+            self.connection.settimeout(60)
+            try:  # until the other end is gone
+                self.rfile.read(1)
+            except OSError:
+                pass
+            self.close_connection = True
+            return
         if path == "/slow":  # in two pieces
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
@@ -471,14 +489,99 @@ c("sandbox only", secrets("npm: {to: [read.example], as: bearer, zone: sandbox}"
 c("the trusted zone", (put("b", signed("b", rules("allow_domains: [read.example]\nsecrets: {npm: {to: [read.example], as: bearer, zone: sandbox}}", trusted=True, **now("b"))))[0], tenants()["b"]["secrets"]), (200, []))
 c.done("two tenants with a secret of one name: each is asked for and gets its own; a secret for the sandbox is not there in the trusted zone")
 
+# --- secrets.unread: all the connections two zones can have, with answers they do not read
+c = Checks("secrets.unread")
+CLIENT = """
+import socket, ssl, sys
+tls = ssl._create_unverified_context()
+def ask(path):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.settimeout(30)
+    s.connect((%r, 443))
+    s = tls.wrap_socket(s, server_hostname="read.example")
+    s.sendall(b"GET " + path + b" HTTP/1.1\\r\\nHost: read.example\\r\\n\\r\\n")
+    return s
+how, n = sys.argv[1], int(sys.argv[2])
+if how == "hold":
+    all = [ask(b"/endless") for _ in range(n)]
+    print("begun", flush=True)
+    sys.stdin.readline()
+    print([s.recv(12)[9:].decode() for s in all].count("200"), flush=True)
+else:
+    for i in range(n):
+        s = ask(how.encode())
+        if how == "/endless":
+            s.recv(12)
+        s.close()
+""" % SERVER
+
+
+def client(z, *a):
+    return subprocess.Popen(["ip", "netns", "exec", "zone-" + z, "python3", "-c", CLIENT, *map(str, a)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def memory():
+    """MiB of the service: now, and the most there was."""
+    s = dict(l.split(":", 1) for l in open("/proc/%d/status" % gw.pid))
+    return [int(s[k].split()[0]) >> 10 for k in ("VmRSS", "VmHWM")]
+
+
+def files():
+    return len(os.listdir("/proc/%d/fd" % gw.pid))
+
+
+def settles(want, secs=15):
+    """How many files are open once it is no more than `want`, and the seconds until then."""
+    t = time.time()
+    while files() > want and time.time() - t < secs:
+        time.sleep(0.2)
+    return files(), time.time() - t
+
+
+for z in "ab":
+    secrets(ONE, z)
+    c("a value for " + z, curl(z, "https://read.example/x", "-k")[0], "200")
+time.sleep(1)
+(before, _), open0, rounds, back = memory(), files(), [], []
+for i in range(3):
+    both = [client(z, "hold", 500) for z in "ab"]
+    c("begun %d" % i, [p.stdout.readline() for p in both], ["begun\n"] * 2)
+    time.sleep(10)
+    rounds.append(memory()[0])
+    c("answered %d" % i, [p.communicate("\n")[0] for p in both], ["500\n"] * 2)
+    left, secs = settles(open0 + 4)
+    c("files left %d" % i, left, lambda n: n <= open0 + 4)
+    time.sleep(3)
+    back.append(memory()[0])
+most = memory()[1]
+c("the most there was", most, lambda n: n < 512)
+c("hardly more from round to round", max(rounds) - rounds[0], lambda n: n < 128)
+# the kernel takes nothing back of memory that is locked, as it is where there is swap
+swap = len(open("/proc/swaps").readlines()) > 1
+c("given back", max(back) - before, lambda n: swap or n < 64)
+# more than its connections at once, one after the other
+loops = {}
+for path, times in (("/endless", 1500), ("/silent", 1500)):
+    p = client("a", path, times)
+    top = files()
+    while p.poll() is None:
+        top = max(top, files())
+        time.sleep(0.05)
+    c("opened and dropped: " + path, (p.returncode, p.stderr.read()[-300:]), (0, ""))
+    left, secs = settles(open0 + 4)
+    c("files left: " + path, left, lambda n: n <= open0 + 4)
+    loops[path] = (top - open0, secs)
+c.done("two zones with 500 answers each that they do not read, three times: %s MiB, %d at most, %s once they are gone (%d before%s); 1,500 connections opened and dropped one after the other: with an answer without end %d files more at most and gone after %.1f s, with a server that says nothing %d and %.1f s" % (
+    ", ".join(map(str, rounds)), most, ", ".join(map(str, back)), before, "; memory is locked here, so none is given back" if swap else "", *loops["/endless"], *loops["/silent"]))
+
 # --- secrets.memory: where the values are not
 c = Checks("secrets.memory")
 status = dict(l.split(":", 1) for l in open("/proc/%d/status" % gw.pid))
 lim = open("/proc/%d/limits" % gw.pid).read()
-swap = len(open("/proc/swaps").readlines()) > 1
 c("locked where there is swap", int(status["VmLck"].split()[0]) > 1000, swap)
 c("no core", [l.split()[4:6] for l in lim.splitlines() if l.startswith("Max core")], [["0", "0"]])
-c("resident (MiB)", int(status["VmRSS"].split()[0]) >> 10, lambda n: n < 60)
+c("resident (MiB)", int(status["VmRSS"].split()[0]) >> 10, lambda n: swap or n < 60)
 held = V
 
 
