@@ -301,14 +301,7 @@ impl Forge {
                 return Err(at("listed twice".into()));
             }
             for g in r.push.iter().chain(&r.tags).chain(&r.bases) {
-                if g.is_empty()
-                    || g.starts_with("refs/")
-                    || g.bytes().any(|b| b <= b' ' || b == 0x7f)
-                {
-                    return Err(at(format!(
-                        "{g:?} is not a pattern of a branch or tag name"
-                    )));
-                }
+                check_pattern(g).map_err(at)?;
             }
             let mut allowed = perms(&r.permissions.allow).map_err(at)?;
             allowed.extend(&allow);
@@ -484,6 +477,26 @@ pub(crate) fn valid_full_name(name: &str) -> bool {
     }
 }
 
+/// The longest pattern of a branch or tag. A forge has the ref as a file, or takes no longer name.
+const MAX_PATTERN: usize = 255;
+
+/// A pattern that some name can be of: git has no space, control character or `\` in one.
+fn check_pattern(g: &str) -> Result<(), String> {
+    if g.len() > MAX_PATTERN {
+        let start: String = g.chars().take(20).collect();
+        return Err(format!(
+            "the pattern {start:?}... is longer than {MAX_PATTERN} bytes"
+        ));
+    }
+    if g.contains('\\') {
+        return Err(format!("{g:?}: no name of a branch or tag has a \\ in it"));
+    }
+    if g.is_empty() || g.starts_with("refs/") || g.chars().any(|c| c == ' ' || c.is_control()) {
+        return Err(format!("{g:?} is not a pattern of a branch or tag name"));
+    }
+    Ok(())
+}
+
 /// `*` matches any run of characters, `/` too; `?` matches one byte; all else is literal.
 ///
 /// The name comes from the zone, so the matcher keeps one point to return to and never goes
@@ -647,5 +660,32 @@ repos:
         }
         // finishes at once: a matcher that tries every split would not
         assert!(!glob(&"*a".repeat(200), &("a".repeat(5000) + "b")));
+    }
+
+    #[test]
+    fn a_pattern_is_one_a_name_can_be_of() {
+        let of = |key: &str, p: &str| {
+            let p = serde_json::to_string(p).unwrap();
+            forge(&format!(
+                "repos: [{{name: o/r, mode: read-write, {key}: [{p}]}}]"
+            ))
+        };
+        for key in ["push", "tags", "bases"] {
+            for ok in ["me/*", &"x".repeat(255), "a\u{202e}b", "\u{e9}"] {
+                of(key, ok).unwrap();
+            }
+            for (bad, why) in [
+                ("a\\*", "no name of a branch or tag has a \\ in it"),
+                ("a\tb", "is not a pattern"),
+                ("a\u{85}b", "is not a pattern"),
+                ("a b", "is not a pattern"),
+                ("", "is not a pattern"),
+                (&"x".repeat(256), "longer than 255 bytes"),
+            ] {
+                let e = of(key, bad).unwrap_err();
+                assert!(e.contains("o/r") && e.contains(why), "{e}");
+                assert!(e.len() < 200, "{e}");
+            }
+        }
     }
 }

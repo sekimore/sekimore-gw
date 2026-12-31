@@ -83,6 +83,9 @@ pub struct Change {
     #[serde(flatten)]
     pub line: Line,
     pub effect: Effect,
+    /// Of a line of `forges`
+    #[serde(skip)]
+    pub forge: Option<Box<crate::forges::About>>,
 }
 
 /// What a requested `config.yml` would change against the approved one.
@@ -92,6 +95,24 @@ pub struct Changes {
     pub opens: bool,
     pub removed: Vec<Change>,
     pub added: Vec<Change>,
+    /// The lines of `forges`, where they are not among the others
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forges: Option<crate::forges::Together>,
+}
+
+impl Changes {
+    /// Takes the lines of `forges` out of the others and puts them together.
+    pub fn put_forges_together(&mut self) {
+        let take = |all: &mut Vec<Change>| -> Vec<Change> {
+            let of_forge;
+            (of_forge, *all) = std::mem::take(all)
+                .into_iter()
+                .partition(|c| c.forge.is_some());
+            of_forge
+        };
+        let (gone, come) = (take(&mut self.removed), take(&mut self.added));
+        self.forges = Some(crate::forges::together(&gone, &come));
+    }
 }
 
 /// An entry of which something else takes a part or all: the ceiling, or the person's own removals.
@@ -240,7 +261,11 @@ pub fn changes(
         lines
             .into_iter()
             .zip(effects)
-            .map(|((line, _), effect)| Change { line, effect })
+            .map(|((line, _), effect)| Change {
+                line,
+                effect,
+                forge: None,
+            })
             .collect()
     };
     let (mut removed, mut added): (Vec<Change>, Vec<Change>) =
@@ -263,6 +288,7 @@ pub fn changes(
         opens: any,
         removed,
         added,
+        forges: None,
     };
     let (was, is) = (
         approved.is_some_and(|p| p.git_signing),
@@ -277,7 +303,11 @@ pub fn changes(
         out.opens |= effect == Effect::Opens;
         let line = signing_line();
         let side = if is { &mut out.added } else { &mut out.removed };
-        side.push(Change { line, effect });
+        side.push(Change {
+            line,
+            effect,
+            forge: None,
+        });
     }
     secret_changes(approved, requested, &mut out)?;
     Ok(out)
@@ -302,6 +332,7 @@ fn secret_changes(
                 entry: entry.clone(),
             },
             effect,
+            forge: None,
         };
         let gone = old.iter().filter(|l| !new.contains(l));
         out.removed.extend(gone.map(|l| change(l, Effect::Closes)));
