@@ -10,7 +10,12 @@
 //! - the work for a byte does not depend on the secret. A window of `window` characters goes over
 //!   the text, and its hash is compared as a whole. Where one is right, which is at least 8
 //!   characters in a row, the rest of the form is looked at, and that as a whole again: no letter is
-//!   ever compared by itself, and what is done there is the same until all of the form is right.
+//!   ever compared by itself, and what is done there is the same until all of the form is right. It
+//!   is the same for a long secret as for a short one: the text is not read again for what follows
+//!   the window, there is one hash to compare where the form would end.
+//!
+//! What is equal has equal hashes, so no form is missed. A text with the hash of a form by chance is
+//! masked without need; the hashes have a random key, so nobody can have such a text ready.
 //!
 //! What remains: a text full of right windows takes several times as long, and a zone can measure
 //! that. The window is at one place of a form, after its first characters, so there is no way there
@@ -23,7 +28,10 @@
 //! UTF-16, and with capitals and small letters alike. The secret has no character that begins such
 //! an escape, so it reads as itself.
 
-use zeroize::Zeroizing;
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The shortest form there may be.
 pub const MIN_FORM: usize = 12;
@@ -39,12 +47,62 @@ const SPREAD: usize = 8;
 const STEP: usize = 1024;
 /// The longest escape, read once.
 const ESCAPE: usize = 8;
-const BASE: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// A form in two parts, by their hashes: its first characters, and the window with what follows.
+/// A form in three parts, by their hashes: its first characters, the window (see `Scan`), and what
+/// follows.
 struct Form {
     first: (usize, u64),
-    rest: (usize, u64),
+    after: (usize, u64),
+    /// `base` to the power of the length of `after`
+    power: u64,
+}
+
+/// The window of a form was there. The rest of it is right if the hash of all characters up to
+/// number `due` is `hash`.
+#[derive(Clone, Copy)]
+struct Due {
+    due: usize,
+    hash: u64,
+    /// Where the window begins
+    window: usize,
+    /// Where the form begins, if its first characters are right
+    from: Option<usize>,
+}
+
+/// In the order in which they are due: not more than a form has characters. The hashes are of what
+/// a text says, so nothing is left of them in the memory.
+#[derive(Default)]
+struct Waiting(VecDeque<Due>);
+
+impl Waiting {
+    fn push(&mut self, d: Due) {
+        if self.0.len() == self.0.capacity() {
+            let mut more = VecDeque::with_capacity(8.max(2 * self.0.len()));
+            more.extend(self.0.iter().copied());
+            // the old one is wiped
+            *self = Waiting(more);
+        }
+        self.0.push_back(d);
+    }
+
+    fn next(&self) -> Option<usize> {
+        self.0.front().map(|d| d.due)
+    }
+
+    /// The first one, if it is due: where its window and the form begin, if the form is there.
+    fn take(&mut self, n: usize, hash: u64) -> Option<(usize, usize)> {
+        let d = self.0.front_mut().filter(|d| d.due == n)?;
+        let found = (d.hash == hash).then_some(d.window).zip(d.from);
+        d.hash.zeroize();
+        self.0.pop_front();
+        found
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(|d| d.hash.zeroize());
+    }
 }
 
 /// The part of a text that is one form: from this byte to that one.
@@ -54,14 +112,14 @@ pub struct Scan {
     forms: Vec<Form>,
     /// Whether a form has so many first characters
     margins: [bool; MARGIN + 1],
-    /// Of `BASE`
+    /// Of `base`
     powers: [u64; MARGIN],
-    /// The most characters after the first ones
-    longest: usize,
     window: usize,
-    /// Of one window of each form
-    hashes: Vec<u64>,
-    /// `BASE` to the power of `window`
+    /// Of the window of each form, side by side: they are looked at for each character
+    windows: Vec<u64>,
+    /// The key of all hashes
+    base: u64,
+    /// `base` to the power of `window`
     last: u64,
     hold: usize,
 }
@@ -130,8 +188,19 @@ fn twice(t: &[u8]) -> (u8, usize) {
     (b, lens.iter().take(took).sum())
 }
 
-fn roll(h: u64, b: u8) -> u64 {
-    h.wrapping_mul(BASE).wrapping_add(u64::from(b) + 1)
+fn roll(base: u64, h: u64, b: u8) -> u64 {
+    h.wrapping_mul(base).wrapping_add(u64::from(b) + 1)
+}
+
+/// `base` to the power of `n`
+fn power(base: u64, n: usize) -> u64 {
+    (0..n).fold(1, |p: u64, _| p.wrapping_mul(base))
+}
+
+/// The key of this run of the program. An even one would forget what is far back.
+fn key() -> u64 {
+    static KEY: OnceLock<u64> = OnceLock::new();
+    *KEY.get_or_init(|| RandomState::new().hash_one(0) | 1)
 }
 
 impl Scan {
@@ -146,37 +215,43 @@ impl Scan {
         let margin = |f: &[u8]| MARGIN.min(f.len() - 8);
         let lens = forms.iter().map(|f| f.len() - margin(f));
         let window = lens.min().unwrap_or(MIN_FORM).min(MAX_WINDOW);
-        let hashes = forms.iter().map(|f| {
-            let w = f.iter().skip(margin(f)).take(window);
-            w.fold(0, |h, b| roll(h, *b))
-        });
         let longest = forms.first().map_or(0, |f| f.len());
-        let parts = |f: &[u8], margin: usize| {
-            let hash = |part: &[u8]| (part.len(), part.iter().fold(0, |h, b| roll(h, *b)));
-            let (first, rest) = f.split_at(margin);
+        let base = key();
+        let hash = |part: &[u8]| part.iter().fold(0, |h, b| roll(base, h, *b));
+        let parts = |f: &[u8]| {
+            let (first, rest) = f.split_at(margin(f));
+            let (_, after) = rest.split_at(window);
             Form {
-                first: hash(first),
-                rest: hash(rest),
+                first: (first.len(), hash(first)),
+                after: (after.len(), hash(after)),
+                power: power(base, after.len()),
             }
         };
+        let windows = forms.iter().map(|f| hash(&f[margin(f)..][..window]));
         Scan {
-            hashes: hashes.collect(),
-            last: (0..window).fold(1, |p: u64, _| p.wrapping_mul(BASE)),
+            windows: windows.collect(),
+            base,
+            last: power(base, window),
             window,
             hold: (longest * SPREAD + 2 * ESCAPE * ESCAPE).next_multiple_of(STEP),
             margins: std::array::from_fn(|n| forms.iter().any(|f| margin(f) == n)),
-            powers: std::array::from_fn(|n| (0..n).fold(1, |p: u64, _| p.wrapping_mul(BASE))),
-            longest: forms.iter().map(|f| f.len() - margin(f)).max().unwrap_or(0),
-            forms: forms.iter().map(|f| parts(f, margin(f))).collect(),
+            powers: std::array::from_fn(|n| power(base, n)),
+            forms: forms.iter().map(|f| parts(f)).collect(),
         }
     }
 
     /// Every form in `t` that no other one before it reaches into.
     fn find(&self, t: &[u8]) -> Vec<Found> {
-        let mut out = Vec::new();
+        // the forms that are there: where the window begins, which one it is, and the form
+        let mut whole: Vec<(usize, usize, Found)> = Vec::new();
+        // for each form what is to be compared, and when the first of all is
+        let mut waiting: [Waiting; MAX_FORMS] = Default::default();
+        let mut next = usize::MAX;
         // the characters in the window and where they are
-        let mut ring = [(0u8, 0usize); MAX_WINDOW];
-        let (mut h, mut n, mut at) = (0u64, 0usize, 0);
+        let mut ring = Zeroizing::new([(0u8, 0usize); MAX_WINDOW]);
+        // the hashes of the window and of all characters so far
+        let (mut h, mut all) = (0u64, 0u64);
+        let (mut n, mut at) = (0usize, 0);
         while let Some(rest) = t.get(at..).filter(|r| !r.is_empty()) {
             let (b, len) = twice(rest);
             let here = at;
@@ -189,54 +264,69 @@ impl Scan {
                 break;
             };
             let gone = std::mem::replace(oldest, (b, here)).0;
-            h = roll(h, b);
+            h = roll(self.base, h, b);
+            all = roll(self.base, all, b);
             n += 1;
             if n > self.window {
                 h = h.wrapping_sub(self.last.wrapping_mul(u64::from(gone) + 1));
             }
-            if n >= self.window && self.hashes.contains(&h) {
-                let from = ring.get(n % self.window).map_or(0, |r| r.1);
-                // what is inside of one that was found is not looked at
-                let done = out.last().map_or(0, |f: &Found| f.1);
-                if from >= done {
-                    out.extend(self.form_around(t, from, done));
+            let right = n >= self.window && self.windows.contains(&h);
+            if right {
+                let window = ring.get(n % self.window).map_or(0, |r| r.1);
+                let from = self.begins(t, window);
+                let forms = self.forms.iter().zip(&self.windows);
+                for (((f, w), from), waiting) in forms.zip(from).zip(&mut waiting) {
+                    if *w == h {
+                        waiting.push(Due {
+                            due: n + f.after.0,
+                            hash: all.wrapping_mul(f.power).wrapping_add(f.after.1),
+                            window,
+                            from,
+                        });
+                        next = next.min(n + f.after.0);
+                    }
                 }
+            }
+            if n < next {
+                continue;
+            }
+            for (i, waiting) in waiting.iter_mut().enumerate() {
+                if let Some((window, from)) = waiting.take(n, all) {
+                    whole.push((window, i, (from, at)));
+                }
+            }
+            next = waiting
+                .iter()
+                .filter_map(Waiting::next)
+                .min()
+                .unwrap_or(usize::MAX);
+        }
+        // from the left, and none that begins inside of one before it. Of those with one window the
+        // first to begin, and there the longest
+        whole.sort_by_key(|(window, form, found)| (*window, found.0, *form));
+        let mut out: Vec<Found> = Vec::new();
+        for (_, _, found) in whole {
+            if out.last().is_none_or(|before| found.0 >= before.1) {
+                out.push(found);
             }
         }
         out
     }
 
-    /// The form whose window begins at `from`, if there is all of one. It begins at `start` or later.
+    /// Where each form begins whose window is at `window`, if its first characters are right.
     ///
-    /// As much is read as the longest form takes, whatever the letters are, and both parts are
-    /// always looked at. So the work tells of a text that has the window only whether it has all.
-    fn form_around(&self, t: &[u8], from: usize, start: usize) -> Option<Found> {
-        // the window and what follows: where each form ends, if that is right
-        let mut ends = [0usize; MAX_FORMS];
-        let near = t.get(..t.len().min(from + self.hold)).unwrap_or_default();
-        let (mut h, mut n, mut at) = (0u64, 0, from);
-        while n < self.longest {
-            let Some(rest) = near.get(at..).filter(|r| !r.is_empty()) else {
-                break;
-            };
-            let (b, len) = twice(rest);
-            at += len;
-            if is_blank(b) {
-                continue;
-            }
-            h = roll(h, b.to_ascii_lowercase());
-            n += 1;
-            for (f, end) in self.forms.iter().zip(&mut ends) {
-                *end |= at * usize::from(f.rest == (n, h));
-            }
-        }
+    /// As much is read whatever the letters are, and for each right window. So the work tells of a
+    /// text that has the window only whether it has all.
+    fn begins(&self, t: &[u8], window: usize) -> [Option<usize>; MAX_FORMS] {
+        let mut found = [None; MAX_FORMS];
         // from each byte before the window to it: how many characters, and their hash. The text can
         // be read from any of them, as an escape that was cut off may have taken in the first ones
-        let begin = from.saturating_sub(MARGIN * SPREAD).max(start);
+        let begin = window.saturating_sub(MARGIN * SPREAD);
         let mut before = [(usize::MAX, 0u64); MARGIN * SPREAD + 1];
-        *before.get_mut(from - begin)? = (0, 0);
-        let mut found = None;
-        for at in (begin..from).rev() {
+        if let Some(b) = before.get_mut(window - begin) {
+            *b = (0, 0);
+        }
+        for at in (begin..window).rev() {
             let (b, len) = twice(t.get(at..).unwrap_or_default());
             let next = before.get(at - begin + len).copied();
             let (mut n, mut h) = next.unwrap_or((usize::MAX, 0));
@@ -249,15 +339,17 @@ impl Scan {
                 h = h.wrapping_add(one.wrapping_mul(*power));
                 n += 1;
             }
-            *before.get_mut(at - begin)? = (n, h);
+            if let Some(b) = before.get_mut(at - begin) {
+                *b = (n, h);
+            }
             // none begins with a blank
             if blank || !self.margins.get(n).copied().unwrap_or(false) {
                 continue;
             }
-            // the first place, and there the longest form
-            for (f, end) in self.forms.iter().zip(&ends).rev() {
-                if (f.first == (n, h)) & (*end > 0) {
-                    found = Some((at, *end));
+            // the first place
+            for (f, found) in self.forms.iter().zip(&mut found) {
+                if f.first == (n, h) {
+                    *found = Some(at);
                 }
             }
         }
@@ -307,6 +399,9 @@ mod tests {
 
     fn value(n: usize) -> String {
         let all = "gHo_aB1dEf2hIj3lMn4pQr5tUv6xYz7bCd8fGh9jKl0nPq";
+        // the long ones do not say the same again and again
+        let more = (0..n).map(|i| format!("{:x}", i * 7919 + 77));
+        let all: String = std::iter::once(all.into()).chain(more).collect();
         all[..n].into()
     }
 
@@ -388,15 +483,64 @@ mod tests {
 
     #[test]
     fn the_work_is_bounded_whatever_the_text_is() {
-        for n in [12, 16, 40] {
+        for n in [12, 16, 40, 1000, 8192] {
             let v = value(n);
             let k = scan(&v);
             let first = MARGIN.min(n - 8);
+            let hex: String = v.bytes().map(|b| format!("{b:02x}")).collect();
             let right_windows = format!("{}{}", "!".repeat(first), &v[first..]);
-            for part in [&right_windows, &v, "\\", "%25", "&#x25;", "<p>a b</p>"] {
-                let text = part.repeat(20_000 / part.len());
+            // and those of long forms, one after the other
+            let window = &v[first..n.min(first + MAX_WINDOW)];
+            let of_hex = &hex[MARGIN..MARGIN + (n - first).min(MAX_WINDOW)];
+            for part in [
+                &right_windows,
+                window,
+                of_hex,
+                &v,
+                "\\",
+                "%25",
+                "&#x25;",
+                "<p>a b</p>",
+            ] {
+                let text = part.repeat(20_000_usize.div_ceil(part.len()));
                 let (_, read) = cleaned(&k, &text);
                 assert!(read < 14 * text.len(), "{n} {part}: {read}");
+            }
+        }
+    }
+
+    /// Nearly every character takes as many bytes as are looked for, also of the longest form, and the
+    /// text comes in pieces.
+    #[test]
+    fn a_form_as_wide_as_it_may_be_is_found_in_pieces() {
+        for n in [12, 40, 1000] {
+            let v = value(n);
+            let k = scan(&v);
+            for wide in [
+                |b: u8| format!("&#x{b:03x};"),
+                |b: u8| format!("%25{b:02x}   "),
+                |b: u8| format!("\\u{b:04x}"),
+            ] {
+                let hex: String = v.bytes().map(|b| format!("{b:02x}")).collect();
+                let form = |of: &str| of.bytes().map(wide).collect::<String>();
+                for (form, piece) in [
+                    (form(&v), 700),
+                    (form(&hex), 700),
+                    (form(&hex), 1024),
+                    (form(&hex), 5000),
+                ] {
+                    let text = format!("said: {form}, and more").into_bytes();
+                    let (mut held, mut out) = (Vec::new(), Vec::new());
+                    for p in text.chunks(piece) {
+                        held.extend_from_slice(p);
+                        out.extend(k.clean(&mut held, false));
+                    }
+                    out.extend(k.clean(&mut held, true));
+                    let out = String::from_utf8(out).unwrap();
+                    let out = out.replace(' ', "");
+                    let mask = MASK.replace(' ', "");
+                    assert_eq!(out, format!("said:{mask},andmore"), "{n} {piece}");
+                }
             }
         }
     }
