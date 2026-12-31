@@ -457,7 +457,10 @@ POST /v1/requests:check
   to who approves.
 - `others_keys` are the top-level keys that are not the gateway's. Show `shown`, compare `key`:
   that one is as written and can hold anything. `callers` is whether `caller_keys` has it.
-  Everything else in the answer is plain ASCII and safe to show.
+  Everything else in the answer has nothing that acts on a terminal. It is plain ASCII, but for the
+  patterns of branches and tags in the lines of `forges`: they can have letters of any alphabet, which may
+  look like another letter or like nothing, and those written from right to left can change the order in
+  which the text around them is shown. Show all but plain ASCII by its number.
 - `approved_base64` is left out before the first approval. An approved copy that does not read
   any more is reported in `approved_error`, and every entry then counts as new.
 

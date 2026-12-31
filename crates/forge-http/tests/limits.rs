@@ -263,6 +263,10 @@ async fn lists_of_refs_for_a_push_are_read_two_at_a_time() {
     let (_, _, third, ()) = tokio::join!(ask(), ask(), ask(), two);
     // the forge says nothing for longer than one waits
     assert_eq!((third.0, up.count()), (503, 2));
+    let said = third.2.unwrap();
+    // it is not the gateway that is slow
+    let why = "earlier pushes of this zone wait for git.example, which has not answered with its branches. Nothing of this one was sent.";
+    assert!(said.contains(why), "{said}");
     // and gets on: the third has its turn within that time
     let first = async {
         tokio::select! { _ = ask() => {}, () = sleep(Duration::from_secs(10)) => {} }

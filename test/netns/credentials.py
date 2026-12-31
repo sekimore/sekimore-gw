@@ -555,10 +555,12 @@ for i in range(3):
     time.sleep(3)
     back.append(memory()[0])
 most = memory()[1]
-c("the most there was", most, lambda n: n < 512)
-# the kernel takes nothing back of memory that is locked, as it is where there is swap
+# 1,000 answers take 400 MiB. Where there is swap the memory is locked, and the kernel takes nothing
+# back: each of the two areas of the allocator (`wipe.rs`) keeps the most it ever had, and which one
+# has how much of the 400 differs from round to round. So there it may be twice as much, not more.
 swap = len(open("/proc/swaps").readlines()) > 1
-c("hardly more from round to round", max(rounds) - rounds[0], lambda n: n < (256 if swap else 64))
+c("the most there was", most, lambda n: n < (832 if swap else 512))
+c("hardly more from round to round", max(rounds) - rounds[0], lambda n: n < (448 if swap else 64))
 c("given back", max(back) - before, lambda n: swap or n < 64)
 # more than its connections at once, one after the other
 loops = {}
