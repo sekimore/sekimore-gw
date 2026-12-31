@@ -351,8 +351,7 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
                 .await?;
             self.to.reached.store(at.at().into(), Ordering::Relaxed);
             let tls = read(&self.rt.shared().upstream_tls);
-            let sent = exchange(name, &tls, tcp, request).await;
-            sent.map_err(NoWay::plain)
+            exchange(name, &tls, tcp, request).await
         };
         let mut response = sent.await.map_err(Stop::Failed)?;
         self.log(
@@ -467,22 +466,31 @@ pub(crate) async fn exchange(
     tls: &UpstreamTls,
     up: Up,
     r: Request<Body>,
-) -> Result<Response<(Incoming, JoinSet<()>)>, String> {
+) -> Result<Response<(Incoming, JoinSet<()>)>, NoWay> {
     let proxied = up.is_proxied();
     let tls = match tls {
         Ok(c) => TlsConnector::from(c.clone()),
-        Err(e) => return Err(format!("no server's certificate can be checked: {e}")),
+        Err(e) => {
+            let why = format!("no server's certificate can be checked: {e}");
+            return Err(NoWay::plain(why));
+        }
     };
-    let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
+    let server = ServerName::try_from(name.to_string());
+    let server = server.map_err(|e| NoWay::plain(e.to_string()))?;
     let tls = timeout(CONNECT_TIMEOUT, tls.connect(server, up))
         .await
-        .map_err(|_| format!("TLS with {name}: timed out"))?
-        .map_err(|e| format!("TLS with {name}: {e}{}", opened(proxied, &e)))?;
+        .map_err(|_| NoWay::plain(format!("TLS with {name}: timed out")))?
+        .map_err(|e| {
+            let told = format!("TLS with {name}: {e}");
+            // a zone is not told of a proxy
+            let full = format!("{told}{}", opened(proxied, &e));
+            NoWay { told, full }
+        })?;
     let (mut sender, conn) = client::conn::http1::Builder::new()
         .max_buf_size(MAX_BUF)
         .handshake(TokioIo::new(tls))
         .await
-        .map_err(|e| format!("{name}: {e}"))?;
+        .map_err(|e| NoWay::plain(format!("{name}: {e}")))?;
     let mut task = JoinSet::new();
     task.spawn(async move {
         let _ = conn.await;
@@ -490,7 +498,7 @@ pub(crate) async fn exchange(
     let response = sender
         .send_request(r)
         .await
-        .map_err(|e| format!("no response from {name}: {e}"))?;
+        .map_err(|e| NoWay::plain(format!("no response from {name}: {e}")))?;
     Ok(response.map(|body| (body, task)))
 }
 
@@ -883,8 +891,8 @@ mod tests {
             .body(Pieces(pieces.into()).boxed_unsync())
             .unwrap();
         let r = upstream_request("api.example", r, &shared).unwrap();
-        let out = exchange("api.example", &upstream_tls, Up::Tcp(tcp), r).await;
-        let out = out.map(|r| r.status());
+        let out = exchange("api.example", &upstream_tls, tcp.into(), r).await;
+        let out = out.map(|r| r.status()).map_err(|no| no.full);
         (server.await.unwrap(), out, shared.refusal())
     }
 

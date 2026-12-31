@@ -41,7 +41,7 @@ use crate::secrets::{Known, Memory, Secrets};
 use crate::serve::Instance;
 use crate::signing;
 use crate::terminate::To;
-use crate::way::{self, Dest, Up, Way};
+use crate::way::{self, Dest, Taken, Up, Way};
 
 /// Per tenant, so one tenant's flood does not hold up another's.
 pub const MAX_DNS_INFLIGHT: usize = 128;
@@ -307,7 +307,16 @@ impl Shared {
         })
     }
 
-    pub async fn connect(&self, way: &Way, to: &Dest) -> Result<Up, NoWay> {
+    /// Nothing is sent on it once the way out is another one than `taken`.
+    pub async fn connect(&self, taken: &Taken, to: &Dest) -> Result<Up, NoWay> {
+        // finding the address took its time
+        taken.still()?;
+        let up = self.connect_by(&taken.way, to).await?;
+        taken.still()?;
+        Ok(taken.hold(up))
+    }
+
+    async fn connect_by(&self, way: &Way, to: &Dest) -> Result<Up, NoWay> {
         let name = &to.name;
         let ip = match (way, to.ip) {
             (Way::Proxy(p), _) if to.proxied => {
@@ -323,7 +332,7 @@ impl Shared {
             full: format!("connect {at}: {full}"),
         };
         match timeout(CONNECT_TIMEOUT, TcpStream::connect(at)).await {
-            Ok(Ok(u)) => Ok(Up::Tcp(u)),
+            Ok(Ok(u)) => Ok(u.into()),
             Ok(Err(e)) => Err(failed(e.kind().to_string(), e.to_string())),
             Err(_) => Err(failed("timed out".into(), "timed out".into())),
         }
@@ -945,8 +954,8 @@ impl Runtime {
         no_longer: impl Fn(Ipv4Addr) -> bool,
         connecting: impl FnOnce(&Dest),
     ) -> Result<(Up, Dest), NoWay> {
-        // a change of it later ends the connection (`egress`)
-        let way = self.shared.way();
+        let taken = Taken::now(&self.shared.way);
+        let way = &taken.way;
         if let Some(no) = way.closed() {
             return Err(no);
         }
@@ -960,13 +969,13 @@ impl Runtime {
         let may = |ip| self.may_reach(name, port, ip);
         let to = self
             .shared
-            .dest(&way, name, port, prefer, &resolved, may, own)?;
+            .dest(way, name, port, prefer, &resolved, may, own)?;
         let gone = || NoWay::plain(format!("{name} is no longer allowed"));
         if no_longer(to.at()) {
             return Err(gone());
         }
         connecting(&to);
-        let up = self.shared.connect(&way, &to).await?;
+        let up = self.shared.connect(&taken, &to).await?;
         if no_longer(to.at()) {
             return Err(gone());
         }
@@ -1094,7 +1103,7 @@ impl Runtime {
         }
         // plain HTTP: one request per connection (see egress::host)
         let mut http = None;
-        let (mut first, client_limit) = if kind == Kind::Http {
+        let (first, client_limit) = if kind == Kind::Http {
             match host::request(&buf) {
                 Ok(req) => {
                     let body = buf.get(req.head_len..).unwrap_or_default();
@@ -1133,17 +1142,13 @@ impl Runtime {
         reached.store(to.at().into(), Ordering::Relaxed);
         // without what the gateway adds for a proxy: the credential has a length
         let sent_len = first.len() + http.as_ref().map_or(0, |r| r.forward.len());
-        if let Some(req) = &http {
-            match up.first(req) {
-                Ok(mut head) => {
-                    head.extend_from_slice(&first);
-                    first = std::mem::take(&mut *head);
-                }
-                Err(why) => return fail(&mut rec, why),
-            }
-        }
+        let head = match http.as_ref().map(|r| up.head(r, &self.shared)).transpose() {
+            Ok(h) => h.unwrap_or_default(),
+            Err(why) => return fail(&mut rec, why),
+        };
         rec.passes();
         let sent = async {
+            up.write_all(&head).await?;
             up.write_all(&first).await?;
             up.flush().await
         };
@@ -1187,12 +1192,11 @@ async fn pump(
 ) -> (u64, u64, &'static str) {
     let (up, down) = (AtomicU64::new(0), AtomicU64::new(0));
     let copied = async {
-        match upstream {
-            Up::Tcp(s) | Up::Tunnel(s) => {
-                copy(client, s.split(), client_limit, idle, &up, &down).await
-            }
-            s => copy(client, tokio::io::split(s), client_limit, idle, &up, &down).await,
+        if let Some(s) = upstream.socket() {
+            return copy(client, s.split(), client_limit, idle, &up, &down).await;
         }
+        let both = tokio::io::split(upstream);
+        copy(client, both, client_limit, idle, &up, &down).await
     };
     let end = tokio::select! {
         biased;
@@ -1446,7 +1450,7 @@ pub(crate) mod tests {
     async fn pump_forwards_only_the_announced_bytes_of_a_request() {
         let (mut zone, mut gw_c) = pair().await;
         let (gw_u, mut server) = pair().await;
-        let mut gw_u = Up::Tcp(gw_u);
+        let mut gw_u = Up::from(gw_u);
         let tx = rules_tx();
         let mut rx = tx.subscribe();
         // 3 body bytes still to come, then a pipelined second request
@@ -1480,7 +1484,7 @@ pub(crate) mod tests {
         const BIG: usize = 4 * 1024 * 1024;
         let (zone, mut gw_c) = pair().await;
         let (gw_u, mut server) = pair().await;
-        let mut gw_u = Up::Tcp(gw_u);
+        let mut gw_u = Up::from(gw_u);
         let tx = rules_tx();
         let mut rx = tx.subscribe();
         let srv = tokio::spawn(async move {
@@ -1522,7 +1526,7 @@ pub(crate) mod tests {
     async fn pump_ends_on_idle_and_on_a_rule_change() {
         let (_zone, mut gw_c) = pair().await;
         let (gw_u, _server) = pair().await;
-        let mut gw_u = Up::Tcp(gw_u);
+        let mut gw_u = Up::from(gw_u);
         let tx = rules_tx();
         let mut rx = tx.subscribe();
         let t0 = Instant::now();
@@ -1587,7 +1591,7 @@ pub(crate) mod tests {
     async fn a_rule_change_ends_a_connection_whose_client_does_not_read() {
         let (_zone, mut gw_c) = pair().await;
         let (gw_u, mut server) = pair().await;
-        let mut gw_u = Up::Tcp(gw_u);
+        let mut gw_u = Up::from(gw_u);
         // more than the socket buffers hold, so the copy is stuck writing to the client
         let srv = tokio::spawn(async move {
             let _ = server.write_all(&vec![b'x'; 64 << 20]).await;

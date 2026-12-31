@@ -38,6 +38,7 @@ use crate::manage::Refused;
 use crate::secrets::Secret;
 use crate::tenant::{Shared, read};
 use crate::terminate::exchange;
+use crate::way::Taken;
 
 pub const PATH: &str = "/v1/logins";
 /// The longest a person has, whatever the forge says.
@@ -188,20 +189,24 @@ impl Forge for Shared {
                     h.insert(header::AUTHORIZATION, v);
                 }
             }
-            let way = self.way();
+            let taken = Taken::now(&self.way);
+            let way = &taken.way;
             let up = async {
                 way.closed().map_or(Ok(()), Err)?;
                 let resolved = read(&self.resolver).resolve(host).await;
                 let filter = self.filter.borrow().clone();
                 // of no zone, so no rule of one opens a private address for it
                 let may = |ip| filter.standing(ip) == Standing::Public;
-                let to = self.dest(&way, host, 443, None, &resolved, may, false)?;
-                self.connect(&way, &to).await
+                let to = self.dest(way, host, 443, None, &resolved, may, false)?;
+                self.connect(&taken, &to).await
             };
             // the person who signs in may know why
             let up = up.await.map_err(|no| no.full)?;
             let tls = read(&self.upstream_tls);
-            let (parts, (mut body, _conn)) = exchange(host, &tls, up, r).await?.into_parts();
+            let (parts, (mut body, _conn)) = exchange(host, &tls, up, r)
+                .await
+                .map_err(|no| no.full)?
+                .into_parts();
             let mut all = Zeroizing::new(Vec::new());
             while let Some(f) = body.frame().await {
                 let f = f.map_err(|e| format!("{host}: {e}"))?;

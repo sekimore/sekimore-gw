@@ -22,7 +22,7 @@ os.chmod(D, 0o755)
 PROXY, USER, PASSWORD = "10.77.0.2", "gateway", 'Pr0xy "p&ss%w\\rd'
 URL = "http://proxy.example:3128"
 FAR, CORP, CORP_GIT = "10.20.0.50", "10.20.0.10", "10.20.0.30"
-CONFIG = "allow_domains: [allowed.example, only-proxy.example, inner.example, nowhere.example, private.example, db.internal, read.example]"
+CONFIG = "allow_domains: [allowed.example, only-proxy.example, inner.example, nowhere.example, split.example, n0.late.example, n1.late.example, n2.late.example, n3.late.example, private.example, db.internal, read.example]"
 
 
 def sh(*a, **kw):
@@ -123,7 +123,7 @@ CA = open(D + "/root.pem").read()
 with open(D + "/passwd", "w") as f:
     f.write("%s:%s\n" % (USER, sh("openssl", "passwd", "-apr1", PASSWORD, check=True).stdout.strip()))
 with open(D + "/hosts", "w") as f:
-    f.write("%s only-proxy.example\n%s inner.example\n%s db.internal\n" % (GOOD, PROXY, GOOD))
+    f.write("%s only-proxy.example\n%s inner.example\n%s db.internal\n%s split.example\n" % (GOOD, PROXY, GOOD, CORP))
 with open(D + "/squid.conf", "w") as f:
     f.write("""
 http_port %(p)s:3127 name=open
@@ -211,7 +211,7 @@ c("what squid saw", s(), [[USER, "CONNECT", "allowed.example:443", "TCP_TUNNEL/2
 c("asked for the password", host.asked, [(URL, USER)])
 c("not in the rules", tls("a", "denied.example"), refused)
 c("not asked of squid", [x for x in s() if "denied" in x[2]], [])
-c("records", passed(), lambda r: (r["to"], r["via"], "address" in r) == ("allowed.example:80", "upstream proxy", False))
+c("records", passed(), lambda r: (r["to"], r["via"], r["address"]) == ("allowed.example:80", "upstream proxy", "looked up again by the proxy"))
 c.done("a proxy at a private address with a user and a password: TLS by CONNECT and HTTP go through it, as squid's log says, with the password asked for once; the open connection from before ended")
 
 # --- proxy.names
@@ -227,7 +227,10 @@ c("squid was asked for", [x[2] for x in s()], ["only-proxy.example:443", "nowher
 # the limit: what the proxy makes of a name it alone knows is its own
 http("inner.example", ip="192.0.2.1")
 c("the limit", s()[-1][2], "http://inner.example/")
-c.done("a name that only squid can look up works, and its record says that the address was not checked; one that is at a private address here, and x.internal, are refused and squid is not asked. LIMIT: a name only squid knows and has at a private address reaches squid")
+# and so it is for a name that the gateway checked: here it is public, squid has it at a private address
+c("the same limit", (dns("a", "split.example"), http("split.example")), lambda x: x[0] == YES and corp(x[1]))
+c("which the record does not hide", passed(), lambda r: (r["to"], r.get("address")) == ("split.example:80", "looked up again by the proxy"))
+c.done("a name that only squid can look up works, and its record says that the address was not checked; one that is at a private address here, and x.internal, are refused and squid is not asked. LIMIT: squid looks each name up itself, and one that it has at a private address reaches that, whatever the gateway found; the record says that it is looked up again")
 
 # --- proxy.answers: nothing of the proxy in what a zone gets
 c = Checks("proxy.answers")
@@ -239,6 +242,51 @@ s = Since()
 c("TRACE", probe("a", "raw", GOOD, "80", "--data", "TRACE / HTTP/1.1\\r\\nHost: allowed.example\\r\\n\\r\\n"), lambda x: "HTTP/" not in x)
 c("TRACE at squid", s(), [])
 c.done("answers come without Via, X-Cache and the like, a page of squid's own is replaced, TRACE is refused, and the zone's own Proxy-Authorization goes nowhere")
+
+# --- proxy.servers-407: a server can say 407 as well
+c = Checks("proxy.servers-407")
+ask = ("a", "raw", GOOD, "80", "--data", "GET /407 HTTP/1.1\\r\\nHost: allowed.example\\r\\n\\r\\n")
+for user in (USER, None):
+    way(None)
+    way(*((URL, USER) if user else ("http://proxy.example:3127",)))
+    n, s = len(host.asked), Since()
+    # the first of all, when the password was not taken yet, and later ones
+    for i in range(3):
+        c("the answer", probe(*ask), lambda x: "refused on the way out (407)" in x)
+    c("it is the server's, squid says", [x for x in s() if x[1] == "GET"], [[USER if user else "-", "GET", "http://allowed.example/407", "TCP_MISS/407"]] * 3)
+    c("squid refused nothing", [x for x in s() if "DENIED" in x[3]], [])
+    c("the others", (passes(tls("a", "allowed.example")), http("allowed.example")), (True, "ok server good host=allowed.example"))
+    c("no trouble", trouble(), "")
+    c("asked for the password", len(host.asked) - n, 1 if user else 0)
+way(URL, USER)
+c.done("a server behind squid that answers 407 costs only its own request: the password stays, others get through, and status has no trouble; the same without a user")
+
+# --- proxy.changed: the way changes while a connection is being made
+c = Checks("proxy.changed")
+
+
+def late(what, to):
+    """`what` for a name whose address takes a second, with the way changed meanwhile."""
+    got = []
+    t = threading.Thread(target=lambda: got.append(what()))
+    t.start()
+    time.sleep(0.4)
+    c("changed", way(*to)[1]["changed"], True)
+    t.join()
+    return got[0]
+
+
+# each its own name: an address that is known takes no second
+for a, b, what in (("n0", "n1", http), ("n2", "n3", lambda name: tls("a", name))):
+    way(None)
+    n, s = open(OUT + "/servers.log").read().count("http host=n"), Since()
+    c("from straight to a proxy", late(lambda: what(a + ".late.example"), (URL, USER)), refused)
+    c("nothing went straight", open(OUT + "/servers.log").read().count("http host=n"), n)
+    c("from one proxy to another", late(lambda: what(b + ".late.example"), ("http://proxy.example:3127",)), refused)
+    c("squid got neither", [x for x in s() if "late" in x[2]], [])
+way(URL, USER)
+c("the next one", http("n1.late.example"), "ok server good host=n1.late.example")
+c.done("a connection that was being made when the way changed sends nothing the old way, neither straight nor through the proxy before; the next one takes the new way")
 
 # --- proxy.vpn
 c = Checks("proxy.vpn")

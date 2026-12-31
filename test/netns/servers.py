@@ -32,6 +32,8 @@ ZONE = {
     "b-only.example": "198.51.100.10",
     "later.example": "198.51.100.10",
     "late.example": "198.51.100.10",
+    **{"n%d.late.example" % n: "198.51.100.10" for n in range(4)},
+    "split.example": "198.51.100.10",
     "x.wild.example": "198.51.100.10",
     "y.wild.example": "198.51.100.10",
     "denied.example": "198.51.100.20",
@@ -136,14 +138,14 @@ def http_server(addr):
     class H(socketserver.StreamRequestHandler):
         def handle(self):
             while True:
-                host, close, seen = "-", False, False
+                host, close, seen, first = "-", False, False, b""
                 while True:
                     line = self.rfile.readline(4096)
                     if not line:
                         return
                     if line in (b"\r\n", b"\n"):
                         break
-                    seen = True
+                    first, seen = first or line, True
                     k, _, v = line.partition(b":")
                     if k.strip().lower() == b"host":
                         host = v.strip().decode(errors="replace")
@@ -152,6 +154,9 @@ def http_server(addr):
                 if not seen:
                     continue
                 print("http host=%s" % host, flush=True)
+                if b"/407 " in first:
+                    self.wfile.write(b'HTTP/1.1 407 no\r\nProxy-Authenticate: Basic realm="x"\r\nContent-Length: 0\r\n\r\n')
+                    return
                 body = ("server %s host=%s\n" % (name, host)).encode()
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                 self.wfile.flush()

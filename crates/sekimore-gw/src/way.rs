@@ -34,7 +34,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedMutexGuard, oneshot};
+use tokio::sync::{OwnedMutexGuard, oneshot, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -47,6 +47,8 @@ use crate::tenant::{CONNECT_TIMEOUT, NoWay, Shared, read};
 
 /// For the answer of a proxy: it connects to the server first.
 const REPLY_TIME: Duration = Duration::from_secs(30);
+/// For its word on a password alone: that comes before it connects to a server.
+const PROOF_TIME: Duration = Duration::from_secs(10);
 /// For another connection that is trying the password.
 const TURN_TIME: Duration = Duration::from_secs(45);
 /// A password the proxy refused is tried again after that: it can have been the proxy's fault.
@@ -65,6 +67,8 @@ const CREDENTIAL: &str = "upstream-proxy-password";
 const NO_WAY_OUT: &str =
     "the gateway has no way out now; its status and its records on the host say why";
 const NOT_SAID: &str = "the host has not said yet whether there is an upstream proxy, so nothing goes out: its program is still starting, or it is too old for this gateway";
+
+const CHANGED: &str = "the way out changed meanwhile";
 
 #[derive(Debug, Clone, Default)]
 pub enum Way {
@@ -381,7 +385,7 @@ impl Proxy {
 
     async fn handshake(&self, tcp: TcpStream) -> Result<Up, Trouble> {
         let Some(tls) = &self.tls else {
-            return Ok(Up::Tunnel(tcp));
+            return Ok(By::Tunnel(tcp).into());
         };
         let url = &self.url;
         let bad = |why: String| ("tls", format!("TLS with the upstream proxy {url}: {why}"));
@@ -393,7 +397,7 @@ impl Proxy {
         };
         let done = TlsConnector::from(tls.clone()).connect(server, tcp);
         match timeout(CONNECT_TIMEOUT, done).await {
-            Ok(Ok(s)) => Ok(Up::Tls(Box::new(s))),
+            Ok(Ok(s)) => Ok(By::Tls(Box::new(s)).into()),
             Ok(Err(e)) => Err(bad(tls_trouble(&e))),
             Err(_) => Err(bad("timed out".into())),
         }
@@ -473,17 +477,68 @@ impl Proxy {
         Ok(v)
     }
 
-    /// What the proxy said to a password.
-    async fn settle(&self, shown: Shown, said: &Said) {
+    /// What the proxy says to `CONNECT` for port 443 of `name`, on a connection that is for nothing
+    /// else. That is its own word; the answer to a plain request can be the server's.
+    async fn asked(&self, shared: &Shared, name: &str, auth: Option<&str>) -> Option<Said> {
+        let said = timeout(PROOF_TIME, async {
+            let mut up = self.connect(shared).await.ok()?;
+            up.write_all(&proxy::connect(name, 443, auth)).await.ok()?;
+            up.flush().await.ok()?;
+            self.head(&mut up).await.ok()
+        });
+        said.await.ok().flatten()
+    }
+
+    /// Has a password that was not taken yet judged before it goes with a plain request.
+    async fn prove(&self, shared: &Shared, name: &str, shown: Shown) -> Result<Shown, Trouble> {
+        let Shown::Trial(v, mut g) = shown else {
+            return Ok(shown);
+        };
+        let Some(said) = self.asked(shared, name, Some(&v)).await else {
+            return Ok(Shown::Trial(v, g));
+        };
+        match said.status {
+            407 => {
+                self.settle(Shown::Trial(v, g), &said).await;
+                Err(self.wants(&said))
+            }
+            // it tried to connect: many a server of plain HTTP has no port 443
+            200..=299 | 500.. => {
+                g.proven = true;
+                Ok(Shown::Proven(v))
+            }
+            // it may not have looked at the password
+            _ => Ok(Shown::Trial(v, g)),
+        }
+    }
+
+    /// The answer to a plain request with what was `shown`. Every server can say 407 as well: that
+    /// alone takes no password away that the proxy took, and is no trouble with the proxy.
+    async fn heard(&self, shared: &Shared, name: &str, shown: Shown, said: Said) {
+        let own = match (&shown, said.status) {
+            (Shown::Trial(..), _) | (_, ..=406 | 408..) => said,
+            (_, 407) => match self.asked(shared, name, shown.value()).await {
+                Some(s) if s.status == 407 => s,
+                _ => return,
+            },
+        };
+        let wants = (own.status == 407).then(|| self.wants(&own));
+        if let (true, Some(t)) = (self.settle(shown, &own).await, wants) {
+            self.failed(t);
+        }
+    }
+
+    /// What the proxy said to a password. False if there is another one by now.
+    async fn settle(&self, shown: Shown, said: &Said) -> bool {
         let (v, mut g) = match shown {
-            Shown::Nothing => return,
-            Shown::Proven(_) if said.status != 407 => return,
+            Shown::Nothing => return true,
+            Shown::Proven(_) if said.status != 407 => return true,
             Shown::Proven(v) => (v, self.auth().lock_owned().await),
             Shown::Trial(v, g) => (v, g),
         };
         // it may have been replaced meanwhile
         if !g.value.as_ref().is_some_and(|now| Arc::ptr_eq(now, &v)) {
-            return;
+            return false;
         }
         if said.status == 407 {
             let (kind, why) = self.wants(said);
@@ -501,6 +556,7 @@ impl Proxy {
             // it can refuse a server before it looks at a password
             g.proven = true;
         }
+        true
     }
 
     /// Of its 407.
@@ -521,7 +577,7 @@ impl Proxy {
     }
 
     /// A connection to `name` through the proxy; for `plain` HTTP one to the proxy, where the
-    /// request itself says the name (`Up::first`).
+    /// request itself says the name (`Up::head`).
     pub async fn open(
         self: &Arc<Self>,
         shared: &Shared,
@@ -533,7 +589,9 @@ impl Proxy {
         let mut up = self.connect(shared).await.map_err(|t| self.failed(t))?;
         let shown = self.shown(shared).await.map_err(|t| self.failed(t))?;
         if plain {
-            return Ok(Up::Plain(Box::new(Plain {
+            let shown = self.prove(shared, name, shown).await;
+            let shown = shown.map_err(|t| self.failed(t))?;
+            return Ok(By::Plain(Box::new(Plain {
                 up,
                 name: name.into(),
                 proxy: self.clone(),
@@ -544,7 +602,8 @@ impl Proxy {
                 out: Vec::new(),
                 at: 0,
                 why: None,
-            })));
+            }))
+            .into());
         }
         let ask = proxy::connect(name, port, shown.value());
         let said = timeout(REPLY_TIME, async {
@@ -658,8 +717,14 @@ fn tls_trouble(e: &io::Error) -> String {
     }
 }
 
-/// A connection outwards.
-pub enum Up {
+/// A connection outwards. Nothing more is written to it once the way out is another one.
+pub struct Up {
+    by: By,
+    /// None: of the gateway's own, to the proxy
+    way: Option<watch::Receiver<Way>>,
+}
+
+enum By {
     /// Straight to the server
     Tcp(TcpStream),
     /// Through a proxy
@@ -667,6 +732,45 @@ pub enum Up {
     /// TLS with the proxy; what the server gets is inside
     Tls(Box<TlsStream<TcpStream>>),
     Plain(Box<Plain>),
+}
+
+impl From<By> for Up {
+    fn from(by: By) -> Up {
+        Up { by, way: None }
+    }
+}
+
+impl From<TcpStream> for Up {
+    fn from(s: TcpStream) -> Up {
+        By::Tcp(s).into()
+    }
+}
+
+/// The way out as a connection took it, and whether it still is that.
+pub struct Taken {
+    pub way: Way,
+    rx: watch::Receiver<Way>,
+}
+
+impl Taken {
+    pub fn now(ways: &watch::Sender<Way>) -> Taken {
+        let mut rx = ways.subscribe();
+        let way = rx.borrow_and_update().clone();
+        Taken { way, rx }
+    }
+
+    /// Asked again after each wait: what is not sent yet is not to go the old way.
+    pub fn still(&self) -> Result<(), NoWay> {
+        match self.rx.has_changed() {
+            Ok(true) => Err(no_way(CHANGED.into())),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn hold(&self, mut up: Up) -> Up {
+        up.way = Some(self.rx.clone());
+        up
+    }
 }
 
 /// A plain HTTP request to a proxy, and its answer without what is the proxy's.
@@ -693,34 +797,55 @@ enum Reading {
 }
 
 impl Up {
-    /// The first bytes for a plain HTTP request. To be sent as they are.
-    pub fn first(&mut self, r: &host::Request) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-        let Up::Plain(p) = self else {
+    /// The head of a plain HTTP request. To be sent as it is.
+    pub fn head(
+        &mut self,
+        r: &host::Request,
+        shared: &Arc<Shared>,
+    ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        let By::Plain(p) = &mut self.by else {
             return Ok(Zeroizing::new(r.forward.clone()));
         };
         let shown = p.shown.take().unwrap_or(Shown::Nothing);
         let head = proxy::plain(r, &p.name, shown.value())?;
         let (tell, told) = oneshot::channel();
         p.tell = Some(tell);
-        let proxy = p.proxy.clone();
+        let (proxy, shared, name) = (p.proxy.clone(), shared.clone(), p.name.clone());
         // the answer can take long, and other connections may wait for how it ends
         tokio::spawn(async move {
             if let Ok(Ok(said)) = timeout(REPLY_TIME, told).await {
-                proxy.settle(shown, &said).await;
+                proxy.heard(&shared, &name, shown, said).await;
             }
         });
         Ok(head)
     }
 
+    /// The socket, where nothing is between it and what is sent.
+    pub fn socket(&mut self) -> Option<&mut TcpStream> {
+        match &mut self.by {
+            By::Tcp(s) | By::Tunnel(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn is_proxied(&self) -> bool {
-        !matches!(self, Up::Tcp(_))
+        !matches!(self.by, By::Tcp(_))
     }
 
     /// Why the zone got an answer of the gateway's own, if it did.
     pub fn why(&self) -> Option<&str> {
-        match self {
-            Up::Plain(p) => p.why.as_deref(),
+        match &self.by {
+            By::Plain(p) => p.why.as_deref(),
             _ => None,
+        }
+    }
+
+    /// `f`, unless the way changed. A change waits until `f` is done, so after it nothing is written.
+    fn write<R>(&mut self, f: impl FnOnce(&mut By) -> Poll<io::Result<R>>) -> Poll<io::Result<R>> {
+        let now = self.way.as_ref().map(|w| w.borrow());
+        match now.as_ref().is_some_and(|w| w.has_changed()) {
+            true => Poll::Ready(Err(io::Error::other("the way out changed"))),
+            false => f(&mut self.by),
         }
     }
 }
@@ -742,11 +867,16 @@ impl Plain {
                 let (url, name) = (&self.proxy.url, &self.name);
                 let (why, told) = match said {
                     Some(said) if said.status == 407 => {
-                        let no = self.proxy.failed(self.proxy.wants(&said));
+                        // whose word it is comes out later (`Proxy::heard`)
                         if let Some(t) = self.tell.take() {
                             let _ = t.send(said);
                         }
-                        (no.full, no.told)
+                        let why = format!(
+                            "407 for {name}: of the upstream proxy {url} (then its status says why) or of the server"
+                        );
+                        let told =
+                            format!("{name} cannot be reached: refused on the way out (407)");
+                        (why, told)
                     }
                     Some(said) => {
                         *self.proxy.lock_trouble() = None;
@@ -822,36 +952,36 @@ impl AsyncRead for Up {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Up::Tcp(s) | Up::Tunnel(s) => Pin::new(s).poll_read(cx, buf),
-            Up::Tls(s) => Pin::new(s).poll_read(cx, buf),
-            Up::Plain(p) => Pin::new(&mut **p).poll_read(cx, buf),
+        match &mut self.get_mut().by {
+            By::Tcp(s) | By::Tunnel(s) => Pin::new(s).poll_read(cx, buf),
+            By::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            By::Plain(p) => Pin::new(&mut **p).poll_read(cx, buf),
         }
     }
 }
 
 impl AsyncWrite for Up {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Up::Tcp(s) | Up::Tunnel(s) => Pin::new(s).poll_write(cx, b),
-            Up::Tls(s) => Pin::new(s).poll_write(cx, b),
-            Up::Plain(p) => Pin::new(&mut p.up).poll_write(cx, b),
-        }
+        self.get_mut().write(|by| match by {
+            By::Tcp(s) | By::Tunnel(s) => Pin::new(s).poll_write(cx, b),
+            By::Tls(s) => Pin::new(s).poll_write(cx, b),
+            By::Plain(p) => Pin::new(&mut p.up).poll_write(cx, b),
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Up::Tcp(s) | Up::Tunnel(s) => Pin::new(s).poll_flush(cx),
-            Up::Tls(s) => Pin::new(s).poll_flush(cx),
-            Up::Plain(p) => Pin::new(&mut p.up).poll_flush(cx),
-        }
+        self.get_mut().write(|by| match by {
+            By::Tcp(s) | By::Tunnel(s) => Pin::new(s).poll_flush(cx),
+            By::Tls(s) => Pin::new(s).poll_flush(cx),
+            By::Plain(p) => Pin::new(&mut p.up).poll_flush(cx),
+        })
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Up::Tcp(s) | Up::Tunnel(s) => Pin::new(s).poll_shutdown(cx),
-            Up::Tls(s) => Pin::new(s).poll_shutdown(cx),
-            Up::Plain(p) => Pin::new(&mut p.up).poll_shutdown(cx),
+        match &mut self.get_mut().by {
+            By::Tcp(s) | By::Tunnel(s) => Pin::new(s).poll_shutdown(cx),
+            By::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            By::Plain(p) => Pin::new(&mut p.up).poll_shutdown(cx),
         }
     }
 }
@@ -1049,7 +1179,7 @@ mod tests {
                     Err(no) => no.full,
                     Ok(mut up) => {
                         let r = host::request(b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n");
-                        let head = up.first(&r.unwrap()).unwrap();
+                        let head = up.head(&r.unwrap(), &sh).unwrap();
                         up.write_all(&head).await.unwrap();
                         let mut s = String::new();
                         up.read_to_string(&mut s).await.unwrap();
@@ -1072,6 +1202,172 @@ mod tests {
         assert!(p.lock_trouble().is_none());
         assert!(no(&st, &p).await.contains("refused"));
         assert_eq!((st.shown(), st.asked.load(Ordering::Relaxed)), (2, 2));
+    }
+
+    /// What a plain request gets, and why the gateway answered itself if it did.
+    async fn plain(st: &Stage, p: &Arc<Proxy>) -> (String, Option<String>) {
+        let r = host::request(b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n").unwrap();
+        let mut up = match p.open(&st.shared, "a.example", 80, true).await {
+            Ok(up) => up,
+            Err(no) => return (no.told, Some(no.full)),
+        };
+        let head = up.head(&r, &st.shared).unwrap();
+        up.write_all(&head).await.unwrap();
+        let mut s = String::new();
+        up.read_to_string(&mut s).await.unwrap();
+        (s, up.why().map(Into::into))
+    }
+
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("it did not come to that");
+    }
+
+    #[tokio::test]
+    async fn a_servers_407_takes_no_password_away() {
+        // the CONNECT that asks for the proxy's own word is refused only for its server
+        let says: [(Says, Option<&str>); 4] = [
+            (
+                |h| {
+                    if h.starts_with("CONNECT") {
+                        basic(h)
+                    } else {
+                        WANTS.into()
+                    }
+                },
+                Some("gw"),
+            ),
+            (
+                |h| match (h.starts_with("CONNECT"), basic(h) == WANTS) {
+                    (true, false) => "HTTP/1.1 503 no\r\n\r\n".into(),
+                    _ => WANTS.into(),
+                },
+                Some("gw"),
+            ),
+            (
+                |h| {
+                    if h.starts_with("CONNECT") {
+                        "HTTP/1.1 200 yes\r\n\r\n".into()
+                    } else {
+                        WANTS.into()
+                    }
+                },
+                None,
+            ),
+            (
+                |h| {
+                    if h.starts_with("CONNECT") {
+                        "HTTP/1.1 403 no\r\n\r\n".into()
+                    } else {
+                        WANTS.into()
+                    }
+                },
+                None,
+            ),
+        ];
+        for (f, user) in says {
+            let st = stage(f, Some("right one"), None).await;
+            let p = st.proxy(false, user, None);
+            for n in 1..4 {
+                let (s, why) = plain(&st, &p).await;
+                assert!(s.contains("refused on the way out (407)"), "{s}");
+                assert!(why.unwrap().contains("or of the server"));
+                // one asks for the first, and one after each
+                let asked = n + usize::from(user.is_some());
+                let connects = || {
+                    let saw = st.saw.lock().unwrap();
+                    saw.iter().filter(|h| h.starts_with("CONNECT")).count()
+                };
+                until(|| connects() == asked).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(p.lock_trouble().is_none(), "{:?}", p.lock_trouble());
+            if user.is_some() {
+                assert!(p.auth().lock().await.proven);
+                assert_eq!(st.asked.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_proxys_407_to_a_plain_request_counts() {
+        // no user: the proxy wants one
+        let st = stage(basic, None, None).await;
+        let p = st.proxy(false, None, None);
+        assert!(plain(&st, &p).await.0.contains("(407)"));
+        until(|| p.lock_trouble().is_some()).await;
+        let why = p.lock_trouble().clone().unwrap()["why"].to_string();
+        assert!(why.contains("and none is set"), "{why}");
+        // a password that was taken before and is not any more
+        let st = stage(basic, Some("wrong one"), None).await;
+        let p = st.proxy(false, Some("gw"), None);
+        let auth = p.auth();
+        *auth.lock().await = Auth {
+            value: Some(Arc::new(Zeroizing::new("Basic b2xk".into()))),
+            proven: true,
+            none: None,
+        };
+        assert!(plain(&st, &p).await.0.contains("(407)"));
+        until(|| p.lock_trouble().is_some()).await;
+        assert_eq!(st.shown(), 2);
+        assert!(plain(&st, &p).await.1.unwrap().contains("not tried again"));
+        assert_eq!((st.shown(), st.asked.load(Ordering::Relaxed)), (2, 0));
+        // it does not look at the password for a CONNECT, so its 407 to the request is all there is
+        let st = stage(
+            |h| match h.starts_with("CONNECT") {
+                true => "HTTP/1.1 403 no\r\n\r\n".into(),
+                false => WANTS.into(),
+            },
+            Some("wrong one"),
+            None,
+        )
+        .await;
+        let p = st.proxy(false, Some("gw"), None);
+        plain(&st, &p).await;
+        until(|| p.lock_trouble().is_some()).await;
+        let n = st.shown();
+        assert!(plain(&st, &p).await.1.unwrap().contains("not tried again"));
+        assert_eq!((n, st.shown()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_the_old_way() {
+        let st = stage(basic, None, None).await;
+        let p = st.proxy(false, None, None);
+        let to = Dest {
+            name: "a.example".into(),
+            port: 443,
+            ip: Some(Ipv4Addr::LOCALHOST),
+            private: false,
+            proxied: false,
+        };
+        let sh = &st.shared;
+        // while its address was looked up
+        let taken = Taken::now(&sh.way);
+        assert!(sh.set_way(Way::Proxy(p.clone())));
+        let no = sh.connect(&taken, &to).await.err().unwrap();
+        assert_eq!((no.told.as_str(), no.full.as_str()), (NO_WAY_OUT, CHANGED));
+        // after it was connected, straight or through a proxy
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        for next in [Way::Direct, Way::NotSaid] {
+            let taken = Taken::now(&sh.way);
+            let tcp = TcpStream::connect(at).await.unwrap();
+            let mut up = taken.hold(tcp.into());
+            let (mut got, _) = l.accept().await.unwrap();
+            up.write_all(b"a").await.unwrap();
+            assert!(sh.set_way(next));
+            assert!(up.write_all(b"b").await.is_err() && up.flush().await.is_err());
+            drop(up);
+            let mut all = String::new();
+            got.read_to_string(&mut all).await.unwrap();
+            assert_eq!(all, "a");
+        }
     }
 
     #[tokio::test]

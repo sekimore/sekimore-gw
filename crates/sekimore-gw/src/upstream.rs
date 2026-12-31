@@ -280,7 +280,10 @@ impl Own {
         let response = exchange(host, &tls, tcp, request).await;
         let mut response = response.map_err(|e| match body.refusal() {
             Some(r) => failed(r.why.into()),
-            None => failed(e),
+            None => Not {
+                error: SendError::Failed(e.told),
+                full: e.full,
+            },
         })?;
         let status = response.status();
         sent.status.store(status.as_u16(), Ordering::Relaxed);

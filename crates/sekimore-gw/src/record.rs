@@ -455,9 +455,12 @@ fn put_dest(m: &mut Map<String, Value>, to: &Dest) {
     }
     if to.proxied {
         m.insert("via".into(), "upstream proxy".into());
-        if to.ip.is_none() {
-            m.insert("address".into(), "not checked".into());
-        }
+        // where it goes to is for the proxy to look up, whatever the gateway's DNS said
+        let known = match to.ip {
+            Some(_) => "looked up again by the proxy",
+            None => "not checked",
+        };
+        m.insert("address".into(), known.into());
     }
 }
 

@@ -208,22 +208,26 @@ POST /v1/events/5f…/answer
 {"proxy": "http://proxy.example:8080", "value_base64": "…"}      or "missing": true, and "hint"
 ```
 
-- **Everything goes through it**: what the zones connect to, what the handlers send, and the sign-in to a
-  forge. When it does not work, nothing goes out another way. The exception is DNS: the gateway goes on
+- **All but [hosts at private addresses](#hosts-at-private-addresses) goes through it**: what the zones
+  connect to, what the handlers send, and the sign-in to a forge. When it does not work, nothing goes out another way. The exception is DNS: the gateway goes on
   asking its own servers. With `from_api: true` nothing goes out before the host has said which it is.
-- **Where only the proxy knows the address of a name, that address is not checked.** Names that the
-  gateway's DNS knows are checked as without a proxy, and refused if they are at a private address. A name
-  that it does not know is left to the proxy, and what that makes of it can be a host in its own network.
-  The records of such connections say `"address": "not checked"`. Addresses instead of names, names
-  without a dot and those under `.local`, `.internal`, `.localhost` and `.home.arpa` that the gateway's DNS
+- **The proxy looks every name up itself, and where it connects to is not checked.** The gateway checks
+  only its own DNS's answer: a name that is at a private address there is refused and not sent to the
+  proxy. One that is public there, or that the gateway's DNS does not know, can still be a host in the
+  proxy's own network. The records say `"address": "looked up again by the proxy"` for the one and
+  `"not checked"` for the other. Addresses instead of names, names without a dot and those under `.local`, `.internal`, `.localhost` and `.home.arpa` that the gateway's DNS
   does not know are not sent to the proxy. A wildcard in `allow_domains` is the likely way to such a name.
 - The DNS answer for a name that only the proxy knows is an address of 192.0.2.0/24. It is no host's; the
   gateway goes by the name.
+- To hosts at private addresses that an entry of `allow_private` opens the gateway connects itself, also while the proxy cannot be reached. Only its own DNS is asked for their names. The
+  proxy's own address is one like any other: closed without an entry of `allow_private`.
 - TLS and SSH go by `CONNECT`. Many proxies allow that to port 443 only, and then `allow_tcp` does not work.
 - **A zone learns nothing of the proxy**: neither where it is nor what is wrong with it. That is in
   `sekimore-gw status`, the log and the records. The password and the header with it are in none of them.
 - A password that the proxy refuses is shown to it once, however many connections wait, and not again for
-  15 minutes or until there is another one, as accounts can get locked.
+  15 minutes or until there is another one, as accounts can get locked. Before the first plain HTTP
+  request, and after one that is answered with 407, the gateway sends the proxy a `CONNECT` to port 443 of
+  the same host that carries nothing: servers can say 407 as well.
 - Not supported: a proxy that opens TLS itself, one on the gateway's own loopback, one that wants
   Kerberos or NTLM, PAC files, and TLS to a proxy that can do only the old RSA key exchange. Each but PAC
   files ends with an error that says so.
