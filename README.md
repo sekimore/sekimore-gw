@@ -442,6 +442,8 @@ POST /v1/requests:check
   ```
   `of` are places in `names`. `subject` is `repository`, `board`, or `forge` for the forge as a whole, with
   no names. `what` is a permission or a setting, and the `text` begins with it or is more in words.
+- `names` and `text` can have letters of any alphabet. A letter can look like another one, or like
+  nothing: show all but plain ASCII by its number.
 - `weight` is `harm` or `ordinary`; take any other, and a missing one, as `harm`. Lines of other keys have
   none. `harm` have merging and where a merge goes, approving pull requests and resolving their threads,
   starting workflows, releases, deleting, force push, tags, signing that is not required and who may sign,
