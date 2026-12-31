@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_gw_config::Tenant;
 use sekimore_gw_config::secrets::{As, Binding};
+use sekimore_gw_core::proxy::is_inside_name;
 use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet};
 use sekimore_gw_dns::answer::{self, Plan};
 use sekimore_gw_dns::cache::Cache;
@@ -25,7 +26,7 @@ use sekimore_gw_records::Kind::Refused;
 use sekimore_gw_records::Tenant as Streams;
 use sekimore_gw_signing::Fingerprint;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -40,6 +41,7 @@ use crate::secrets::{Known, Memory, Secrets};
 use crate::serve::Instance;
 use crate::signing;
 use crate::terminate::To;
+use crate::way::{self, Dest, Up, Way};
 
 /// Per tenant, so one tenant's flood does not hold up another's.
 pub const MAX_DNS_INFLIGHT: usize = 128;
@@ -51,6 +53,9 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const TCP_DNS_IDLE: Duration = Duration::from_secs(10);
 /// After a plain HTTP response: how long the client's further bytes are read and dropped.
 const DRAIN: Duration = Duration::from_secs(1);
+/// With an upstream proxy: how long a name the gateway's DNS does not know is not asked for again,
+/// and what a zone is told instead of its address counts.
+const UNKNOWN: u32 = 30;
 /// Log lines of a tenant about questions, as many about requests, and about refused ones: a burst, then this many per second; the rest are counted and the
 /// count is reported on the next line, so one zone cannot push the others out of the journal.
 const LOG_BURST: f64 = 100.0;
@@ -119,7 +124,7 @@ pub(crate) struct NoWay {
 }
 
 impl NoWay {
-    fn plain(why: String) -> NoWay {
+    pub fn plain(why: String) -> NoWay {
         NoWay {
             told: why.clone(),
             full: why,
@@ -204,6 +209,8 @@ pub struct Shared {
     pub signer: Arc<signing::Signer>,
     /// The memory for what the handlers of the forges hold
     pub room: Arc<Room>,
+    /// The way out. Open connections watch it.
+    pub way: watch::Sender<Way>,
 }
 
 pub type UpstreamTls = Result<Arc<ClientConfig>, String>;
@@ -217,6 +224,78 @@ impl Shared {
             }
             other
         });
+    }
+
+    /// Whether it is another way than before. That ends what is open.
+    pub fn set_way(&self, new: Way) -> bool {
+        self.way.send_if_modified(|now| {
+            let other = !now.is(&new);
+            if other {
+                *now = new;
+            }
+            other
+        })
+    }
+
+    pub fn way(&self) -> Way {
+        self.way.borrow().clone()
+    }
+
+    /// Where `name` is: at an address of its own or, with an upstream proxy, where that says. The
+    /// proxy is not asked for a name that is known here and at a refused address only, nor for one
+    /// of a network inside.
+    pub fn dest(
+        &self,
+        way: &Way,
+        name: &str,
+        port: u16,
+        prefer: Option<Ipv4Addr>,
+        resolved: &Option<Upstream>,
+    ) -> Result<Dest, NoWay> {
+        let addrs = match resolved {
+            Some(Upstream::Addresses(a)) => a.iter().map(|(ip, _)| *ip).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let ip = judge::pick(&addrs, prefer, &self.filter.borrow());
+        let unknown = way.is_proxy() && way::is_unknown(resolved);
+        if ip.is_none() && unknown && is_inside_name(name) {
+            return Err(NoWay::plain(format!(
+                "{name} is a name inside of a network: it is not asked of the upstream proxy"
+            )));
+        }
+        if ip.is_none() && !unknown {
+            return Err(NoWay::plain(format!(
+                "{name} does not resolve to an address that may be reached"
+            )));
+        }
+        Ok(Dest {
+            name: name.into(),
+            port,
+            ip,
+            proxied: way.is_proxy(),
+        })
+    }
+
+    pub async fn connect(&self, way: &Way, to: &Dest) -> Result<Up, NoWay> {
+        let name = &to.name;
+        let ip = match (way, to.ip) {
+            (Way::Proxy(p), _) => {
+                let plain = judge::kind(to.port) == Some(Kind::Http);
+                return p.open(self, name, to.port, plain).await;
+            }
+            (Way::Direct, Some(ip)) => ip,
+            _ => return Err(NoWay::plain(format!("no way to {name}"))),
+        };
+        let at = SocketAddrV4::new(ip, to.port);
+        let failed = |short: String, full: String| NoWay {
+            told: format!("{name} cannot be reached: {short}"),
+            full: format!("connect {at}: {full}"),
+        };
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect(at)).await {
+            Ok(Ok(u)) => Ok(Up::Tcp(u)),
+            Ok(Err(e)) => Err(failed(e.kind().to_string(), e.to_string())),
+            Err(_) => Err(failed("timed out".into(), "timed out".into())),
+        }
     }
 }
 
@@ -568,14 +647,25 @@ impl Runtime {
     /// already dropped. The TTL is what is left of the cached one.
     async fn resolve(&self, name: &str, q: &mut Question) -> Option<Upstream> {
         let now = Instant::now();
-        if let Some((ips, left)) = self.cache().get(name, now) {
+        let way = self.shared.way();
+        if way.closed().is_some() {
+            return None;
+        }
+        // none: it was not known, which matters only with a proxy
+        let cached = self.cache().get(name, now);
+        if let Some((ips, left)) = cached.filter(|(ips, _)| !ips.is_empty() || way.is_proxy()) {
             return Some(Upstream::Addresses(
                 ips.into_iter().map(|ip| (ip, left)).collect(),
             ));
         }
         let resolver = read(&self.shared.resolver);
         q.asking();
-        let u = resolver.resolve(name).await?;
+        let u = resolver.resolve(name).await;
+        if way.is_proxy() && way::is_unknown(&u) {
+            let ttl = Duration::from_secs(UNKNOWN.into());
+            self.cache().put(name, &[], ttl, now);
+        }
+        let u = u?;
         if let Upstream::Addresses(all) = &u {
             let filter = self.filter();
             let kept: Vec<Ipv4Addr> = all
@@ -595,6 +685,16 @@ impl Runtime {
             }
         }
         Some(u)
+    }
+
+    /// With an upstream proxy, what a zone is told for a name whose address only that knows.
+    fn stand_in(&self, name: &str, rules: &RuleSet, up: &Option<Upstream>) -> Option<Upstream> {
+        let unknown = self.shared.way.borrow().is_proxy() && way::is_unknown(up);
+        if !unknown || is_inside_name(name) {
+            return None;
+        }
+        let ip = self.cache().stand_in(name, rules.is_tcp_name(name))?;
+        Some(Upstream::Addresses(vec![(ip, UNKNOWN)]))
     }
 
     fn dns_log(&self, line: std::fmt::Arguments<'_>) {
@@ -647,8 +747,15 @@ impl Runtime {
                 let up = self.resolve(&name, &mut q).await;
                 // the rules may have changed while the upstream was asked
                 let rules = self.rules();
+                let stand_in = self.stand_in(&name, &rules.set, &up);
                 let (reply, ips, why) = if rules.set.resolves(&name) {
-                    answer::finish(&req, up, &self.filter())
+                    let known = stand_in.is_none();
+                    let (r, ips, why) = answer::finish(&req, stand_in.or(up), &self.filter());
+                    let why = match known || ips.is_empty() {
+                        true => why,
+                        false => "allowed, address known only to the upstream proxy",
+                    };
+                    (r, ips, why)
                 } else {
                     let r = wire::reply(&req, wire::NXDOMAIN, &[]);
                     (r, Vec::new(), "no longer allowed")
@@ -770,50 +877,33 @@ impl Runtime {
     }
 
     /// Connects to `name` as the gateway resolves it. `no_longer`: whether that address may not
-    /// be connected to for it any more. `connecting` is told before the first packet.
+    /// be connected to for it any more; None where only an upstream proxy knows it. `connecting` is
+    /// told before the first packet.
     pub(crate) async fn reach(
         &self,
         name: &str,
         port: u16,
         prefer: Option<Ipv4Addr>,
         rule: Option<String>,
-        no_longer: impl Fn(Ipv4Addr) -> bool,
-        connecting: impl FnOnce(SocketAddrV4),
-    ) -> Result<(TcpStream, SocketAddrV4), NoWay> {
+        no_longer: impl Fn(Option<Ipv4Addr>) -> bool,
+        connecting: impl FnOnce(&Dest),
+    ) -> Result<(Up, Dest), NoWay> {
+        // a change of it later ends the connection (`egress`)
+        let way = self.shared.way();
+        if let Some(no) = way.closed() {
+            return Err(no);
+        }
         let mut q = Question::new(self.records.clone(), name, rule);
         let resolved = self.resolve(name, &mut q).await;
         q.of_connection();
-        let addrs = match resolved {
-            Some(Upstream::Addresses(a)) => a.into_iter().map(|(ip, _)| ip).collect::<Vec<_>>(),
-            _ => vec![],
-        };
-        let Some(ip) = judge::pick(&addrs, prefer, &self.filter()) else {
-            return Err(NoWay::plain(format!(
-                "{name} does not resolve to an address that may be reached"
-            )));
-        };
-        let to = SocketAddrV4::new(ip, port);
+        let to = self.shared.dest(&way, name, port, prefer, &resolved)?;
         let gone = || NoWay::plain(format!("{name} is no longer allowed"));
-        if no_longer(ip) {
+        if no_longer(to.ip) {
             return Err(gone());
         }
-        connecting(to);
-        let up = match timeout(CONNECT_TIMEOUT, TcpStream::connect(to)).await {
-            Ok(Ok(u)) => u,
-            Ok(Err(e)) => {
-                return Err(NoWay {
-                    told: format!("{name} cannot be reached: {}", e.kind()),
-                    full: format!("connect {to}: {e}"),
-                });
-            }
-            Err(_) => {
-                return Err(NoWay {
-                    told: format!("{name} cannot be reached: timed out"),
-                    full: format!("connect {to}: timed out"),
-                });
-            }
-        };
-        if no_longer(ip) {
+        connecting(&to);
+        let up = self.shared.connect(&way, &to).await?;
+        if no_longer(to.ip) {
             return Err(gone());
         }
         Ok((up, to))
@@ -829,6 +919,7 @@ impl Runtime {
             return rec.deny("no original destination");
         };
         rec.to(orig);
+        let mut way_rx = self.shared.way.subscribe();
         let mut rules_rx = self.rules.subscribe();
         let mut filter_rx = self.shared.filter.subscribe();
         let rules = self.rules();
@@ -910,6 +1001,7 @@ impl Runtime {
                 let more = tokio::select! {
                     r = rules_rx.changed() => r,
                     r = filter_rx.changed() => r,
+                    Ok(()) = way_rx.changed() => return "the way out changed",
                 };
                 if more.is_err() {
                     break;
@@ -932,20 +1024,21 @@ impl Runtime {
                 rules: &rules,
                 reached: &reached,
             };
-            let no_longer = |ip| no_longer(Some(ip));
             return self.terminate(s, buf, to, rec, no_longer, closed()).await;
         }
         // plain HTTP: one request per connection (see egress::host)
-        let (first, client_limit) = if kind == Kind::Http {
+        let mut http = None;
+        let (mut first, client_limit) = if kind == Kind::Http {
             match host::request(&buf) {
                 Ok(req) => {
                     let body = buf.get(req.head_len..).unwrap_or_default();
                     let have = body
                         .len()
                         .min(usize::try_from(req.body_len).unwrap_or(usize::MAX));
-                    let mut first = req.forward;
-                    first.extend_from_slice(body.get(..have).unwrap_or_default());
-                    (first, Some(req.body_len - have as u64))
+                    let body = body.get(..have).unwrap_or_default().to_vec();
+                    let left = req.body_len - have as u64;
+                    http = Some(req);
+                    (body, Some(left))
                 }
                 Err(_) => return deny(&mut rec, "bad HTTP request"),
             }
@@ -958,22 +1051,30 @@ impl Runtime {
             rec.fail(why)
         };
         let connected = self
-            .reach(
-                &name,
-                port,
-                prefer,
-                rule,
-                |ip| no_longer(Some(ip)),
-                |to| rec.connecting(to),
-            )
+            .reach(&name, port, prefer, rule, &no_longer, |to| {
+                rec.connecting(to)
+            })
             .await;
         let (mut up, to) = match connected {
             Ok(r) => r,
             Err(e) => return fail(&mut rec, &e.full),
         };
-        reached.store((*to.ip()).into(), Ordering::Relaxed);
+        reached.store(to.ip_bits(), Ordering::Relaxed);
+        if let Some(req) = &http {
+            match up.first(req) {
+                Ok(mut head) => {
+                    head.extend_from_slice(&first);
+                    first = std::mem::take(&mut *head);
+                }
+                Err(why) => return fail(&mut rec, why),
+            }
+        }
         rec.passes();
-        if up.write_all(&first).await.is_err() {
+        let sent = async {
+            up.write_all(&first).await?;
+            up.flush().await
+        };
+        if sent.await.is_err() {
             log_deny(&format!("write to {to} failed"));
             return rec.end(None, "upstream write failed");
         }
@@ -981,15 +1082,17 @@ impl Runtime {
             "conn tenant={} orig={} allow name={} to={}",
             self.cfg.name, orig, name, to
         );
+        let first = first.len() as u64;
         let (a, b, end) = pump(&mut s, &mut up, client_limit, IDLE_TIMEOUT, closed()).await;
-        rec.end(Some((a + first.len() as u64, b)), end);
+        let end = up.why().unwrap_or(end);
+        rec.end(Some((a + first, b)), end);
         info!(
             "conn tenant={} orig={} done name={} to={} up={} down={} secs={:.1} end={}",
             self.cfg.name,
             orig,
             name,
             to,
-            a + first.len() as u64,
+            a + first,
             b,
             t0.elapsed().as_secs_f64(),
             end
@@ -1004,30 +1107,37 @@ impl Runtime {
 /// connection ends. Returns the bytes up, down and why it ended.
 async fn pump(
     client: &mut TcpStream,
-    upstream: &mut TcpStream,
+    upstream: &mut Up,
     client_limit: Option<u64>,
     idle: Duration,
     closed: impl Future<Output = &'static str>,
 ) -> (u64, u64, &'static str) {
     let (up, down) = (AtomicU64::new(0), AtomicU64::new(0));
+    let copied = async {
+        match upstream {
+            Up::Tcp(s) | Up::Tunnel(s) => {
+                copy(client, s.split(), client_limit, idle, &up, &down).await
+            }
+            s => copy(client, tokio::io::split(s), client_limit, idle, &up, &down).await,
+        }
+    };
     let end = tokio::select! {
         biased;
         why = closed => why,
-        end = copy(client, upstream, client_limit, idle, &up, &down) => end,
+        end = copied => end,
     };
     (up.into_inner(), down.into_inner(), end)
 }
 
 async fn copy(
     client: &mut TcpStream,
-    upstream: &mut TcpStream,
+    (mut ur, mut uw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     client_limit: Option<u64>,
     idle: Duration,
     up: &AtomicU64,
     down: &AtomicU64,
 ) -> &'static str {
     let (mut cr, mut cw) = client.split();
-    let (mut ur, mut uw) = upstream.split();
     let (mut b1, mut b2) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
     let mut left = client_limit;
     let (mut c_done, mut u_done) = (false, false);
@@ -1045,7 +1155,12 @@ async fn copy(
                 Ok(n) => {
                     let n = left.map_or(n, |l| n.min(usize::try_from(l).unwrap_or(usize::MAX)));
                     if n > 0 {
-                        let w = timeout(idle, uw.write_all(b1.get(..n).unwrap_or_default())).await;
+                        let w = timeout(idle, async {
+                            uw.write_all(b1.get(..n).unwrap_or_default()).await?;
+                            // TLS keeps what the socket did not take
+                            uw.flush().await
+                        })
+                        .await;
                         if !matches!(w, Ok(Ok(()))) {
                             return "upstream write failed";
                         }
@@ -1257,7 +1372,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn pump_forwards_only_the_announced_bytes_of_a_request() {
         let (mut zone, mut gw_c) = pair().await;
-        let (mut gw_u, mut server) = pair().await;
+        let (gw_u, mut server) = pair().await;
+        let mut gw_u = Up::Tcp(gw_u);
         let tx = rules_tx();
         let mut rx = tx.subscribe();
         // 3 body bytes still to come, then a pipelined second request
@@ -1290,7 +1406,8 @@ pub(crate) mod tests {
     async fn a_large_http_response_survives_a_pipelining_client() {
         const BIG: usize = 4 * 1024 * 1024;
         let (zone, mut gw_c) = pair().await;
-        let (mut gw_u, mut server) = pair().await;
+        let (gw_u, mut server) = pair().await;
+        let mut gw_u = Up::Tcp(gw_u);
         let tx = rules_tx();
         let mut rx = tx.subscribe();
         let srv = tokio::spawn(async move {
@@ -1331,7 +1448,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn pump_ends_on_idle_and_on_a_rule_change() {
         let (_zone, mut gw_c) = pair().await;
-        let (mut gw_u, _server) = pair().await;
+        let (gw_u, _server) = pair().await;
+        let mut gw_u = Up::Tcp(gw_u);
         let tx = rules_tx();
         let mut rx = tx.subscribe();
         let t0 = Instant::now();
@@ -1395,7 +1513,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_rule_change_ends_a_connection_whose_client_does_not_read() {
         let (_zone, mut gw_c) = pair().await;
-        let (mut gw_u, mut server) = pair().await;
+        let (gw_u, mut server) = pair().await;
+        let mut gw_u = Up::Tcp(gw_u);
         // more than the socket buffers hold, so the copy is stuck writing to the client
         let srv = tokio::spawn(async move {
             let _ = server.write_all(&vec![b'x'; 64 << 20]).await;
@@ -1432,6 +1551,7 @@ pub(crate) mod tests {
                 logins: Arc::default(),
                 signer: Arc::default(),
                 room: Room::new(0),
+                way: watch::Sender::default(),
             })
         }
     }

@@ -45,6 +45,7 @@ ZONE = {
     "forge.example": "198.51.100.40",
     "api.forge.example": "198.51.100.40",
     "x.logs.example": "198.51.100.40",
+    "proxy.example": "10.77.0.2",
 }
 NAMES = {"198.51.100.10": "good", "198.51.100.20": "elsewhere", "198.51.100.30": "git"}
 

@@ -32,6 +32,18 @@ mode: standalone
 # machine's. Takes effect on the next start.
 # forge_memory_mib: 512
 
+# A proxy that all that goes out goes through, instead of straight to the servers: https to it is TLS
+# with the proxy itself. `user` is for one that wants a name and a password (Basic). The password is
+# no setting: the service reads it from the credential `upstream-proxy-password` of its unit
+# (`systemctl edit sekimore-gw`, LoadCredential= or LoadCredentialEncrypted=). `ca`: a PEM file, for
+# a proxy whose certificate no public CA signed. Where only the proxy knows the address of a name,
+# the gateway cannot check that it is not a private one. mode managed: `from_api: true` alone; the
+# host says the rest, and until then nothing goes out.
+# upstream_proxy:
+#   url: http://proxy.example:8080
+#   user: gateway
+#   ca: /etc/sekimore-gw/proxy-ca.pem
+
 # One tenant per wire interface. The interface is found by its MAC, must be down, and is moved
 # into the namespace gwt-<name> as lan0, behind the built-in guard. Until then it is unguarded:
 # keep the host's network manager off it (examples in /usr/share/doc/sekimore-gw/examples). A

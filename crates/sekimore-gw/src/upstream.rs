@@ -263,9 +263,9 @@ impl Own {
             self.port,
             None,
             Some(rule.clone()),
-            |ip| !sent.under.still(Some(ip)),
+            |ip| !sent.under.still(ip),
             |to| {
-                sent.ip.store((*to.ip()).into(), Ordering::Relaxed);
+                sent.ip.store(to.ip_bits(), Ordering::Relaxed);
                 sent.rec.connecting(to, &rule);
             },
         );
@@ -622,6 +622,7 @@ mod tests {
         .unwrap();
         let shared = tenant::Shared {
             room: sekimore_gw_forge_http::Room::new(0),
+            way: watch::Sender::default(),
             resolver: RwLock::new(Arc::new(Resolver::new(vec![]))),
             // only here: the forge of the test is at a loopback address
             filter: watch::Sender::new(Arc::new(AddressFilter::new(&[]))),

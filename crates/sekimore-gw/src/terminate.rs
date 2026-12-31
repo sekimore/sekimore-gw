@@ -4,7 +4,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,9 +35,10 @@ use crate::log::info;
 use crate::record::{Conn, Requests};
 use crate::secrets::Known;
 use crate::tenant::{
-    CONNECT_TIMEOUT, IDLE_TIMEOUT, PEEK_TIMEOUT, Runtime, TenantRules, UpstreamTls, read,
+    CONNECT_TIMEOUT, IDLE_TIMEOUT, NoWay, PEEK_TIMEOUT, Runtime, TenantRules, UpstreamTls, read,
 };
 use crate::upstream::{Answered, Own};
+use crate::way::{Dest, Up};
 
 /// From one request to the end of the head of the next: `git push` packs in between.
 const NEXT_REQUEST: Duration = Duration::from_secs(120);
@@ -95,7 +96,11 @@ enum Stop {
     /// Permitted, but the secret it needs is not there. Nothing was sent.
     NoSecret(String, By),
     /// Permitted, and nothing came of it
-    Failed(String),
+    Failed(NoWay),
+}
+
+fn failed(why: String) -> Stop {
+    Stop::Failed(NoWay::plain(why))
 }
 
 impl Runtime {
@@ -107,7 +112,7 @@ impl Runtime {
         first: Vec<u8>,
         to: To<'_>,
         mut rec: Conn,
-        no_longer: impl Fn(Ipv4Addr) -> bool,
+        no_longer: impl Fn(Option<Ipv4Addr>) -> bool,
         closed: impl Future<Output = &'static str>,
     ) {
         let name = to.name;
@@ -179,7 +184,7 @@ impl Drop for OnEnd {
     }
 }
 
-impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
+impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
     async fn answer(&self, r: Request<Incoming>) -> Result<Response<Body>, Infallible> {
         let shared = Arc::new(Shared::default());
         let stop = match self.send(r, &shared).await {
@@ -210,10 +215,10 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                 };
                 Refusal::forbidden(format!("{why}. Nothing was sent{end}"))
             }
-            Stop::Failed(why) => {
-                self.log(false, &format!("fail reason={why:?}"));
-                self.rec.fail(&why);
-                Refusal::new(StatusCode::BAD_GATEWAY, why)
+            Stop::Failed(NoWay { told, full }) => {
+                self.log(false, &format!("fail reason={full:?}"));
+                self.rec.fail(&full);
+                Refusal::new(StatusCode::BAD_GATEWAY, told)
             }
         };
         if let Some(mut rest) = shared.unread() {
@@ -297,14 +302,14 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                 }));
             }
         };
-        let mut request = upstream_request(name, request, shared).map_err(Stop::Failed)?;
+        let mut request = upstream_request(name, request, shared).map_err(failed)?;
         let rules = self.rt.rules();
         // a secret only for what the handler these rules have for the name let through, and that of a
         // forge by the same rules of the forge
         if rules.handler(name) != Some(self.to.handler)
             || rules.forge(name) != self.to.rules.forge(name)
         {
-            return Err(Stop::Failed(format!("{name} is no longer allowed")));
+            return Err(failed(format!("{name} is no longer allowed")));
         }
         let secret = match rules.secrets.for_host(name) {
             None => None,
@@ -320,13 +325,13 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
         };
         if let Some((b, value)) = &secret {
             let added = value.add(&b.r#as, request.headers_mut());
-            added.map_err(|why| Stop::Failed(format!("secret {}: {why}", b.name)))?;
+            added.map_err(|why| failed(format!("secret {}: {why}", b.name)))?;
         }
         let head = *request.method() == Method::HEAD;
         let mut to = None;
         let sent = async {
-            let connecting = |addr| {
-                to = Some(addr);
+            let connecting = |addr: &Dest| {
+                to = Some(addr.to_string());
                 self.rec.connecting(
                     addr,
                     &operation,
@@ -343,23 +348,23 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                     &self.no_longer,
                     connecting,
                 )
-                .await
-                .map_err(|e| e.full)?;
-            self.to.reached.store((*at.ip()).into(), Ordering::Relaxed);
+                .await?;
+            self.to.reached.store(at.ip_bits(), Ordering::Relaxed);
             let tls = read(&self.rt.shared().upstream_tls);
-            exchange(name, &tls, tcp, request).await
+            let sent = exchange(name, &tls, tcp, request).await;
+            sent.map_err(NoWay::plain)
         };
         let mut response = sent.await.map_err(Stop::Failed)?;
         self.log(
             false,
             &format!(
                 "allow operation={operation} to={} status={}",
-                to.map_or_else(String::new, |t: SocketAddrV4| t.to_string()),
+                to.unwrap_or_default(),
                 response.status().as_u16()
             ),
         );
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            return Err(Stop::Failed(format!("{name} changed the protocol")));
+            return Err(failed(format!("{name} changed the protocol")));
         }
         let secret = match secret {
             None => None,
@@ -368,7 +373,7 @@ impl<F: Fn(Ipv4Addr) -> bool> Session<'_, F> {
                     rules.secrets.rejected(&b.name, &value);
                 }
                 if !is_readable(response.headers()) {
-                    return Err(Stop::Failed(format!(
+                    return Err(failed(format!(
                         "{name} sent a compressed response though asked not to: it cannot be searched for the secret"
                     )));
                 }
@@ -443,22 +448,36 @@ pub(crate) fn upstream_request(
     ))
 }
 
+/// A proxy that opens TLS shows a certificate of its own for every name.
+fn opened(proxied: bool, e: &std::io::Error) -> &'static str {
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::{CertificateError::UnknownIssuer, Error::InvalidCertificate};
+    let inner = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
+    match inner {
+        Some(InvalidCertificate(UnknownIssuer)) if proxied => {
+            ". A proxy on the way that opens TLS itself is not supported"
+        }
+        _ => "",
+    }
+}
+
 /// Sends the request on a connection of its own, which ends when its set is dropped.
 pub(crate) async fn exchange(
     name: &str,
     tls: &UpstreamTls,
-    tcp: TcpStream,
+    up: Up,
     r: Request<Body>,
 ) -> Result<Response<(Incoming, JoinSet<()>)>, String> {
+    let proxied = up.is_proxied();
     let tls = match tls {
         Ok(c) => TlsConnector::from(c.clone()),
         Err(e) => return Err(format!("no server's certificate can be checked: {e}")),
     };
     let server = ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
-    let tls = timeout(CONNECT_TIMEOUT, tls.connect(server, tcp))
+    let tls = timeout(CONNECT_TIMEOUT, tls.connect(server, up))
         .await
         .map_err(|_| format!("TLS with {name}: timed out"))?
-        .map_err(|e| format!("TLS with {name}: {e}"))?;
+        .map_err(|e| format!("TLS with {name}: {e}{}", opened(proxied, &e)))?;
     let (mut sender, conn) = client::conn::http1::Builder::new()
         .max_buf_size(MAX_BUF)
         .handshake(TokioIo::new(tls))
@@ -864,7 +883,7 @@ mod tests {
             .body(Pieces(pieces.into()).boxed_unsync())
             .unwrap();
         let r = upstream_request("api.example", r, &shared).unwrap();
-        let out = exchange("api.example", &upstream_tls, tcp, r).await;
+        let out = exchange("api.example", &upstream_tls, Up::Tcp(tcp), r).await;
         let out = out.map(|r| r.status());
         (server.await.unwrap(), out, shared.refusal())
     }

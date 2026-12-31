@@ -27,9 +27,33 @@ pub struct Cache {
     names: HashMap<String, (Vec<Ipv4Addr>, Instant)>,
     /// address -> names the tenant was given it for, with when that stops counting
     given: HashMap<Ipv4Addr, Vec<(String, Instant)>>,
+    /// The numbers of the stand-ins that belong to one name
+    stand_ins: HashMap<String, u8>,
+}
+
+/// Addresses that are no host's (TEST-NET-1), for names only an upstream proxy knows the address
+/// of. A zone connects to what its DNS says, and the gateway goes by the name.
+fn stand_in(n: u8) -> Ipv4Addr {
+    Ipv4Addr::new(192, 0, 2, n)
 }
 
 impl Cache {
+    /// The address a zone gets for a name whose own is not known. `alone`: no other name gets it,
+    /// as the connection is judged by it. None when there are too many of those.
+    pub fn stand_in(&mut self, name: &str, alone: bool) -> Option<Ipv4Addr> {
+        if !alone {
+            return Some(stand_in(1));
+        }
+        let next = u8::try_from(self.stand_ins.len() + 2).ok()?;
+        let n = match self.stand_ins.get(name) {
+            Some(n) => *n,
+            None if next == u8::MAX => return None,
+            None => next,
+        };
+        self.stand_ins.insert(name.into(), n);
+        Some(stand_in(n))
+    }
+
     /// The cached addresses and the seconds left of their TTL (at least 1).
     pub fn get(&mut self, name: &str, now: Instant) -> Option<(Vec<Ipv4Addr>, u32)> {
         match self.names.get(name) {
@@ -108,6 +132,24 @@ mod tests {
         assert_eq!(c.given_for(ip, t0), ["git.example"]);
         assert!(c.given_for(ip, t0 + Duration::from_secs(11)).is_empty());
         assert!(c.given_for("198.51.100.20".parse().unwrap(), t0).is_empty());
+    }
+
+    #[test]
+    fn stand_ins() {
+        let mut c = Cache::default();
+        assert_eq!(
+            c.stand_in("a.example", false),
+            c.stand_in("b.example", false)
+        );
+        let mut seen = std::collections::HashSet::from([c.stand_in("a.example", false).unwrap()]);
+        for i in 0..253 {
+            assert!(seen.insert(c.stand_in(&format!("n{i}.example"), true).unwrap()));
+        }
+        assert_eq!(c.stand_in("one-more.example", true), None);
+        assert_eq!(
+            c.stand_in("n0.example", true),
+            Some(Ipv4Addr::new(192, 0, 2, 2))
+        );
     }
 
     #[test]

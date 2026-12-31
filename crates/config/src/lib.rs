@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sekimore_gw_approval::Key;
-use sekimore_gw_core::{AllowList, HandlerKind, RuleSet, normalize_host, parse_cidr};
+use sekimore_gw_core::{AllowList, HandlerKind, ProxyUrl, RuleSet, normalize_host, parse_cidr};
 use sekimore_gw_forge::relay::{Relay, RelayDoc};
 use sekimore_gw_signing::Fingerprint;
 use serde::Deserialize;
@@ -109,7 +109,32 @@ pub struct Config {
     /// The most memory that what the forges' handlers hold and work on may take, in MiB; by the
     /// machine's when it is left out
     pub forge_memory_mib: Option<u64>,
+    pub upstream_proxy: UpstreamProxy,
     pub tenants: Vec<Tenant>,
+}
+
+/// Whether what goes out goes through a proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpstreamProxy {
+    #[default]
+    None,
+    /// The host says it through the API (`mode: managed`). Until it has, nothing goes out.
+    FromApi,
+    Is(Proxy),
+}
+
+/// An upstream proxy as the file has it. Its password is no setting: see `packaging/gateway.yml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proxy {
+    pub url: ProxyUrl,
+    pub user: Option<String>,
+    /// Certificates its own is checked with, besides those of the system
+    pub ca: Option<PathBuf>,
+}
+
+/// The name before the `:` of Basic.
+pub fn is_proxy_user(u: &str) -> bool {
+    (1..=256).contains(&u.len()) && !u.contains(|c: char| c == ':' || c.is_control())
 }
 
 /// Where what the tenants did is recorded, and how much of it.
@@ -272,7 +297,22 @@ struct RawConfig {
     #[serde(default)]
     forge_memory_mib: Option<u64>,
     #[serde(default)]
+    upstream_proxy: Option<RawProxy>,
+    #[serde(default)]
     tenants: Vec<RawTenant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProxy {
+    #[serde(default)]
+    from_api: bool,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    ca: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -447,6 +487,10 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     {
         return Err(ConfigError("forge_memory_mib: 256 to 1024".into()));
     }
+    let upstream_proxy = match raw.upstream_proxy {
+        None => UpstreamProxy::None,
+        Some(p) => upstream_proxy(p, mode)?,
+    };
     if raw.tenants.len() > MAX_TENANTS {
         return Err(ConfigError(format!("tenants: more than {MAX_TENANTS}")));
     }
@@ -464,8 +508,46 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         approval_keys,
         deny,
         forge_memory_mib: raw.forge_memory_mib,
+        upstream_proxy,
         tenants,
     })
+}
+
+fn upstream_proxy(p: RawProxy, mode: Mode) -> Result<UpstreamProxy, ConfigError> {
+    let e = |m: String| Err(ConfigError(format!("upstream_proxy{m}")));
+    let Some(url) = p.url else {
+        return match (p.from_api, p.user, p.ca, mode) {
+            (true, None, None, Mode::Managed) => Ok(UpstreamProxy::FromApi),
+            (true, None, None, _) => e(".from_api: only in mode managed".into()),
+            _ => e(": either url, with user and ca if they are needed, or from_api: true".into()),
+        };
+    };
+    if p.from_api {
+        return e(": url or from_api, not both".into());
+    }
+    // the password has no way in there but through the API
+    if mode == Mode::Managed {
+        return e(".url: not in mode managed: the host says it (from_api: true)".into());
+    }
+    let url = match ProxyUrl::parse(&url) {
+        Ok(u) => u,
+        // not the text: people write passwords in it
+        Err(why) => return e(format!(".url: {why}")),
+    };
+    if p.user.as_deref().is_some_and(|u| !is_proxy_user(u)) {
+        return e(".user: 1 to 256 bytes without `:`".into());
+    }
+    if p.ca.as_deref().is_some_and(|c| !c.starts_with('/')) {
+        return e(".ca: must be an absolute path".into());
+    }
+    if p.ca.is_some() && !url.tls {
+        return e(".ca: only for a proxy at https://".into());
+    }
+    Ok(UpstreamProxy::Is(Proxy {
+        url,
+        user: p.user,
+        ca: p.ca.map(PathBuf::from),
+    }))
 }
 
 fn approval_keys(raw: &[String]) -> Result<Vec<Key>, ConfigError> {
@@ -698,6 +780,52 @@ tenants:
 
     fn err(text: &str) -> String {
         parse(text).unwrap_err().0
+    }
+
+    #[test]
+    fn an_upstream_proxy_is_read() {
+        let of = |more: &str| parse(&format!("upstream_proxy: {more}\n{GOOD}"));
+        assert_eq!(parse(GOOD).unwrap().upstream_proxy, UpstreamProxy::None);
+        let c = of("{url: 'https://proxy.example:8443', user: gw, ca: /etc/ca.pem}").unwrap();
+        let UpstreamProxy::Is(p) = c.upstream_proxy else {
+            panic!()
+        };
+        assert_eq!(p.url.to_string(), "https://proxy.example:8443");
+        assert_eq!(
+            (p.user.as_deref(), p.ca),
+            (Some("gw"), Some("/etc/ca.pem".into()))
+        );
+        for (more, why) in [
+            ("{}", "either url"),
+            ("{user: gw}", "either url"),
+            ("{from_api: true}", "only in mode managed"),
+            ("{url: 'http://p.example:80', from_api: true}", "not both"),
+            (
+                "{url: 'http://p.example'}",
+                "upstream_proxy.url: not http://host:port",
+            ),
+            (
+                "{url: 'http://p.example:80', user: 'a:b'}",
+                "upstream_proxy.user",
+            ),
+            ("{url: 'http://p.example:80', password: x}", "password"),
+            (
+                "{url: 'http://p.example:80', ca: /x}",
+                "only for a proxy at https",
+            ),
+            ("{url: 'https://p.example:80', ca: x}", "absolute"),
+        ] {
+            let e = of(more).unwrap_err().0;
+            assert!(e.contains(why), "{more}: {e}");
+        }
+        // a password in the wrong place is not said back
+        let e = of("{url: 'http://gw:hunter2@p.example:80'}").unwrap_err().0;
+        assert!(e.contains("of their own") && !e.contains("hunter2"), "{e}");
+        let managed = |more: &str| parse(&format!("mode: managed\nupstream_proxy: {more}\n"));
+        let c = managed("{from_api: true}").unwrap();
+        assert_eq!(c.upstream_proxy, UpstreamProxy::FromApi);
+        assert!(managed("{url: 'http://p.example:80'}").is_err());
+        assert!(managed("{from_api: true, user: a}").is_err());
     }
 
     #[test]

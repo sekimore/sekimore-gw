@@ -159,10 +159,14 @@ fn without_proxy(head: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Reads the head of what comes back for a `plain` request.
+/// Reads what comes back for a `plain` request until it is known to be the server's.
 #[derive(Default)]
 pub struct Answer {
     head: Vec<u8>,
+    /// What of the credential must not come back
+    secret: Option<Zeroizing<String>>,
+    /// An answer that is an error, whole: it can be a page of the proxy, with what it was sent
+    held: Option<(Said, Vec<u8>)>,
 }
 
 /// What `Answer::read` makes of the next bytes.
@@ -175,11 +179,59 @@ pub enum Read {
     Not(Option<Said>),
 }
 
+/// The part of the value of `Proxy-Authorization` that is looked for: it is written the same
+/// wherever it stands.
+fn core(auth: &str) -> &str {
+    let v = auth.split(' ').next_back().unwrap_or_default();
+    v.trim_end_matches('=')
+}
+
+/// Whether the text has the credential in it.
+pub fn tells(text: &[u8], auth: &str) -> bool {
+    let c = core(auth).as_bytes();
+    !c.is_empty() && text.windows(c.len()).any(|w| w == c)
+}
+
 impl Answer {
+    pub fn new(auth: Option<&str>) -> Answer {
+        Answer {
+            secret: auth.map(|a| Zeroizing::new(a.to_string())),
+            ..Answer::default()
+        }
+    }
+
+    /// Nothing more comes.
+    pub fn end(&mut self) -> Read {
+        match self.held {
+            Some(_) => self.held_back(true),
+            None => Read::Not(None),
+        }
+    }
+
+    /// An error page goes on once it is whole, or as large as no page with the headers of the
+    /// request is; when that is does not depend on what is in it.
+    fn held_back(&mut self, end: bool) -> Read {
+        match self.held.take() {
+            Some((said, all)) if end || all.len() > MAX_HEAD => {
+                match self.secret.as_ref().is_some_and(|s| tells(&all, s)) {
+                    true => Read::Not(Some(said)),
+                    false => Read::Pass(all),
+                }
+            }
+            held => {
+                self.held = held;
+                Read::More
+            }
+        }
+    }
+
     pub fn read(&mut self, more: &[u8]) -> Read {
-        let from = self.head.len();
+        if let Some((_, all)) = &mut self.held {
+            all.extend_from_slice(more);
+            return self.held_back(false);
+        }
+        let mut from = self.head.len();
         self.head.extend_from_slice(more);
-        let mut from = from;
         let mut pass = Vec::new();
         loop {
             let Some(end) = head_end(&self.head, from) else {
@@ -203,6 +255,10 @@ impl Answer {
             }
             pass.extend_from_slice(&without_proxy(head));
             pass.extend_from_slice(rest);
+            if self.secret.is_some() && said.status >= 400 {
+                self.held = Some((said, pass));
+                return self.held_back(false);
+            }
             return Read::Pass(pass);
         }
     }
@@ -300,6 +356,34 @@ mod tests {
             }
             assert_eq!(text(&out), want, "{cut}");
         }
+    }
+
+    #[test]
+    fn an_error_page_does_not_say_the_credential_back() {
+        let auth = "Basic Z3c6cGFzc3dvcmQ=";
+        let page = |b: &str| format!("HTTP/1.1 502 Bad\r\nA: b\r\n\r\n<p>{b}</p>");
+        let run = |text: &str, cut: usize| {
+            let mut a = Answer::new(Some(auth));
+            for p in text.as_bytes().chunks(cut) {
+                assert_eq!(a.read(p), Read::More);
+            }
+            a.end()
+        };
+        for cut in [1, 7, 1000] {
+            let bad = page("Proxy-Authorization: Basic Z3c6cGFzc3dvcmQ&#61;");
+            assert!(matches!(run(&bad, cut), Read::Not(Some(_))));
+            let good = page("Basic Z3c6cGFzc3dvcm");
+            assert_eq!(run(&good, cut), Read::Pass(good.clone().into_bytes()));
+        }
+        // what is no error passes as it comes, and so does the rest of a large one
+        let mut a = Answer::new(Some(auth));
+        assert!(matches!(a.read(b"HTTP/1.1 200 OK\r\n\r\n"), Read::Pass(_)));
+        let large = page(&"x".repeat(MAX_HEAD));
+        assert!(matches!(
+            Answer::new(Some(auth)).read(large.as_bytes()),
+            Read::Pass(_)
+        ));
+        assert_eq!(Answer::default().end(), Read::Not(None));
     }
 
     #[test]

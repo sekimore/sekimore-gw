@@ -2,8 +2,8 @@
 //! stream (`GET /v1/events`, one JSON object per line) and answers each question by its id
 //! (`POST /v1/events/{id}/answer`). A line whose `event` the host does not know is to be skipped.
 //!
-//! There is one kind of question so far, `secret`: the value of a secret the approved rules of a
-//! tenant name. Whatever goes wrong ends as "no answer": nobody listens, the stream ends, the
+//! There are two kinds of questions: `secret`, the value of a secret the approved rules of a
+//! tenant name, and `proxy_password`, that of the upstream proxy (`way`). Whatever goes wrong ends as "no answer": nobody listens, the stream ends, the
 //! answer is late or is for something else.
 
 use std::collections::HashMap;
@@ -44,12 +44,21 @@ pub struct Question {
     pub rejected: bool,
 }
 
+/// The secret `name` of a tenant, or the password for a proxy.
+#[derive(Debug, PartialEq, Eq)]
+enum About {
+    Secret { tenant: String, name: String },
+    Proxy(String),
+}
+
+/// Overwritten when dropped
+type Bare = Zeroizing<Vec<u8>>;
+
 struct Open {
     stream: u64,
-    tenant: String,
-    name: String,
+    about: About,
     /// The value; or that the host gives none, and its hint
-    answer: oneshot::Sender<Result<Secret, Option<String>>>,
+    answer: oneshot::Sender<Result<Bare, Option<String>>>,
 }
 
 #[derive(Default)]
@@ -139,8 +148,12 @@ impl Drop for Listening<'_> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
-    tenant: String,
-    name: String,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    proxy: Option<String>,
     #[serde(default)]
     value_base64: Option<Zeroizing<String>>,
     #[serde(default)]
@@ -159,20 +172,35 @@ impl Events {
         self.lock().listener.is_some()
     }
 
-    /// Asks and waits for the answer.
+    /// Asks for a secret and waits for the answer.
     pub async fn ask(&self, q: &Question) -> Result<Secret, No> {
-        let nobody = "nobody on the host answers for secrets now";
-        let id = random().map_err(|e| format!("no random numbers: {e}"))?;
+        let about = About::Secret {
+            tenant: q.tenant.clone(),
+            name: q.name.clone(),
+        };
         let line = json!({
             "event": "secret",
-            "id": &*id,
             "tenant": q.tenant,
             "instance": q.instance.as_deref(),
             "project": q.project,
             "name": q.name,
             "reason": if q.rejected { "rejected" } else { "needed" },
-            "answer_secs": ANSWER_TIME.as_secs(),
         });
+        let mut v = self.question(about, line).await?;
+        Secret::new(std::mem::take(&mut *v)).map_err(|e| No::from(e.to_string()))
+    }
+
+    /// Asks for the password of `user` at the upstream proxy.
+    pub async fn ask_proxy(&self, proxy: &str, user: &str) -> Result<Bare, No> {
+        let line = json!({"event": "proxy_password", "proxy": proxy, "user": user});
+        self.question(About::Proxy(proxy.into()), line).await
+    }
+
+    async fn question(&self, about: About, mut line: Value) -> Result<Bare, No> {
+        let nobody = "nobody on the host answers for secrets now";
+        let id = random().map_err(|e| format!("no random numbers: {e}"))?;
+        line["id"] = (*id).into();
+        line["answer_secs"] = ANSWER_TIME.as_secs().into();
         let (tx, rx) = oneshot::channel();
         let _asked = {
             let mut g = self.lock();
@@ -184,8 +212,7 @@ impl Events {
             }
             let open = Open {
                 stream: g.streams,
-                tenant: q.tenant.clone(),
-                name: q.name.clone(),
+                about,
                 answer: tx,
             };
             g.open.insert(id.clone(), open);
@@ -221,7 +248,12 @@ impl Events {
         let Ok(a) = serde_json::from_slice::<Answer>(body) else {
             return refuse(400, "not an answer to a question for a secret");
         };
-        if (&a.tenant, &a.name) != (&open.tenant, &open.name) {
+        let about = match (a.tenant, a.name, a.proxy) {
+            (Some(tenant), Some(name), None) => About::Secret { tenant, name },
+            (None, None, Some(proxy)) => About::Proxy(proxy),
+            _ => return refuse(400, "not an answer to a question for a secret"),
+        };
+        if about != open.about {
             return refuse(409, "the answer is for another tenant or name");
         }
         let value = match (a.value_base64, a.missing) {
@@ -230,8 +262,13 @@ impl Events {
                 let Ok(v) = STANDARD.decode(b.as_bytes()) else {
                     return refuse(400, "value_base64: not base64");
                 };
-                match Secret::new(v) {
-                    Ok(v) => Ok(v),
+                let v = Zeroizing::new(v);
+                let checked = match about {
+                    About::Secret { .. } => Secret::check(&v),
+                    About::Proxy(_) => crate::way::check_password(&v),
+                };
+                match checked {
+                    Ok(()) => Ok(v),
                     Err(why) => return refuse(422, why),
                 }
             }

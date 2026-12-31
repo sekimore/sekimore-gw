@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,14 +24,11 @@ use http_body_util::BodyExt;
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Uri};
 use sekimore_gw_core::normalize_host;
-use sekimore_gw_dns::wire::Upstream;
-use sekimore_gw_egress::judge;
 use sekimore_gw_handler::full;
 use sekimore_gw_records::{Kind, Records};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use zeroize::Zeroizing;
@@ -40,7 +36,7 @@ use zeroize::Zeroizing;
 use crate::log::info;
 use crate::manage::Refused;
 use crate::secrets::Secret;
-use crate::tenant::{CONNECT_TIMEOUT, Shared, read};
+use crate::tenant::{Shared, read};
 use crate::terminate::exchange;
 
 pub const PATH: &str = "/v1/logins";
@@ -192,22 +188,17 @@ impl Forge for Shared {
                     h.insert(header::AUTHORIZATION, v);
                 }
             }
-            let addrs: Vec<Ipv4Addr> = match read(&self.resolver).resolve(host).await {
-                Some(Upstream::Addresses(a)) => a.into_iter().map(|(ip, _)| ip).collect(),
-                _ => Vec::new(),
+            let way = self.way();
+            let up = async {
+                way.closed().map_or(Ok(()), Err)?;
+                let resolved = read(&self.resolver).resolve(host).await;
+                let to = self.dest(&way, host, 443, None, &resolved)?;
+                self.connect(&way, &to).await
             };
-            let filter = self.filter.borrow().clone();
-            let Some(ip) = judge::pick(&addrs, None, &filter) else {
-                return Err(format!(
-                    "{host} does not resolve to an address that may be reached"
-                ));
-            };
-            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, 443))).await;
-            let tcp = tcp
-                .map_err(|_| format!("connect {ip}: timed out"))?
-                .map_err(|e| format!("connect {ip}: {e}"))?;
+            // the person who signs in may know why
+            let up = up.await.map_err(|no| no.full)?;
             let tls = read(&self.upstream_tls);
-            let (parts, (mut body, _conn)) = exchange(host, &tls, tcp, r).await?.into_parts();
+            let (parts, (mut body, _conn)) = exchange(host, &tls, up, r).await?.into_parts();
             let mut all = Zeroizing::new(Vec::new());
             while let Some(f) = body.frame().await {
                 let f = f.map_err(|e| format!("{host}: {e}"))?;

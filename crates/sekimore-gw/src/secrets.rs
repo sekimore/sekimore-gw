@@ -49,12 +49,17 @@ impl fmt::Debug for Secret {
 impl Secret {
     pub fn new(v: Vec<u8>) -> Result<Secret, &'static str> {
         let v = Zeroizing::new(v);
+        Secret::check(&v)?;
+        Ok(Secret(v))
+    }
+
+    pub fn check(v: &[u8]) -> Result<(), &'static str> {
         // these are how other bytes are written in URLs, JSON and HTML (see `scan`)
         let ok = |b: &u8| b.is_ascii_graphic() && !matches!(b, b'%' | b'\\' | b'"' | b'&');
         if !(MIN_LEN..=MAX_LEN).contains(&v.len()) || !v.iter().all(ok) {
             return Err("a secret is 12 to 8192 visible ASCII characters without % \\ \" &");
         }
-        Ok(Secret(v))
+        Ok(())
     }
 
     pub fn bytes(&self) -> &[u8] {

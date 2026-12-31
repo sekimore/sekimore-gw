@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use crate::log::{info, warning};
 use crate::manage::Refused;
 use crate::serve::{State, TenantState};
+use crate::way::Dest;
 
 /// Characters of a name or a reason; a DNS name in text has up to 1012 (`\DDD` for each byte).
 const MAX_TEXT: usize = 512;
@@ -199,7 +200,7 @@ pub struct Conn {
     name: Value,
     /// The one that allows it
     rule: String,
-    to: Option<SocketAddrV4>,
+    to: Option<Dest>,
     state: ConnState,
 }
 
@@ -286,8 +287,8 @@ impl Conn {
         if let Some(h) = self.handler {
             m.insert("handler".into(), h.name().into());
         }
-        if let Some(to) = self.to {
-            m.insert("to".into(), to.to_string().into());
+        if let Some(to) = &self.to {
+            put_dest(&mut m, to);
         }
         m
     }
@@ -323,8 +324,8 @@ impl Conn {
     }
 
     /// Before the first packet to the destination.
-    pub fn connecting(&mut self, to: SocketAddrV4) {
-        self.to = Some(to);
+    pub fn connecting(&mut self, to: &Dest) {
+        self.to = Some(to.clone());
         self.streams.first.add(&self.rule, 0, 1, 0, 0);
     }
 
@@ -380,12 +381,12 @@ impl Requests {
     }
 
     /// Permitted. Before the first packet to the destination.
-    pub fn connecting(&self, to: SocketAddrV4, operation: &str, secret: Option<&str>) {
+    pub fn connecting(&self, to: &Dest, operation: &str, secret: Option<&str>) {
         self.streams.first.add(&self.rule, 0, 1, 0, 0);
         self.streams.conn.push(Kind::Done, "request", || {
             let mut m = self.fields.clone();
             m.insert("operation".into(), text(operation).into());
-            m.insert("to".into(), to.to_string().into());
+            put_dest(&mut m, to);
             if let Some(name) = secret {
                 m.insert("secret".into(), name.into());
             }
@@ -439,6 +440,17 @@ impl Requests {
     }
 }
 
+/// Where a connection goes; through an upstream proxy it is a name.
+fn put_dest(m: &mut Map<String, Value>, to: &Dest) {
+    m.insert("to".into(), to.to_string().into());
+    if to.proxied {
+        m.insert("via".into(), "upstream proxy".into());
+        if to.ip.is_none() {
+            m.insert("address".into(), "not checked".into());
+        }
+    }
+}
+
 /// A request of a handler's own. Never its path, a header or a part of a body.
 pub struct Sending {
     streams: Tenant,
@@ -462,12 +474,12 @@ impl Sending {
     }
 
     /// Before the first packet.
-    pub fn connecting(&self, to: SocketAddrV4, rule: &str) {
+    pub fn connecting(&self, to: &Dest, rule: &str) {
         self.left.store(true, Ordering::Relaxed);
         self.streams.first.add(rule, 0, 1, 0, 0);
         self.streams.conn.push(Kind::Done, "send", || {
             let mut m = self.fields.clone();
-            m.insert("to".into(), to.to_string().into());
+            put_dest(&mut m, to);
             m.into()
         });
     }
