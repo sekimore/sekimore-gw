@@ -515,6 +515,9 @@ POST /v1/events/5f…/answer
 - A value is 12 to 8192 visible ASCII characters without `%`, `\`, `"` and `&`. Better take one of 24 or
   more: a zone that has a server repeat its guesses many times can measure when the last 8 characters
   of a value with 12 to 16 are right.
+- An answer the zone does not read stays in buffers, about 0.4 MiB for each connection. Two zones with 500
+  such connections each took the service from 7 to 394 MiB. A few seconds after they end it has 19 MiB,
+  unless memory is locked (below).
 - `POST /v1/secrets/{name}/forget` when the value is another one or is gone: the next request asks again. An
   answer to a question from before it is not used.
 - Values are in memory only, and dropped when other rules are applied and when the tenant stops. The

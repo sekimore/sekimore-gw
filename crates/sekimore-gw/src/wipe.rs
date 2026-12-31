@@ -4,10 +4,41 @@
 //! would take its memory twice, so they are left to the system.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub struct Wiping;
 
 const LARGE: usize = 1 << 20;
+/// At most so often memory is given back to the system.
+const GIVE_BACK: Duration = Duration::from_secs(1);
+
+/// glibc has an area for each thread that allocates, and keeps in each what was freed there: after
+/// some rounds of many connections that is twice of what they ever needed together. To be called
+/// before there are threads.
+pub fn few_arenas() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: sets a number, before anything else uses the allocator from another thread.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+/// Something with large buffers has ended: gives what is free back to the system soon, once for
+/// all that end meanwhile. glibc itself does so only at the end of an area.
+pub fn give_back() {
+    static SOON: AtomicBool = AtomicBool::new(false);
+    if SOON.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(GIVE_BACK).await;
+        SOON.store(false, Ordering::Release);
+        #[cfg(target_env = "gnu")]
+        // SAFETY: may be called at any time from any thread.
+        let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
+    });
+}
 
 /// # Safety
 /// `p` is valid for writes of `n` bytes.

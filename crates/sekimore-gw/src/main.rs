@@ -27,6 +27,7 @@ pub const API_MIN: u32 = 1;
 pub const API_MAX: u32 = 1;
 
 fn main() {
+    wipe::few_arenas();
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::process::exit(cli::main(&args));
 }
