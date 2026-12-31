@@ -28,6 +28,7 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
   them, when their tenant is removed, and after 10 minutes without traffic.
 - For the names in `domain_handlers`, and no others, TLS is terminated and every request is judged
   (below).
+- All that goes out can go through [an upstream proxy](#an-upstream-proxy).
 - Git in a zone can sign commits and tags with a key that stays in an ssh-agent outside of it (below).
 - API on a unix socket (`/run/sekimore-gw/api.sock`, for root and the group
   `sekimore-gw-admin`; with `mode: managed` that group can create, stop and delete tenants).
@@ -133,6 +134,67 @@ secrets:
 ```
 test/accept/github.sh
 ```
+
+## An upstream proxy
+
+For a network that lets nothing out but through its proxy, also one that is there only while a VPN is up.
+In `gateway.yml`, with `mode: standalone`:
+
+```yaml
+upstream_proxy:
+  url: http://proxy.example:8080     # https:// for one that is spoken to over TLS
+  user: gateway                      # if it wants a name and a password (Basic)
+  ca: /etc/sekimore-gw/proxy-ca.pem  # with https://, if no public CA signed its certificate
+```
+
+The password is not in the file. The service reads it from its credential `upstream-proxy-password`:
+
+```
+systemctl edit sekimore-gw
+  [Service]
+  LoadCredential=upstream-proxy-password:/root/proxy-password
+```
+
+With `mode: managed` the file has `upstream_proxy: {from_api: true}`, and the program on the host says the
+rest, which is in memory only:
+
+```
+PUT  /v1/upstream-proxy          {"proxy": {"url": "http://proxy.example:8080", "user": "gateway"}}
+PUT  /v1/upstream-proxy          {"proxy": null}          # there is none
+GET  /v1/upstream-proxy          # which it is, and what is wrong with it
+POST /v1/upstream-proxy/check    # connects to it now
+POST /v1/upstream-proxy/forget   # the password is another one
+```
+
+The password is asked for on the stream of events, like [a secret of the rules](#secrets). It is 1 to 1024
+bytes without control characters:
+
+```
+{"event":"proxy_password","id":"5f…","proxy":"http://proxy.example:8080","user":"gateway","answer_secs":20}
+
+POST /v1/events/5f…/answer
+{"proxy": "http://proxy.example:8080", "value_base64": "…"}      or "missing": true, and "hint"
+```
+
+- **Everything goes through it**: what the zones connect to, what the handlers send, and the sign-in to a
+  forge. When it does not work, nothing goes out another way. The exception is DNS: the gateway goes on
+  asking its own servers. With `from_api: true` nothing goes out before the host has said which it is.
+- **Where only the proxy knows the address of a name, that address is not checked.** Names that the
+  gateway's DNS knows are checked as without a proxy, and refused if they are at a private address. A name
+  that it does not know is left to the proxy, and what that makes of it can be a host in its own network.
+  The records of such connections say `"address": "not checked"`. Addresses instead of names, names
+  without a dot and those under `.local`, `.internal`, `.localhost` and `.home.arpa` that the gateway's DNS
+  does not know are not sent to the proxy. A wildcard in `allow_domains` is the likely way to such a name.
+- The DNS answer for a name that only the proxy knows is an address of 192.0.2.0/24. It is no host's; the
+  gateway goes by the name.
+- TLS and SSH go by `CONNECT`. Many proxies allow that to port 443 only, and then `allow_tcp` does not work.
+- **A zone learns nothing of the proxy**: neither where it is nor what is wrong with it. That is in
+  `sekimore-gw status`, the log and the records. The password and the header with it are in none of them.
+- A password that the proxy refuses is shown to it once, however many connections wait, and not again for
+  15 minutes or until there is another one, as accounts can get locked.
+- Not supported: a proxy that opens TLS itself, one on the gateway's own loopback, one that wants
+  Kerberos or NTLM, PAC files, and TLS to a proxy that can do only the old RSA key exchange. Each but PAC
+  files ends with an error that says so.
 
 ## The bundle for a zone's container
 
@@ -246,6 +308,7 @@ approval key nobody can open anything for a tenant.
 | `DELETE /v1/tenants/{name}` | the same, and delete its namespace; the interface is parked |
 | `GET /v1/events`, `POST /v1/events/{id}/answer`, `POST /v1/secrets/{name}/forget` | [secrets](#secrets) |
 | `POST /v1/logins` | [sign in to a forge](#signing-in-to-a-forge) |
+| `GET`, `PUT /v1/upstream-proxy`, `POST /v1/upstream-proxy/check`, `/forget` | [an upstream proxy](#an-upstream-proxy) |
 
 ```
 PUT /v1/tenants/sandbox

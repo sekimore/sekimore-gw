@@ -638,6 +638,9 @@ fn tls_trouble(e: &io::Error) -> String {
             CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
                 "its certificate is for another name".into()
             }
+            c if format!("{c:?}").contains("CaUsedAsEndEntity") => {
+                "its certificate is that of a CA itself: it needs one that a CA signed".into()
+            }
             c => format!("its certificate: {c:?}"),
         },
         Some(rustls::Error::InvalidMessage(_)) => {

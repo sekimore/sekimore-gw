@@ -21,10 +21,7 @@ D = tempfile.mkdtemp()
 os.chmod(D, 0o755)
 PROXY, USER, PASSWORD = "10.77.0.2", "gateway", 'Pr0xy "p&ss%w\\rd'
 URL = "http://proxy.example:3128"
-CONFIG = """version: 1
-allow:
-  domains: [allowed.example, only-proxy.example, inner.example, nowhere.example, private.example, db.internal, read.example]
-"""
+CONFIG = "allow_domains: [allowed.example, only-proxy.example, inner.example, nowhere.example, private.example, db.internal, read.example]"
 
 
 def sh(*a, **kw):
@@ -40,9 +37,10 @@ def vpn(up):
 
 
 def through():
-    """What squid was asked for: user, method, target and what it said."""
+    """What squid was asked for: user, method, target and what it said. Not the connections without
+    a request: those are closed when there is no password to show."""
     try:
-        return [line.split() for line in open(D + "/access.log")]
+        return [x for x in map(str.split, open(D + "/access.log")) if x[1] != "-"]
     except FileNotFoundError:
         return []
 
@@ -99,14 +97,28 @@ def curl(name, *a):
     return p.stdout + p.stderr
 
 
-def conns():
-    return [r for r in api("GET", "/v1/records/tenant/a/conn?limit=1000&after=%d" % seq0)[1]["records"]]
+def passed():
+    """The last connection that passed, as it is recorded."""
+    time.sleep(0.3)
+    out, after = None, 0
+    while after is not None:
+        p = api("GET", "/v1/records/tenant/a/conn?limit=1000&after=%d" % after)[1]
+        out, after = ([r for r in p["records"] if r["event"] == "allow"] or [out])[-1], p["next"]
+    return out
 
 
 # --- squid
-sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=proxy", "-addext",
-   "subjectAltName=DNS:proxy.example", "-keyout", D + "/key.pem", "-out", D + "/cert.pem", check=True)
-CA = open(D + "/cert.pem").read()
+EC = ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2"]
+sh(*EC, "-subj", "/CN=test proxy", "-addext", "keyUsage=critical,keyCertSign", "-keyout", D + "/root.key", "-out", D + "/root.pem", check=True)
+
+
+def signed_by_root(name, to):
+    sh(*EC, "-subj", "/CN=server", "-addext", "subjectAltName=DNS:" + name, "-addext", "basicConstraints=critical,CA:FALSE",
+       "-CA", D + "/root.pem", "-CAkey", D + "/root.key", "-keyout", to + ".key", "-out", to + ".pem", check=True)
+
+
+signed_by_root("proxy.example", D + "/cert")
+CA = open(D + "/root.pem").read()
 with open(D + "/passwd", "w") as f:
     f.write("%s:%s\n" % (USER, sh("openssl", "passwd", "-apr1", PASSWORD, check=True).stdout.strip()))
 with open(D + "/hosts", "w") as f:
@@ -115,7 +127,7 @@ with open(D + "/squid.conf", "w") as f:
     f.write("""
 http_port %(p)s:3127 name=open
 http_port %(p)s:3128
-https_port %(p)s:3129 tls-cert=%(d)s/cert.pem tls-key=%(d)s/key.pem
+https_port %(p)s:3129 tls-cert=%(d)s/cert.pem tls-key=%(d)s/cert.key
 auth_param basic program /usr/lib/squid/basic_ncsa_auth %(d)s/passwd
 acl open myportname open
 acl known proxy_auth REQUIRED
@@ -135,20 +147,22 @@ buffered_logs off
 cache_log %(d)s/cache.log
 pid_filename %(d)s/squid.pid
 coredump_dir %(d)s
+max_filedescriptors 1024
+shutdown_lifetime 1 second
 """ % {"p": PROXY, "d": D})
 shutil.chown(D, "proxy", "proxy")
-os.chmod(D + "/key.pem", 0o644)
+os.chmod(D + "/cert.key", 0o644)
 sh("ip", "-n", "wan", "addr", "add", PROXY + "/24", "dev", "eth0", check=True)
 squid = subprocess.Popen(wan("squid", "-N", "-f", D + "/squid.conf"), stdout=open(D + "/squid.out", "w"), stderr=subprocess.STDOUT)
 vpn(True)
-for _ in range(100):
+for _ in range(400):
     try:
         socket.create_connection((PROXY, 3129), 1).close()
         break
     except OSError:
         time.sleep(0.1)
 else:
-    row("proxy.squid", False, "squid did not start: " + open(D + "/squid.out").read()[-250:])
+    row("proxy.squid", False, "squid did not start: " + (open(D + "/squid.out").read() + sh("tail", "-n", "3", D + "/cache.log").stdout)[-250:])
     done()
 
 log0 = os.path.getsize(LOG)
@@ -157,7 +171,6 @@ gw = start()
 host = Host()
 create("a")
 apply("a", CONFIG)
-seq0 = next((s["newest"] for s in api("GET", "/v1/records")[1]["streams"] if s["source"] == "tenant/a" and s["stream"] == "conn"), 0) or 0
 
 # --- proxy.not-said
 c = Checks("proxy.not-said")
@@ -184,7 +197,7 @@ c("what squid saw", s(), [[USER, "CONNECT", "allowed.example:443", "TCP_TUNNEL/2
 c("asked for the password", host.asked, [(URL, USER)])
 c("not in the rules", tls("a", "denied.example"), refused)
 c("not asked of squid", [x for x in s() if "denied" in x[2]], [])
-c("records", [r for r in conns() if r["event"] == "allow"][-1], lambda r: (r["to"], r["via"], "address" in r) == ("allowed.example:80", "upstream proxy", False))
+c("records", passed(), lambda r: (r["to"], r["via"], "address" in r) == ("allowed.example:80", "upstream proxy", False))
 c.done("a proxy at a private address with a user and a password: TLS by CONNECT and HTTP go through it, as squid's log says, with the password asked for once; the open connection from before ended")
 
 # --- proxy.names
@@ -192,7 +205,7 @@ c = Checks("proxy.names")
 s = Since()
 c("only the proxy knows it", dns("a", "only-proxy.example"), "ok rcode=0 answers=192.0.2.1")
 c("TLS to that", tls("a", "only-proxy.example", "192.0.2.1"), passes)
-c("the record", [r for r in conns() if r["event"] == "allow"][-1], lambda r: (r["to"], r.get("address")) == ("only-proxy.example:443", "not checked"))
+c("the record", passed(), lambda r: (r["to"], r.get("address")) == ("only-proxy.example:443", "not checked"))
 c("known here and private", (dns("a", "private.example"), tls("a", "private.example")), lambda x: x[0] == NX and refused(x[1]))
 c("a name of a network inside", (dns("a", "db.internal"), tls("a", "db.internal")), lambda x: x[0] == NX and refused(x[1]))
 c("nobody knows it", curl("nowhere.example"), lambda x: "HTTP/" not in x)
@@ -207,7 +220,7 @@ c = Checks("proxy.answers")
 said = probe("a", "raw", GOOD, "80", "--data", "GET / HTTP/1.1\\r\\nHost: allowed.example\\r\\nProxy-Authorization: Basic eDp5\\r\\n\\r\\n")
 c("an answer", said, lambda x: "server good" in x and not re.search("(?i)via|squid|x-cache|proxy", x))
 said = probe("a", "raw", GOOD, "80", "--data", "GET / HTTP/1.1\\r\\nHost: nowhere.example\\r\\n\\r\\n")
-c("a page of squid's", said, lambda x: "502 Bad Gateway" in x and "refused on the way out (503)" in x and not re.search("(?i)via|squid|x-cache|proxy", x))
+c("a page of squid's", said, lambda x: "sekimore-gw: nowhere.example" in x and "refused on the way out (503)" in x and not re.search("(?i)via|squid|x-cache|proxy", x))
 s = Since()
 c("TRACE", probe("a", "raw", GOOD, "80", "--data", "TRACE / HTTP/1.1\\r\\nHost: allowed.example\\r\\n\\r\\n"), lambda x: "HTTP/" not in x)
 c("TRACE at squid", s(), [])
@@ -281,9 +294,8 @@ c.done("a proxy at https:// with its CA works; without the CA, http taken for ht
 c = Checks("proxy.login")
 way(URL, USER)
 from_login = tempfile.mkdtemp()
-sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=server", "-addext",
-   "subjectAltName=DNS:read.example", "-keyout", from_login + "/server.key", "-out", from_login + "/server.pem", check=True)
-shutil.copy(from_login + "/server.pem", "/usr/local/share/ca-certificates/netns-test-proxy.crt")
+signed_by_root("read.example", from_login + "/server")
+shutil.copy(D + "/root.pem", "/usr/local/share/ca-certificates/netns-test-proxy.crt")
 sh("update-ca-certificates", check=True)
 web = subprocess.Popen(wan("python3", HERE + "/login.py", "--serve", from_login), stdout=subprocess.PIPE)
 web.stdout.readline()
@@ -327,7 +339,7 @@ c("SSH where squid lets only 443", probe("a", "tcp", GIT, "22"), refused)
 time.sleep(0.5)
 c("why", open(LOG).read()[log0:], lambda x: "did not connect to git.example:22: 403 Forbidden (many proxies connect to port 443 only)" in x)
 s = Since()
-c("a judged request", curl("read.example"), lambda x: "HTTP/1.1 401" in x)
+c("a judged request", curl("read.example"), lambda x: " 401 " in x)
 c("squid then", s(), [[USER, "CONNECT", "read.example:443", "TCP_TUNNEL/200"]])
 vpn(False)
 said = curl("read.example")

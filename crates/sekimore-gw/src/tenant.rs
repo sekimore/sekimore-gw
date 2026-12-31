@@ -1060,6 +1060,8 @@ impl Runtime {
             Err(e) => return fail(&mut rec, &e.full),
         };
         reached.store(to.ip_bits(), Ordering::Relaxed);
+        // without what the gateway adds for a proxy: the credential has a length
+        let sent_len = first.len() + http.as_ref().map_or(0, |r| r.forward.len());
         if let Some(req) = &http {
             match up.first(req) {
                 Ok(mut head) => {
@@ -1082,7 +1084,7 @@ impl Runtime {
             "conn tenant={} orig={} allow name={} to={}",
             self.cfg.name, orig, name, to
         );
-        let first = first.len() as u64;
+        let first = sent_len as u64;
         let (a, b, end) = pump(&mut s, &mut up, client_limit, IDLE_TIMEOUT, closed()).await;
         let end = up.why().unwrap_or(end);
         rec.end(Some((a + first, b)), end);
