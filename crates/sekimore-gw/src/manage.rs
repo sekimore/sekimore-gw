@@ -382,6 +382,9 @@ pub struct CheckRequest {
     project: String,
     #[serde(default)]
     caller_keys: Vec<String>,
+    /// The lines of `forges` put together, in `changes.forges`
+    #[serde(default)]
+    forges_together: bool,
 }
 
 /// Reads a request the way `apply` would, and says what it would change. Changes nothing.
@@ -410,8 +413,12 @@ fn check_documents(r: &CheckRequest) -> Result<Value, Refused> {
     let (changes, cut, held) = match (&p, &s) {
         (Ok(p), Ok(s)) => {
             let old = old.as_ref().and_then(|o| o.as_ref().ok());
+            let mut changes = request::changes(old, p, s, &r.project).map_err(internal)?;
+            if r.forges_together {
+                changes.put_forges_together();
+            }
             (
-                Some(request::changes(old, p, s, &r.project).map_err(internal)?),
+                Some(changes),
                 Some(request::over_ceiling(p, s).map_err(internal)?),
                 Some(request::held_back(p, s, &r.project).map_err(internal)?),
             )

@@ -15,11 +15,14 @@ pub enum Weight {
 /// Every permission there is. A name outside this table is refused when the rules are read, so a
 /// typing mistake never becomes a rule that silently does nothing.
 ///
-/// Three of them reach further than their names say, which the person who approves has to know:
+/// Some of them reach further than their names say, which the person who approves has to know:
 ///
 /// - `ci:dispatch` starts any workflow that takes a dispatch, on any branch, with any inputs. What
 ///   the workflow does with the repository's secrets, a deployment for one, comes with it.
-/// - `pr:review` approves pull requests in the person's name.
+/// - `pr:review` approves pull requests in the person's name, and `pr:resolve` ends threads that a
+///   repository may want resolved before a merge.
+/// - A push, a label or a comment starts the workflows that listen for it, with what the pushed
+///   code says. Which there are is not in the rules, so it is not in the weights.
 /// - Whoever may write a text the forge reads for closing words (`pr:create`, `pr:merge`, a push)
 ///   can close issues with it, by `Fixes org/other#5` also in other repositories the person may
 ///   write to: the forge does that with the person's rights, and the gateway does not judge texts.
@@ -50,7 +53,7 @@ const ALL: &[(&str, Weight)] = &[
     ("pr:milestone", Ordinary),
     ("pr:read", Ordinary),
     ("pr:request_review", Ordinary),
-    ("pr:resolve", Ordinary),
+    ("pr:resolve", Harm),
     ("pr:review", Harm),
     ("project:add_item", Ordinary),
     ("project:read", Ordinary),

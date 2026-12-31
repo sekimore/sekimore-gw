@@ -432,16 +432,23 @@ POST /v1/requests:check
 - For `forges` there are lines that no entry has: what reaches a host of the forge and is judged by nobody
   (SSH at port 22, names below it by a wildcard), and a zone in which the forge is closed as a whole,
   because one of its two hosts is not allowed there.
-- Each line of `forges` has a field `forge` as well, so that a screen can say once what is equal for several
-  repositories, and first what can do harm:
-  `{"host": "github.com", "repository": "org/app", "board": null, "what": "push", "value": "main", "weight": "harm"}`.
-  `what` is a permission or a setting. The `entry` is `<host> <repository or board> <rest>`, without the
-  second part for the forge as a whole.
-- `weight` is `harm` or `ordinary`; take any other as `harm`. `harm` have merge, approving pull requests,
+- With `"forges_together": true` in the request the lines of `forges` are not in `added` and `removed`, but
+  in `changes.forges`: each text once, with all it is said of. A screen can so say once what is equal for
+  several repositories, and first what can do harm:
+  ```
+  {"names": ["org/app", "org/site"],
+   "lines": [{"host": "github.com", "subject": "repository", "of": [0, 1], "text": "push main",
+              "what": "push", "value": "main", "added": true, "effect": "opens", "weight": "harm"}]}
+  ```
+  `of` are places in `names`. `subject` is `repository`, `board`, or `forge` for the forge as a whole, with
+  no names. `what` is a permission or a setting.
+- `weight` is `harm` or `ordinary`; take any other, and a missing one, as `harm`. Lines of other keys have
+  none. `harm` have merging and where a merge goes, approving pull requests and resolving their threads,
   starting workflows, releases, deleting, force push, tags, signing that is not required and who may sign,
-  the hosts the credential goes to, what nobody judges, and a limit that goes away. A push has it unless
-  it is to a folder of branches (`me/*`) that is not a base of pull requests and not called `release` or
-  the like: which branch is the default one is not in the rules.
+  the hosts the credential goes to, what nobody judges, and a limit that goes away. A push has it unless it is to a
+  folder of branches (`me/*`) that is not a base of pull requests and not called `release` or the like, in a
+  repository where nobody may merge, delete or force push: which branch is the default one is not in the rules.
+- A push, a label or a comment can start workflows of the repository. That is not in the weights.
 - `over_ceiling` and `held_back` are about every entry of the document, changed or not. `whole`:
   nothing of the entry is left; otherwise a part of its wildcard is cut.
 - `held_back` are the entries that do nothing, or less than they say, because of the person's own
