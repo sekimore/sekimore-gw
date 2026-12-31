@@ -556,9 +556,9 @@ for i in range(3):
     back.append(memory()[0])
 most = memory()[1]
 c("the most there was", most, lambda n: n < 512)
-c("hardly more from round to round", max(rounds) - rounds[0], lambda n: n < 128)
 # the kernel takes nothing back of memory that is locked, as it is where there is swap
 swap = len(open("/proc/swaps").readlines()) > 1
+c("hardly more from round to round", max(rounds) - rounds[0], lambda n: n < (256 if swap else 64))
 c("given back", max(back) - before, lambda n: swap or n < 64)
 # more than its connections at once, one after the other
 loops = {}
