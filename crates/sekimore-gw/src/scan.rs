@@ -65,8 +65,31 @@ struct Due {
     hash: u64,
     /// Where the window begins
     window: usize,
-    /// Where the form begins, if its first characters are right
-    from: Option<usize>,
+    starts: Starts,
+}
+
+/// Where a form can begin so that its first characters are right: the lowest bit is for the byte
+/// before the window. It can be more than one place: of `3%33`, with `%33` for a `3`, both are.
+type Starts = u64;
+
+const _: () = assert!(MARGIN * SPREAD <= Starts::BITS as usize);
+
+/// A form that is there
+struct Whole {
+    window: usize,
+    starts: Starts,
+    form: usize,
+    end: usize,
+}
+
+impl Whole {
+    /// From the first place on that is not before `done`
+    fn after(&self, done: usize) -> Option<Found> {
+        let room = u32::try_from(self.window.checked_sub(done)?).unwrap_or(u32::MAX);
+        let all = 1u64.checked_shl(room).map_or(u64::MAX, |b| b - 1);
+        let first = (self.starts & all).checked_ilog2()?;
+        Some((self.window - 1 - first as usize, self.end))
+    }
 }
 
 /// In the order in which they are due: not more than a form has characters. The hashes are of what
@@ -89,10 +112,10 @@ impl Waiting {
         self.0.front().map(|d| d.due)
     }
 
-    /// The first one, if it is due: where its window and the form begin, if the form is there.
-    fn take(&mut self, n: usize, hash: u64) -> Option<(usize, usize)> {
+    /// The first one, if it is due, and if what follows its window is right.
+    fn take(&mut self, n: usize, hash: u64) -> Option<(usize, Starts)> {
         let d = self.0.front_mut().filter(|d| d.due == n)?;
-        let found = (d.hash == hash).then_some(d.window).zip(d.from);
+        let found = (d.hash == hash).then_some((d.window, d.starts));
         d.hash.zeroize();
         self.0.pop_front();
         found
@@ -242,8 +265,7 @@ impl Scan {
 
     /// Every form in `t` that no other one before it reaches into.
     fn find(&self, t: &[u8]) -> Vec<Found> {
-        // the forms that are there: where the window begins, which one it is, and the form
-        let mut whole: Vec<(usize, usize, Found)> = Vec::new();
+        let mut whole: Vec<Whole> = Vec::new();
         // for each form what is to be compared, and when the first of all is
         let mut waiting: [Waiting; MAX_FORMS] = Default::default();
         let mut next = usize::MAX;
@@ -273,15 +295,15 @@ impl Scan {
             let right = n >= self.window && self.windows.contains(&h);
             if right {
                 let window = ring.get(n % self.window).map_or(0, |r| r.1);
-                let from = self.begins(t, window);
+                let starts = self.starts(t, window);
                 let forms = self.forms.iter().zip(&self.windows);
-                for (((f, w), from), waiting) in forms.zip(from).zip(&mut waiting) {
+                for (((f, w), starts), waiting) in forms.zip(starts).zip(&mut waiting) {
                     if *w == h {
                         waiting.push(Due {
                             due: n + f.after.0,
                             hash: all.wrapping_mul(f.power).wrapping_add(f.after.1),
                             window,
-                            from,
+                            starts,
                         });
                         next = next.min(n + f.after.0);
                     }
@@ -290,9 +312,14 @@ impl Scan {
             if n < next {
                 continue;
             }
-            for (i, waiting) in waiting.iter_mut().enumerate() {
-                if let Some((window, from)) = waiting.take(n, all) {
-                    whole.push((window, i, (from, at)));
+            for (form, waiting) in waiting.iter_mut().enumerate() {
+                if let Some((window, starts)) = waiting.take(n, all) {
+                    whole.push(Whole {
+                        window,
+                        starts,
+                        form,
+                        end: at,
+                    });
                 }
             }
             next = waiting
@@ -303,22 +330,22 @@ impl Scan {
         }
         // from the left, and none that begins inside of one before it. Of those with one window the
         // first to begin, and there the longest
-        whole.sort_by_key(|(window, form, found)| (*window, found.0, *form));
+        whole.sort_by_key(|w| (w.window, w.form));
         let mut out: Vec<Found> = Vec::new();
-        for (_, _, found) in whole {
-            if out.last().is_none_or(|before| found.0 >= before.1) {
-                out.push(found);
-            }
+        for same in whole.chunk_by(|a, b| a.window == b.window) {
+            let done = out.last().map_or(0, |f| f.1);
+            let there = same.iter().filter_map(|w| w.after(done));
+            out.extend(there.min_by_key(|f| f.0));
         }
         out
     }
 
-    /// Where each form begins whose window is at `window`, if its first characters are right.
+    /// Where each form can begin whose window is at `window`.
     ///
     /// As much is read whatever the letters are, and for each right window. So the work tells of a
     /// text that has the window only whether it has all.
-    fn begins(&self, t: &[u8], window: usize) -> [Option<usize>; MAX_FORMS] {
-        let mut found = [None; MAX_FORMS];
+    fn starts(&self, t: &[u8], window: usize) -> [Starts; MAX_FORMS] {
+        let mut found = [0; MAX_FORMS];
         // from each byte before the window to it: how many characters, and their hash. The text can
         // be read from any of them, as an escape that was cut off may have taken in the first ones
         let begin = window.saturating_sub(MARGIN * SPREAD);
@@ -346,11 +373,8 @@ impl Scan {
             if blank || !self.margins.get(n).copied().unwrap_or(false) {
                 continue;
             }
-            // the first place
             for (f, found) in self.forms.iter().zip(&mut found) {
-                if f.first == (n, h) {
-                    *found = Some(at);
-                }
+                *found |= Starts::from(f.first == (n, h)) << (window - 1 - at);
             }
         }
         found
@@ -450,6 +474,22 @@ mod tests {
             // and nothing else is
             for less in [&v[1..], &v[..n - 1]] {
                 assert_eq!(cleaned(&k, less).0, less);
+            }
+        }
+    }
+
+    /// The last `3` of the form before, `%33` read as a `3`, and what follows are the first characters
+    /// too. That place is taken, but the form also begins later.
+    #[test]
+    fn a_form_that_could_begin_in_the_one_before_is_found_where_it_does() {
+        for v in ["3f9c1e7a-5b2d-4c80-9a6e-17d0b48f2ec3", "3aB4cD5eF6gH7iJ3"] {
+            let k = scan(v);
+            let hex: String = v.bytes().map(|b| format!("{b:02x}")).collect();
+            for first in [v, &hex] {
+                for between in ["%", "\\x", "\\u00", "%25", ""] {
+                    let (out, _) = cleaned(&k, &format!("{first}{between}{hex}, {first}"));
+                    assert_eq!(out, format!("{MASK}{between}{MASK}, {MASK}"));
+                }
             }
         }
     }
