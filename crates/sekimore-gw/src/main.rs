@@ -3,6 +3,7 @@
 mod api;
 mod bundle;
 mod cli;
+mod credentials;
 mod events;
 mod http;
 mod log;
@@ -13,6 +14,7 @@ mod scan;
 mod secrets;
 mod serve;
 mod signing;
+mod sigv4;
 mod tenant;
 mod terminate;
 mod upstream;

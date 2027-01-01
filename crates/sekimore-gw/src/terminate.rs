@@ -30,10 +30,12 @@ use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::credentials::Denied;
 use crate::events::By;
 use crate::log::info;
 use crate::record::{Conn, Requests};
 use crate::secrets::Known;
+use crate::serve::now_unix;
 use crate::tenant::{
     CONNECT_TIMEOUT, IDLE_TIMEOUT, NoWay, PEEK_TIMEOUT, Runtime, TenantRules, UpstreamTls, read,
 };
@@ -266,6 +268,9 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
             .boxed_unsync()
         });
         checked.map_err(Stop::Refused)?;
+        if let Some(why) = self.rt.credentials.stray(self.to.rules, name, &r) {
+            return Err(Stop::Refused(Refusal::forbidden(why)));
+        }
         let own = Own::new(
             self.rt.clone(),
             self.to.rules,
@@ -308,6 +313,7 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
         // forge by the same rules of the forge
         if rules.handler(name) != Some(self.to.handler)
             || rules.forge(name) != self.to.rules.forge(name)
+            || rules.model(name) != self.to.rules.model(name)
         {
             return Err(failed(format!("{name} is no longer allowed")));
         }
@@ -327,16 +333,34 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
             let added = value.add(&b.r#as, request.headers_mut());
             added.map_err(|why| failed(format!("secret {}: {why}", b.name)))?;
         }
+        let model = match (self.to.handler, rules.model(name)) {
+            (HandlerKind::Model, Some(b)) => {
+                let rt = self.rt.clone();
+                let applied = async move {
+                    let tenant = rt.cfg.name.clone();
+                    rt.credentials.apply(b, &tenant, request, now_unix()).await
+                };
+                let (r, used) = applied.await.map_err(|d| match d {
+                    Denied::Refused(r) => Stop::Refused(r),
+                    Denied::Missing(why) => Stop::NoSecret(why, By::Gateway),
+                    Denied::Failed(why) => failed(format!("credential {}: {why}", b.name)),
+                })?;
+                request = r;
+                used
+            }
+            (HandlerKind::Model, None) => {
+                return Err(failed(format!("{name} has no model credential any more")));
+            }
+            _ => None,
+        };
         let head = *request.method() == Method::HEAD;
         let mut to = None;
         let sent = async {
             let connecting = |addr: &Dest| {
                 to = Some(addr.to_string());
-                self.rec.connecting(
-                    addr,
-                    &operation,
-                    secret.as_ref().map(|(b, _)| b.name.as_str()),
-                );
+                let used = secret.as_ref().map(|(b, _)| b.name.as_str());
+                let used = used.or(model.as_ref().map(|u| u.name.as_str()));
+                self.rec.connecting(addr, &operation, used);
             };
             let (tcp, at) = self
                 .rt
@@ -382,9 +406,30 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
                 Some(value)
             }
         };
+        // a credential of a model provider: its responses are searched, but for streams of events,
+        // which pass as they come: searching holds back the end of each piece until more comes
+        let mut scanned = None;
+        if let Some(u) = model {
+            if u.aws && expired_token(response.headers()) {
+                let what = format!("credential={} expired, says {name}", u.name);
+                self.log(false, &what);
+            }
+            for k in &u.known {
+                k.clean_headers(response.headers_mut());
+            }
+            response.extensions_mut().clear();
+            if !(response.status().is_success() && is_event_stream(response.headers())) {
+                if !is_readable(response.headers()) {
+                    return Err(failed(format!(
+                        "{name} sent a compressed response though asked not to: it cannot be searched for the credential"
+                    )));
+                }
+                scanned = Some(u.known);
+            }
+        }
         end_to_end(response.headers_mut());
         // with a secret it would tell how long one is that the server says back
-        if !head || secret.is_some() {
+        if !head || secret.is_some() || scanned.is_some() {
             response.headers_mut().remove(header::CONTENT_LENGTH);
         }
         Ok(response.map(|(body, conn)| {
@@ -394,12 +439,28 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
                 shared: shared.clone(),
                 rec: self.rec.clone(),
             };
-            match secret {
+            let body = match secret {
                 None => body.boxed_unsync(),
                 Some(value) => Cleaned::new(body.boxed_unsync(), value).boxed_unsync(),
-            }
+            };
+            let all = scanned.into_iter().flatten();
+            all.fold(body, |body, k| Cleaned::new(body, k).boxed_unsync())
         }))
     }
+}
+
+/// What AWS answers to a credential past its expiry.
+/// AWS's event stream or server-sent events.
+fn is_event_stream(h: &HeaderMap) -> bool {
+    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let ct = ct.unwrap_or_default().split(';').next().unwrap_or_default();
+    let ct = ct.trim().to_ascii_lowercase();
+    ct == "application/vnd.amazon.eventstream" || ct == "text/event-stream"
+}
+
+fn expired_token(h: &HeaderMap) -> bool {
+    let t = h.get("x-amzn-errortype").map(HeaderValue::as_bytes);
+    t.is_some_and(|t| t.starts_with(b"ExpiredToken"))
 }
 
 /// Whether the body is what it says, not something that has to be unpacked first.

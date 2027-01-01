@@ -142,7 +142,7 @@ fn memory_of(meminfo: &str, limit: &str) -> u64 {
 /// The handlers without those that the hosts of forges have by themselves.
 fn written(r: &TenantRules) -> BTreeMap<String, HandlerKind> {
     let mut all = r.handlers.clone();
-    all.retain(|_, k| *k != HandlerKind::Forge);
+    all.retain(|_, k| !matches!(k, HandlerKind::Forge | HandlerKind::Model));
     all
 }
 
@@ -321,6 +321,33 @@ pub fn run(config_path: PathBuf) -> i32 {
 }
 
 impl State {
+    /// A service with these and no tenants, for tests of the API.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        config: Config,
+        shared: Arc<Shared>,
+        records: sekimore_gw_records::Records,
+    ) -> Arc<State> {
+        Arc::new(State {
+            config_path: PathBuf::from("/nowhere/gateway.yml"),
+            mode: config.mode,
+            started: Instant::now(),
+            started_unix: now_unix(),
+            tenants: Mutex::new(BTreeMap::new()),
+            last_reload: Mutex::new(None),
+            running: Mutex::new(BTreeMap::new()),
+            stopping: false.into(),
+            guards_known: Mutex::default(),
+            manage: crate::manage::Manage::default(),
+            shared,
+            records,
+            records_config: config.records.clone(),
+            record_places: Arc::new(tokio::sync::Semaphore::new(record::PLACES)),
+            approval_keys: RwLock::new(config.approval_keys.clone().into()),
+            config: Mutex::new(config),
+        })
+    }
+
     pub fn lock_tenants(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, TenantState>> {
         self.tenants.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -501,6 +528,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
                     secrets: Default::default(),
+                    models: Vec::new(),
                     forges: t.forges.clone(),
                     git_signing: t.git_signing,
                     applied: None,
@@ -693,6 +721,7 @@ async fn reload(state: &Arc<State>) {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
                         secrets: Default::default(),
+                        models: Vec::new(),
                         forges: t.forges.clone(),
                         git_signing: t.git_signing,
                         applied: None,

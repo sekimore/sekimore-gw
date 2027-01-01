@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use sekimore_gw_approval::{self as approval, Key, Statement};
+use sekimore_gw_config::models::ModelBinding;
 use sekimore_gw_config::request::{self, Request};
 use sekimore_gw_config::rules::{self, Project, Settings};
 use sekimore_gw_config::secrets::{As, Binding};
@@ -164,7 +165,11 @@ pub(crate) fn random() -> std::io::Result<Arc<str>> {
 }
 
 /// To be called in the tenant's turn: what it finds stays so until the turn ends.
-fn find(state: &State, name: &str, instance: Option<&str>) -> Result<TenantState, Refused> {
+pub(crate) fn find(
+    state: &State,
+    name: &str,
+    instance: Option<&str>,
+) -> Result<TenantState, Refused> {
     let Some(st) = state.lock_tenants().get(name).cloned() else {
         return refuse(404, format!("no tenant {name}"));
     };
@@ -187,7 +192,7 @@ fn body<'a, T: Deserialize<'a>>(b: &'a [u8]) -> Result<T, Refused> {
     serde_json::from_slice(b).or_else(|e| refuse(400, format!("body: {e}")))
 }
 
-fn may_write(state: &State, name: &str) -> Result<(), Refused> {
+pub(crate) fn may_write(state: &State, name: &str) -> Result<(), Refused> {
     if state.is_stopping() {
         return refuse(503, "the service is stopping");
     }
@@ -549,6 +554,7 @@ fn check_signature(
 struct Signed {
     set: RuleSet,
     secrets: Vec<Binding>,
+    models: Vec<ModelBinding>,
     forges: Vec<Arc<Relay>>,
     git_signing: Option<Fingerprint>,
     /// Whether the settings have a section for that project
@@ -571,6 +577,9 @@ fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refu
     let secrets = p
         .secrets(r.trusted)
         .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
+    let models = p
+        .models(r.trusted)
+        .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     let forges = rules::forges_of(&p, &set)
         .or_else(|e| refuse(422, format!("config: {e}; nothing applied")))?;
     let git_signing = rules::git_signing(&p, &s, r.trusted)
@@ -578,6 +587,7 @@ fn read_rules(keys: &[Key], t: &Tenant, r: &RulesRequest) -> Result<Signed, Refu
     Ok(Signed {
         set,
         secrets,
+        models,
         forges,
         git_signing,
         own_section: s.projects.contains_key(&r.project),
@@ -622,6 +632,7 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
     let Signed {
         set,
         secrets,
+        models,
         forges,
         git_signing,
         own_section,
@@ -645,8 +656,10 @@ pub async fn apply(state: &Arc<State>, name: &str, req: &[u8]) -> Result<Outcome
             .iter()
             .filter(|b| b.r#as != As::Forge)
             .map(|b| (b.host.clone(), HandlerKind::ReadOnly))
+            .chain(models.iter().map(|b| (b.host.clone(), HandlerKind::Model)))
             .collect(),
         secrets: Secrets::new(secrets),
+        models,
         forges,
         git_signing,
         applied: Some(applied.clone()),

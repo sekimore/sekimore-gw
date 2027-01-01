@@ -19,6 +19,7 @@
 //!   rules (`git-fetch`), never a path, a query, a header or a part of a body. A refusal also has
 //!   the repository or board that was asked for.
 
+pub mod bedrock;
 mod builtin;
 pub mod target;
 

@@ -35,6 +35,7 @@
 //! ```
 
 pub mod forges;
+pub mod models;
 pub mod request;
 pub mod rules;
 pub mod secrets;

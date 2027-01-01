@@ -10,7 +10,7 @@ pub mod rules;
 
 pub use addr::{AddressFilter, Standing, parse_cidr};
 pub use domain::{AllowList, Pattern, PatternError, normalize_host};
-pub use handler::HandlerKind;
+pub use handler::{HandlerKind, bedrock_region};
 pub use private::PrivateHost;
 pub use proxy::{ProxyHost, ProxyUrl};
 pub use rules::{Layer, RuleSet};

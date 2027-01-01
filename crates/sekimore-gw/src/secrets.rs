@@ -113,6 +113,11 @@ impl Known {
         }
     }
 
+    /// The value itself, to be written into a request.
+    pub fn value(&self) -> &[u8] {
+        self.secret.bytes()
+    }
+
     /// Moves `text` to the result, masked. Until the `end`, as much as the longest form can take
     /// stays, whatever it says: see `scan`.
     pub fn clean(&self, text: &mut Vec<u8>, end: bool) -> Vec<u8> {

@@ -16,6 +16,9 @@
 //! | `GET /v1/events` | a stream of what the gateway asks (`events`): one at a time, the last one opened |
 //! | `POST /v1/events/{id}/answer` | the answer to one |
 //! | `POST /v1/secrets/{name}/forget` | drops the value in memory: the next request asks for it |
+//! | `GET /v1/tenants/{t}/credentials` | the model credentials of its rules: placeholders, expiry, never values |
+//! | `PUT /v1/tenants/{t}/credentials/{name}` | sets or renews the value of one (`credentials`) |
+//! | `DELETE /v1/tenants/{t}/credentials/{name}` | drops it |
 //! | `GET /v1/upstream-proxy` | the way out: straight, or the proxy and what is wrong with it |
 //! | `PUT /v1/upstream-proxy` | which it is, where the configuration leaves it to the API (`way`) |
 //! | `POST /v1/upstream-proxy/forget` | drops its password: the next connection asks for it |
@@ -42,6 +45,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::bundle;
+use crate::credentials;
 use crate::events;
 use crate::http::{self, Request};
 use crate::login;
@@ -200,6 +204,8 @@ fn changes(r: &Request) -> Option<(&'static str, &str)> {
         ("POST", ["v1", "tenants", t, "stop"]) => Some(("stop", t)),
         ("PUT", ["v1", "tenants", t, "rules"]) => Some(("rules", t)),
         ("PUT", ["v1", "upstream-proxy"]) => Some(("upstream proxy", "")),
+        ("PUT", ["v1", "tenants", t, "credentials", _]) => Some(("credential", t)),
+        ("DELETE", ["v1", "tenants", t, "credentials", _]) => Some(("credential cleared", t)),
         _ => None,
     }
 }
@@ -221,6 +227,13 @@ async fn route(state: &Arc<State>, r: &Request) -> Result<(u16, Value), Refused>
         ("GET", ["v1", "tenants"]) => Ok((200, tenants(state).await)),
         ("GET", ["v1", "tenants", t, "ca"]) => Ok((200, ca(state, t)?)),
         ("GET", ["v1", "tenants", t, "bundle"]) => Ok((200, bundle(state, t)?)),
+        ("GET", ["v1", "tenants", t, "credentials"]) => Ok((200, credentials::list(state, t)?)),
+        ("PUT", ["v1", "tenants", t, "credentials", n]) => {
+            Ok((200, credentials::put(state, t, n, &r.body).await?))
+        }
+        ("DELETE", ["v1", "tenants", t, "credentials", n]) => {
+            Ok((200, credentials::clear(state, t, n, &r.body).await?))
+        }
         ("PUT", ["v1", "tenants", t]) => {
             let created = manage::create(state, t, &r.body).await?;
             Ok((if created { 201 } else { 200 }, one(state, t).await))

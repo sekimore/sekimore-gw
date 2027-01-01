@@ -31,6 +31,8 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
+# HMAC and SHA-256 for AWS signatures
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -39,7 +41,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 http-body-util = { workspace = true, features = ["channel"] }
-ring.workspace = true
 serde_yaml_ng.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

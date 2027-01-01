@@ -30,6 +30,8 @@ The 0.2 / 0.3 gateway (a container image) is a separate project with its own his
 - For the names in `domain_handlers`, and no others, TLS is terminated and every request is judged
   (below).
 - All that goes out can go through [an upstream proxy](#an-upstream-proxy).
+- Credentials for model providers (Amazon Bedrock, Anthropic, OpenAI) that the zone never has:
+  it has placeholders, and the gateway puts the real value on the requests (below).
 - Git in a zone can sign commits and tags with a key that stays in an ssh-agent outside of it (below).
 - API on a unix socket (`/run/sekimore-gw/api.sock`, for root and the group
   `sekimore-gw-admin`; with `mode: managed` that group can create, stop and delete tenants).
@@ -343,6 +345,7 @@ approval key nobody can open anything for a tenant.
 | `POST /v1/tenants/{name}/stop` | drop its rules, close its connections, take its interface down |
 | `DELETE /v1/tenants/{name}` | the same, and delete its namespace; the interface is parked |
 | `GET /v1/events`, `POST /v1/events/{id}/answer`, `POST /v1/secrets/{name}/forget` | [secrets](#secrets) |
+| `GET /v1/tenants/{name}/credentials`, `PUT`, `DELETE /v1/tenants/{name}/credentials/{credential}` | [model credentials](#model-credentials) |
 | `POST /v1/logins` | [sign in to a forge](#signing-in-to-a-forge) |
 | `GET`, `PUT /v1/upstream-proxy`, `POST /v1/upstream-proxy/check`, `/forget` | [an upstream proxy](#an-upstream-proxy) |
 
@@ -650,6 +653,84 @@ POST /v1/events/5f…/answer
   `sekimore-gw status` and `GET /v1/status` say so from the start. Memory is overwritten when it
   is freed, that of the buffers of TLS and HTTP as well.
 - Logs and records have the name, never the value.
+
+## Model credentials
+
+With `mode: managed` the agents in a zone can use a model provider with a credential the zone does not
+have. The project's `config.yml` says which, for which hosts and zone:
+
+```yaml
+allow_domains: [bedrock-runtime.us-east-1.amazonaws.com, bedrock.us-east-1.amazonaws.com, api.anthropic.com]
+model_credentials:
+  bedrock:
+    to: [bedrock-runtime.us-east-1.amazonaws.com, bedrock.us-east-1.amazonaws.com]
+    as: aws-sigv4             # AWS credentials: requests are signed again
+    zone: sandbox             # the default; or trusted, or both
+  anthropic:
+    to: [api.anthropic.com]
+    as: header:x-api-key      # or bearer, for Authorization: Bearer
+```
+
+The program on the host gives the value, and gives it again before it expires:
+
+```
+PUT /v1/tenants/sandbox/credentials/bedrock
+{"instance": "5f0c...", "kind": "aws-sigv4", "region": "us-east-1", "expires_unix": 1767225600,
+ "hosts": ["bedrock-runtime.us-east-1.amazonaws.com", "bedrock.us-east-1.amazonaws.com"],
+ "access_key_id": "...", "secret_access_key": "...", "session_token": "..."}
+
+PUT /v1/tenants/sandbox/credentials/anthropic
+{"instance": "5f0c...", "kind": "header", "expires_unix": 1767225600, "hosts": ["api.anthropic.com"],
+ "value": "..."}
+                                  (a bearer: "kind": "bearer", "token": "...")
+
+200, and the same row for each in GET /v1/tenants/sandbox/credentials:
+{"name": "bedrock", "kind": "aws-sigv4", "region": "us-east-1",
+ "hosts": ["bedrock-runtime.us-east-1.amazonaws.com", "bedrock.us-east-1.amazonaws.com"],
+ "state": "set", "expires_unix": 1767225600,
+ "placeholders": {"access_key_id": "ASIA...", "secret_access_key": "sekimore...", "session_token": "sekimore-placeholder-..."}}
+
+DELETE /v1/tenants/sandbox/credentials/bedrock     {"instance": "5f0c..."}
+```
+
+- **Give the zone the placeholders**, as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+  `AWS_SESSION_TOKEN`, or as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and the like. They are there
+  before any value, and stay the same when the value is renewed, until the tenant is created again.
+- **The value is in memory only**, like a [secret](#secrets): for the instance it was given to. A stop, a
+  delete and a restart of the service drop it, and so do rules that no longer have the name or have it
+  with another kind, region, header or set of hosts. Other rules keep it.
+- **The host says which hosts it gives the value for** (`hosts`): all those of the rules in force, no
+  other, or the value is not taken (422). So rules approved later cannot send it elsewhere: the host
+  gives it again for the new hosts, or not.
+  The host takes `hosts` from its own settings, not from the answer of `GET`: copied from there, the
+  check means nothing. No value is in the log, the records, the API's answers or its
+  errors.
+- **Only a request with the placeholder gets the value**, in place of it, at a host in `to`. The header
+  must be exactly the placeholder (`Bearer ` and the placeholder for `bearer`), once. A request without
+  one goes as it is: a person who signed in inside the container is not changed.
+- **A placeholder on its way to another host is refused** (403) and logged, in the headers or the URL:
+  at the hosts whose TLS the gateway terminates, and in plain HTTP. **To any other host it goes
+  unseen**, with TLS that passes as it came. A placeholder is no secret; the value never goes there.
+- **Each value has an expiry**, at most 7 days ahead. After it nothing is sent: the zone gets 403 that
+  says so, the log has one line for it, and `state` is `expired` until the host renews it.
+- **At Amazon Bedrock only model calls pass**: `POST /model/{id}/invoke`, `invoke-with-response-stream`,
+  `converse`, `converse-stream` and `count-tokens`, and `POST /openai/v1/responses`, at
+  `bedrock-runtime`; `GET` and `HEAD` of `/foundation-models` and `/inference-profiles` and one of them at
+  `bedrock`. Everything else of Bedrock is refused, with any kind: a role's credential can do much more
+  there. The path is read the way AWS reads it: split at `/`, then each segment decoded once, so that the
+  id of a model can be an ARN with `%2F` in it.
+- **At Bedrock every request must be signed with the placeholders** (or carry the placeholder bearer):
+  the zone's SDK signs as usual, the gateway checks the shape of the signature (the placeholder access
+  key, the region, the service, the session token) and signs again with the value. Other `x-amz-*`
+  headers of the zone are dropped: AWS would read them as parameters, unsigned. A signature in the
+  query is refused. The hash of the body is the one the SDK sent in `x-amz-content-sha256`, checked as the
+  body passes (a body that does not match never ends, so the request is never whole), or, without it,
+  computed from the whole body, which is held for that: at most 32 MiB, and 64 MiB for a tenant at once.
+- **Responses are searched for the value**, headers and body, but for 2xx streams of events (Bedrock's
+  event stream, server-sent events), which pass as they come: a provider that says the value back in
+  one gives it to the zone.
+- `aws-sigv4` is only for `bedrock-runtime.REGION.amazonaws.com` and `bedrock.REGION.amazonaws.com`, of
+  the one region. A host has a secret or a model credential, not both.
 
 ## Signing in to a forge
 

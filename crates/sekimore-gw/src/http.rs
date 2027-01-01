@@ -1,8 +1,10 @@
 //! The HTTP/1.1 the API speaks: one request per connection, the body by `Content-Length` only.
+//! What is read is wiped when dropped: bodies can carry values of secrets and credentials.
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
+use zeroize::Zeroizing;
 
 pub const MAX_HEAD: usize = 8 * 1024;
 /// Three rule documents at their largest, as base64, with room for the rest.
@@ -15,14 +17,14 @@ pub struct Head {
     pub path: String,
     length: usize,
     /// What came of the body with the head
-    body: Vec<u8>,
+    body: Zeroizing<Vec<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
     pub path: String,
-    pub body: Vec<u8>,
+    pub body: Zeroizing<Vec<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,10 +74,11 @@ fn parse_head(head: &[u8]) -> Result<(String, String, usize), Error> {
 }
 
 pub async fn read_head(s: &mut (impl AsyncRead + Unpin)) -> Result<Head, Error> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
+    // as large as it can get, so that it is never moved and left behind
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_HEAD + 4096));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
     let end = loop {
-        let n = s.read(&mut chunk).await.map_err(|_| Error::Closed)?;
+        let n = s.read(&mut chunk[..]).await.map_err(|_| Error::Closed)?;
         if n == 0 {
             return Err(Error::Closed);
         }
@@ -90,7 +93,7 @@ pub async fn read_head(s: &mut (impl AsyncRead + Unpin)) -> Result<Head, Error> 
         }
     };
     let (method, path, length) = parse_head(buf.get(..end).unwrap_or_default())?;
-    let body = buf.split_off(end + 4);
+    let body = Zeroizing::new(buf.get(end + 4..).unwrap_or_default().to_vec());
     if body.len() > length {
         return Err(Error::Bad(400, "more than one request, or a longer body"));
     }
@@ -104,7 +107,8 @@ pub async fn read_head(s: &mut (impl AsyncRead + Unpin)) -> Result<Head, Error> 
 
 impl Head {
     pub async fn read_body(self, s: &mut (impl AsyncRead + Unpin)) -> Result<Request, Error> {
-        let mut body = self.body;
+        let mut body = Zeroizing::new(Vec::with_capacity(self.length));
+        body.extend_from_slice(&self.body);
         let have = body.len();
         body.resize(self.length, 0);
         s.read_exact(body.get_mut(have..).unwrap_or_default())
@@ -184,7 +188,7 @@ mod tests {
         let q = r(b"PUT /x HTTP/1.1\r\ncontent-length: 3\r\n\r\nabc")
             .await
             .unwrap();
-        assert_eq!(q.body, b"abc");
+        assert_eq!(q.body.as_slice(), b"abc");
         // a body larger than the first read
         let big = "z".repeat(MAX_BODY);
         let m = format!("PUT /x HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n{big}");

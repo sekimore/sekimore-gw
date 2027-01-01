@@ -13,6 +13,9 @@ pub enum HandlerKind {
     /// What the rules permit of git and the API of a forge. The hosts in `forges` have it, always,
     /// and no other name can.
     Forge,
+    /// Requests to a model provider, which a credential in `model_credentials` is for: every
+    /// request, and at Amazon Bedrock model calls only. Only those hosts can have it.
+    Model,
 }
 
 impl HandlerKind {
@@ -28,8 +31,25 @@ impl HandlerKind {
             HandlerKind::ReadOnly => "read-only",
             HandlerKind::Forward => "forward",
             HandlerKind::Forge => "forge",
+            HandlerKind::Model => "model",
         }
     }
+}
+
+/// The region of a host of Amazon Bedrock, and whether it is the one of the model calls
+/// (`bedrock-runtime`) rather than the one of the rest (`bedrock`).
+pub fn bedrock_region(host: &str) -> Option<(&str, bool)> {
+    let (runtime, rest) = match host.strip_prefix("bedrock-runtime.") {
+        Some(rest) => (true, rest),
+        None => (false, host.strip_prefix("bedrock.")?),
+    };
+    let region = rest.strip_suffix(".amazonaws.com")?;
+    let ok = !region.is_empty()
+        && region.len() <= 32
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    ok.then_some((region, runtime))
 }
 
 impl fmt::Display for HandlerKind {

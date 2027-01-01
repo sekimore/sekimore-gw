@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use http::Method;
-use sekimore_gw_core::HandlerKind;
+use http::header::HOST;
+use sekimore_gw_core::{HandlerKind, bedrock_region, normalize_host};
 
 use crate::{Body, Forward, Handler, Judging, Refusal, Request, Upstream, Verdict};
 
@@ -13,6 +14,38 @@ pub fn of(kind: HandlerKind) -> &'static dyn Handler {
         HandlerKind::ReadOnly => &ReadOnly,
         HandlerKind::Forward => &All,
         HandlerKind::Forge => &NoForge,
+        HandlerKind::Model => &Model,
+    }
+}
+
+/// Every request to a model provider; at Amazon Bedrock model calls only (`bedrock`). The
+/// gateway puts the credential on what passes.
+struct Model;
+
+impl Handler for Model {
+    fn judge<'a>(&'a self, request: Request<Body>, _: Arc<dyn Upstream>) -> Judging<'a> {
+        // `target::check` has made sure that it is the name of the connection
+        let host = request.headers().get(HOST).and_then(|h| h.to_str().ok());
+        let host = host.and_then(|h| normalize_host(h.split(':').next().unwrap_or(h)));
+        let v = match host.as_deref().and_then(bedrock_region) {
+            None => Ok("model"),
+            Some((_, runtime)) => {
+                crate::bedrock::operation(runtime, request.method(), request.uri().path())
+            }
+        };
+        let v = match v {
+            Ok(operation) => Verdict::Forward(Forward {
+                operation: operation.into(),
+                request,
+            }),
+            Err(why) => Verdict::Refuse(Refusal::forbidden(why)),
+        };
+        Box::pin(std::future::ready(v))
+    }
+
+    /// The id of a model at Bedrock can be an ARN, with its `/` encoded.
+    fn reads_escaped_slashes(&self) -> bool {
+        true
     }
 }
 

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sekimore_gw_config::Tenant;
+use sekimore_gw_config::models::ModelBinding;
 use sekimore_gw_config::secrets::{As, Binding};
 use sekimore_gw_core::proxy::is_inside_name;
 use sekimore_gw_core::{AddressFilter, HandlerKind, RuleSet, Standing};
@@ -33,6 +34,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout};
 use tokio_rustls::rustls::ClientConfig;
 
+use crate::credentials::Credentials;
 use crate::events::{Events, No, Question as Ask};
 use crate::log::{info, warning};
 use crate::login::Logins;
@@ -76,6 +78,8 @@ pub struct TenantRules {
     pub handlers: BTreeMap<String, HandlerKind>,
     /// The secrets the requests to some of those names get
     pub secrets: Secrets,
+    /// The credentials for model providers the requests to some others get (`credentials`)
+    pub models: Vec<ModelBinding>,
     /// The forges whose hosts are judged by `forges`
     pub forges: Vec<Arc<Relay>>,
     /// The key git in the zone can have its commits signed with (`signing`)
@@ -99,10 +103,20 @@ impl TenantRules {
         }
     }
 
+    /// The credential for a model provider that the requests to `name` get.
+    pub fn model(&self, name: &str) -> Option<&ModelBinding> {
+        self.models.iter().find(|b| b.host == name)
+    }
+
     /// The same for a connection that is allowed; an error where a secret is for the name and
     /// what would have to judge its requests is not there.
     pub(crate) fn judged_by(&self, name: &str) -> Result<Option<HandlerKind>, String> {
         let kind = self.handler(name);
+        if (self.model(name).is_some()) != (kind == Some(HandlerKind::Model)) {
+            return Err(format!(
+                "{name} has a model credential and not the handler for it"
+            ));
+        }
         let bad = match self.secrets.for_host(name) {
             None => false,
             Some(b) => {
@@ -176,6 +190,13 @@ impl InForce {
     fn forge(&self, name: &str) -> Option<&Arc<Relay>> {
         match self {
             InForce::Rules(r) => r.forge(name),
+            _ => None,
+        }
+    }
+
+    fn model(&self, name: &str) -> Option<&ModelBinding> {
+        match self {
+            InForce::Rules(r) => r.model(name),
             _ => None,
         }
     }
@@ -365,6 +386,8 @@ pub struct Runtime {
     conns: AtomicU64,
     /// The guard's counters as recorded last
     guard_seen: tokio::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// The values of the credentials for model providers
+    pub(crate) credentials: Credentials,
 }
 
 pub fn read<T: ?Sized>(l: &RwLock<Arc<T>>) -> Arc<T> {
@@ -483,6 +506,7 @@ impl Runtime {
             ca: OnceLock::new(),
             conns: AtomicU64::new(1),
             guard_seen: Default::default(),
+            credentials: Credentials::default(),
         })
     }
 
@@ -622,6 +646,7 @@ impl Runtime {
             if matches!(now, InForce::Stopped) {
                 return false;
             }
+            self.credentials.keep(&r.models);
             *now = InForce::Rules(Arc::new(r));
             true
         })
@@ -631,6 +656,7 @@ impl Runtime {
     /// closed. `drained` waits for that.
     pub fn stop(&self) {
         self.rules.send_replace(InForce::Stopped);
+        self.credentials.clear();
     }
 
     /// Until every query and connection of a stopped tenant has let go of its sockets, so the
@@ -1066,6 +1092,7 @@ impl Runtime {
                 || (kind != Kind::NamedTcp && now.handler(&name) != handler)
                 || now.secret(&name) != rules.secrets.for_host(&name)
                 || now.forge(&name) != rules.forge(&name)
+                || now.model(&name) != rules.model(&name)
         };
         // looks before it waits, so a change since the last look is not missed
         // `reached`: the address it is connected to; 0 while there is none
@@ -1120,6 +1147,11 @@ impl Runtime {
         } else {
             (std::mem::take(&mut buf), None)
         };
+        if kind == Kind::Http {
+            if let Some(why) = self.credentials.in_plain(&buf) {
+                return deny(&mut rec, &why);
+            }
+        }
         rec.allowed(&name, rule.clone());
         let fail = |rec: &mut Conn, why: &str| {
             log_deny(why);
@@ -1424,6 +1456,7 @@ pub(crate) mod tests {
             applied: None,
             handlers: BTreeMap::new(),
             secrets: Secrets::default(),
+            models: vec![],
             forges: vec![],
             git_signing: None,
         }))
@@ -1647,6 +1680,7 @@ pub(crate) mod tests {
             applied: None,
             handlers: BTreeMap::new(),
             secrets: Secrets::default(),
+            models: vec![],
             forges: vec![],
             git_signing: None,
         };

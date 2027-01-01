@@ -506,6 +506,7 @@ mod tests {
             set,
             handlers: BTreeMap::new(),
             secrets: Secrets::new(p.secrets(false).unwrap()),
+            models: p.models(false).unwrap(),
             git_signing: None,
             applied: None,
         }
