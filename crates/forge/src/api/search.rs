@@ -47,6 +47,17 @@ pub struct Search {
 /// that the rules do not name.
 const PLACES: &[&str] = &["repo", "org", "user", "owner"];
 
+/// What a query is made of: the printable characters of ASCII except the backslash, whose meaning
+/// in a quote is the forge's, and the letters and digits of other scripts. A sign outside ASCII
+/// (a colon or bracket of full width, a joiner, a mark that cannot be seen) is refused: the forge
+/// may read it as what it looks like, and the gateway cannot.
+fn is_plain(c: char) -> bool {
+    match c {
+        ' '..='~' => c != '\\',
+        c => c.is_alphanumeric(),
+    }
+}
+
 /// Whether the text has a qualifier of [`PLACES`], in any way it can be written: after a minus or
 /// a bracket, in capitals, with quotes.
 fn names_a_place(query: &str) -> bool {
@@ -100,9 +111,9 @@ impl Search {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .ok_or_else(|| bad(format!("{NAME} needs query")))?;
-        if query.len() > QUERY_MAX || query.chars().any(char::is_control) {
+        if query.len() > QUERY_MAX || !query.chars().all(is_plain) {
             return Err(bad(format!(
-                "query is a text of one line and at most {QUERY_MAX} bytes"
+                "query is a text of one line and at most {QUERY_MAX} bytes, of letters, digits and the printable signs of ASCII: no backslash, and nothing that only looks like a colon or a bracket or cannot be seen"
             )));
         }
         if names_a_place(query) {

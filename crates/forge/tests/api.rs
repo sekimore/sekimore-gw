@@ -3157,6 +3157,15 @@ fn a_search_has_a_form() {
         json!({"query": "x) OR (y"}),
         json!({"query": "(x"}),
         json!({"query": "\"x"}),
+        // a backslash may keep a quote from closing, and what is not plain cannot be judged
+        json!({"query": "\\\"x) repo:other/thing (\\\""}),
+        json!({"query": "a\\b"}),
+        json!({"query": "repo\u{ff1a}other/thing"}),
+        json!({"query": "x\u{200b}y"}),
+        json!({"query": "x\u{2060}"}),
+        json!({"query": "r\u{200d}epo:other/thing"}),
+        json!({"query": "\u{ff08}x\u{ff09}"}),
+        json!({"query": "x\u{a0}y"}),
         json!({"query": "x", "per_page": 101}),
         json!({"query": "x", "per_page": 0}),
         json!({"query": "x", "page": 0}),
@@ -3218,6 +3227,46 @@ fn searched(total: usize, per: usize) -> impl FnMut(&str, Option<&Value>) -> Can
             (!link.is_empty()).then(|| link.join(", ")),
             json!({"total_count": total, "incomplete_results": false, "items": items}).to_string(),
         )
+    }
+}
+
+/// The brackets put around the text may mean nothing to the forge (its older syntax). What keeps the
+/// search to the rules does not lean on them: no place in the text, and a hit from elsewhere is
+/// dropped, without a count of what is there.
+#[test]
+fn the_scope_does_not_lean_on_the_brackets() {
+    let f = forge("search:read", "");
+    // a forge that reads no group and gives hits of everywhere for any query
+    let r = named(
+        &f,
+        "search.issues",
+        json!({"query": "is:open bug"}),
+        |_, _| {
+            found(
+                vec![hit(1, "org/app", false), hit(2, "secret/private", false)],
+                2,
+            )
+        },
+    );
+    let v = r.json();
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert!(v.get("total_count").is_none());
+    assert!(!v.to_string().contains("secret/private"));
+    // and every way to name a place is refused before it is sent
+    for q in [
+        "repo:secret/private",
+        "Repo:secret/private",
+        "-repo:org/app",
+        "(repo:secret/private)",
+        "org:secret",
+        "user:x",
+        "owner:x",
+    ] {
+        assert_eq!(
+            named(&f, "search.issues", json!({"query": q}), unasked).kind(),
+            "bad_request",
+            "{q}"
+        );
     }
 }
 
