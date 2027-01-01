@@ -54,6 +54,8 @@ const PLACES: &[&str] = &["repo", "org", "user", "owner"];
 fn is_plain(c: char) -> bool {
     match c {
         ' '..='~' => c != '\\',
+        // full-width letters and signs: how the forge reads `ｒｅｐｏ:` is not known here
+        '\u{ff00}'..='\u{ffef}' => false,
         c => c.is_alphanumeric(),
     }
 }
