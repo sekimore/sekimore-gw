@@ -3,6 +3,7 @@
 mod api;
 mod bundle;
 mod cli;
+mod credentials;
 mod events;
 mod http;
 mod log;

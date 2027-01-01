@@ -142,7 +142,7 @@ fn memory_of(meminfo: &str, limit: &str) -> u64 {
 /// The handlers without those that the hosts of forges have by themselves.
 fn written(r: &TenantRules) -> BTreeMap<String, HandlerKind> {
     let mut all = r.handlers.clone();
-    all.retain(|_, k| *k != HandlerKind::Forge);
+    all.retain(|_, k| !matches!(k, HandlerKind::Forge | HandlerKind::Model));
     all
 }
 
@@ -501,6 +501,7 @@ async fn add_all(state: &Arc<State>, ts: Vec<Tenant>) -> Vec<String> {
                     set: t.rule_set(),
                     handlers: t.domain_handlers.clone(),
                     secrets: Default::default(),
+                    models: Vec::new(),
                     forges: t.forges.clone(),
                     git_signing: t.git_signing,
                     applied: None,
@@ -693,6 +694,7 @@ async fn reload(state: &Arc<State>) {
                         set: t.rule_set(),
                         handlers: t.domain_handlers.clone(),
                         secrets: Default::default(),
+                        models: Vec::new(),
                         forges: t.forges.clone(),
                         git_signing: t.git_signing,
                         applied: None,
