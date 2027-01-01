@@ -110,6 +110,8 @@ pub struct ModelBinding {
     pub name: String,
     pub host: String,
     pub kind: Kind,
+    /// All the hosts of the credential in that zone, sorted: a value is given for these
+    pub to: Vec<String>,
 }
 
 impl ModelBinding {
@@ -163,6 +165,9 @@ impl Models {
                     _ => return err("as: write aws-sigv4, bearer or header:NAME".into()),
                 },
             };
+            let mut to = c.to.clone();
+            to.sort();
+            to.dedup();
             for host in &c.to {
                 if normalize_host(host).as_deref() != Some(host) {
                     return err(format!(
@@ -190,6 +195,7 @@ impl Models {
                     name: name.clone(),
                     host: host.clone(),
                     kind: kind.clone(),
+                    to: to.clone(),
                 });
             }
         }

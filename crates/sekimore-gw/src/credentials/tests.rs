@@ -257,14 +257,15 @@ async fn answer(
         let b = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         return streamed("text/event-stream", a.into(), b.into());
     }
-    if path == "/v1/echo" {
+    if path == "/v1/echo" || path == "/v1/echo?ok" {
         let said = seen.header("authorization").or(seen.header("x-api-key"));
         let said = said.unwrap_or_default().to_string();
         let body = format!(
             "{{\"error\":{{\"message\":\"Incorrect API key provided: {said}\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}}}"
         );
+        let status = if path.ends_with("?ok") { 200 } else { 401 };
         return Ok(reply(
-            401,
+            status,
             &[
                 ("content-type", "application/json".into()),
                 ("x-echo", said),
@@ -399,6 +400,7 @@ impl Stage {
         ];
         for (name, mut body) in sets {
             body["instance"] = "i-1".into();
+            body["hosts"] = hosts_of(name);
             body["expires_unix"] = soon.into();
             let row = self.api("PUT", &format!("a/{name}"), body).await.unwrap();
             assert_eq!(row["state"], "set", "{row}");
@@ -458,6 +460,15 @@ impl Stage {
             assert!(!text.contains(v), "{text}");
         }
         text
+    }
+}
+
+/// The hosts the program on the host means each value for.
+fn hosts_of(name: &str) -> Value {
+    match name {
+        "bedrock" => json!([RUNTIME, CONTROL]),
+        "anthropic" => json!(["api.anthropic.com"]),
+        _ => json!(["api.openai.com"]),
     }
 }
 
@@ -527,9 +538,11 @@ async fn bedrock_is_signed_again_with_the_real_credential() {
     let ph = st.placeholders("bedrock").await;
     for with_hash in [false, true] {
         let path = format!("/model/{ARN}/invoke");
-        let r = st
-            .send(RUNTIME, zone_signed(&ph, &path, INVOKE_BODY, with_hash))
-            .await;
+        let mut r = zone_signed(&ph, &path, INVOKE_BODY, with_hash);
+        // not signed by the zone: AWS would read it as a parameter
+        r.headers_mut()
+            .insert("x-amz-client-context", HeaderValue::from_static("e30="));
+        let r = st.send(RUNTIME, r).await;
         let verified = r.headers().get("x-verified").cloned();
         let (status, _) = text(r).await;
         assert_eq!(
@@ -542,6 +555,7 @@ async fn bedrock_is_signed_again_with_the_real_credential() {
         assert_eq!(seen.body, INVOKE_BODY);
         assert_eq!(seen.header("x-amz-security-token"), Some(TOKEN));
         assert_eq!(seen.header(AMZ_SHA256).is_some(), with_hash);
+        assert_eq!(seen.header("x-amz-client-context"), None);
         // framed as the zone framed it
         let len = INVOKE_BODY.len().to_string();
         assert_eq!(seen.header("content-length"), Some(len.as_str()));
@@ -789,32 +803,35 @@ async fn a_header_or_a_bearer_placeholder_is_replaced_at_its_host_only() {
 }
 
 #[tokio::test]
-async fn the_value_does_not_come_back_in_an_error() {
+async fn the_value_does_not_come_back_in_an_answer() {
     let st = stage("echo").await;
     st.set_all().await;
     let openai = st.placeholders("openai").await["token"]
         .as_str()
         .unwrap()
         .to_string();
-    let r = request(Method::POST, "api.openai.com", "/v1/echo")
-        .header("authorization", format!("Bearer {openai}"))
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let r = st.send("api.openai.com", r).await;
-    let echo = r
-        .headers()
-        .get("x-echo")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let (status, body) = text(r).await;
-    assert_eq!(status, 401);
-    assert!(
-        !body.contains(OPENAI) && !echo.contains(OPENAI),
-        "{echo} {body}"
-    );
-    assert!(body.contains("[redacted by the gateway]"), "{body}");
+    // an error, and a successful answer that is not a stream of events
+    for (path, want) in [("/v1/echo", 401), ("/v1/echo?ok", 200)] {
+        let r = request(Method::POST, "api.openai.com", path)
+            .header("authorization", format!("Bearer {openai}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let r = st.send("api.openai.com", r).await;
+        let echo = r
+            .headers()
+            .get("x-echo")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let (status, body) = text(r).await;
+        assert_eq!(status, want);
+        assert!(
+            !body.contains(OPENAI) && !echo.contains(OPENAI),
+            "{echo} {body}"
+        );
+        assert!(body.contains("[redacted by the gateway]"), "{body}");
+    }
 }
 
 #[tokio::test]
@@ -962,7 +979,48 @@ async fn the_api_sets_renews_and_clears_and_shows_no_value() {
             400,
             "secret_access_key: missing",
         ),
+        // the hosts the value is meant for: those of the rules, all and no other
+        (
+            "a/anthropic",
+            json!({"instance": "i-1", "kind": "header", "expires_unix": soon, "value": ANTHROPIC, "hosts": ["api.anthropic.com", "api.openai.com"]}),
+            422,
+            "hosts: the rules in force send anthropic to api.anthropic.com,",
+        ),
+        (
+            "a/anthropic",
+            json!({"instance": "i-1", "kind": "header", "expires_unix": soon, "value": ANTHROPIC, "hosts": ["api.anthropic.com.example"]}),
+            422,
+            "hosts:",
+        ),
+        (
+            "a/bedrock",
+            json!({"instance": "i-1", "kind": "aws-sigv4", "expires_unix": soon, "region": "us-east-1", "access_key_id": AKID, "secret_access_key": SECRET, "hosts": [RUNTIME]}),
+            422,
+            "hosts:",
+        ),
+        (
+            "a/anthropic",
+            json!({"instance": "i-1", "kind": "header", "expires_unix": soon, "value": ANTHROPIC, "hosts": []}),
+            422,
+            "hosts:",
+        ),
+        (
+            "a/anthropic",
+            json!({"instance": "i-1", "kind": "header", "expires_unix": soon, "value": ANTHROPIC, "hosts": null}),
+            400,
+            "body: not as documented",
+        ),
     ] {
+        // the right hosts where the row is not about them; null: none at all
+        let mut body = body;
+        let name = path.split('/').nth(1).unwrap_or_default();
+        match body.get("hosts") {
+            None => body["hosts"] = hosts_of(name),
+            Some(Value::Null) => {
+                body.as_object_mut().unwrap().remove("hosts");
+            }
+            Some(_) => {}
+        }
         let Err(Refused(got, said)) = st.api("PUT", path, body.clone()).await else {
             panic!("{path} {body}: taken");
         };
@@ -985,7 +1043,7 @@ async fn the_api_sets_renews_and_clears_and_shows_no_value() {
     );
     // a session token is not needed
     let body = json!({"instance": "i-1", "kind": "aws-sigv4", "expires_unix": soon, "region": "us-east-1",
-                      "access_key_id": AKID, "secret_access_key": SECRET});
+                      "access_key_id": AKID, "secret_access_key": SECRET, "hosts": [CONTROL, RUNTIME]});
     assert_eq!(
         st.api("PUT", "a/bedrock", body).await.unwrap()["state"],
         "set"
@@ -1054,6 +1112,68 @@ async fn values_go_with_the_tenant_and_with_rules_that_do_not_have_them() {
     assert!(st.rt.credentials.lock().is_empty());
 }
 
+/// Rules approved later must not send a value to a host it was not given for: the key of one
+/// provider to another, or to a host of anyone's.
+#[tokio::test]
+async fn rules_that_send_a_credential_elsewhere_drop_its_value() {
+    let st = stage("moved").await;
+    st.set_all().await;
+    let anthropic = st.placeholders("anthropic").await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let moved = RULES
+        .replace(
+            "anthropic: {to: [api.anthropic.com]",
+            "anthropic: {to: [api.openai.com]",
+        )
+        .replace("  openai: {to: [api.openai.com], as: bearer}\n", "");
+    let added = RULES.replace(
+        "anthropic: {to: [api.anthropic.com]",
+        "anthropic: {to: [api.anthropic.com, other.example]",
+    );
+    for (rules_now, host) in [(&moved, "api.openai.com"), (&added, "other.example")] {
+        assert!(st.rt.set_rules(rules(RULES)));
+        st.set_all().await;
+        let mut r = rules(rules_now);
+        r.handlers.insert(host.into(), HandlerKind::Model);
+        assert!(st.rt.set_rules(r));
+        let all = st.api("GET", "a", json!({})).await.unwrap();
+        let row = all["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "anthropic")
+            .unwrap()
+            .clone();
+        assert_eq!(row["state"], "missing", "{row}");
+        let r = request(Method::POST, host, "/v1/messages")
+            .header("x-api-key", &anthropic)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, why) = text(st.send(host, r).await).await;
+        assert_eq!(status, 403, "{host}: {why}");
+        assert!(
+            why.contains("has not given the credential anthropic"),
+            "{why}"
+        );
+        assert!(st.seen().is_empty(), "{host}: something went out");
+        // given again for the new hosts: the host means it for them
+        let mut body = json!({"instance": "i-1", "kind": "header", "value": ANTHROPIC,
+                              "expires_unix": now_unix() + 60, "hosts": ["api.anthropic.com"]});
+        let Err(Refused(422, why)) = st.api("PUT", "a/anthropic", body.clone()).await else {
+            panic!("taken for hosts the rules do not have");
+        };
+        assert!(why.contains("hosts:"), "{why}");
+        body["hosts"] = row["hosts"].clone();
+        assert_eq!(
+            st.api("PUT", "a/anthropic", body).await.unwrap()["state"],
+            "set"
+        );
+    }
+    st.recorded();
+}
+
 #[test]
 fn a_placeholder_in_plain_http_is_refused() {
     let c = Credentials::default();
@@ -1061,6 +1181,7 @@ fn a_placeholder_in_plain_http_is_refused() {
         name: "anthropic".into(),
         host: "api.anthropic.com".into(),
         kind: Kind::Header("x-api-key".into()),
+        to: vec!["api.anthropic.com".into()],
     };
     let Placeholders::Token(p) = c.placeholders(&b).unwrap() else {
         panic!()

@@ -676,10 +676,12 @@ The program on the host gives the value, and gives it again before it expires:
 ```
 PUT /v1/tenants/sandbox/credentials/bedrock
 {"instance": "5f0c...", "kind": "aws-sigv4", "region": "us-east-1", "expires_unix": 1767225600,
+ "hosts": ["bedrock-runtime.us-east-1.amazonaws.com", "bedrock.us-east-1.amazonaws.com"],
  "access_key_id": "...", "secret_access_key": "...", "session_token": "..."}
 
 PUT /v1/tenants/sandbox/credentials/anthropic
-{"instance": "5f0c...", "kind": "header", "expires_unix": 1767225600, "value": "..."}
+{"instance": "5f0c...", "kind": "header", "expires_unix": 1767225600, "hosts": ["api.anthropic.com"],
+ "value": "..."}
                                   (a bearer: "kind": "bearer", "token": "...")
 
 200, and the same row for each in GET /v1/tenants/sandbox/credentials:
@@ -696,7 +698,10 @@ DELETE /v1/tenants/sandbox/credentials/bedrock     {"instance": "5f0c..."}
   before any value, and stay the same when the value is renewed, until the tenant is created again.
 - **The value is in memory only**, like a [secret](#secrets): for the instance it was given to. A stop, a
   delete and a restart of the service drop it, and so do rules that no longer have the name or have it
-  with another kind. Other rules keep it. No value is in the log, the records, the API's answers or its
+  with another kind, region, header or set of hosts. Other rules keep it.
+- **The host says which hosts it gives the value for** (`hosts`): all those of the rules in force, no
+  other, or the value is not taken (422). So rules approved later cannot send it elsewhere: the host
+  gives it again for the new hosts, or not. No value is in the log, the records, the API's answers or its
   errors.
 - **Only a request with the placeholder gets the value**, in place of it, at a host in `to`. The header
   must be exactly the placeholder (`Bearer ` and the placeholder for `bearer`), once. A request without
@@ -714,13 +719,14 @@ DELETE /v1/tenants/sandbox/credentials/bedrock     {"instance": "5f0c..."}
   id of a model can be an ARN with `%2F` in it.
 - **At Bedrock every request must be signed with the placeholders** (or carry the placeholder bearer):
   the zone's SDK signs as usual, the gateway checks the shape of the signature (the placeholder access
-  key, the region, the service, the session token) and signs again with the value. A signature in the
+  key, the region, the service, the session token) and signs again with the value. Other `x-amz-*`
+  headers of the zone are dropped: AWS would read them as parameters, unsigned. A signature in the
   query is refused. The hash of the body is the one the SDK sent in `x-amz-content-sha256`, checked as the
   body passes (a body that does not match never ends, so the request is never whole), or, without it,
   computed from the whole body, which is held for that: at most 32 MiB, and 64 MiB for a tenant at once.
-- **Responses are searched for the value only when they are not 2xx.** Streams of events (Bedrock's
-  event stream, server-sent events) pass as they come. A provider that says the value back in a
-  successful answer gives it to the zone.
+- **Responses are searched for the value**, headers and body, but for 2xx streams of events (Bedrock's
+  event stream, server-sent events), which pass as they come: a provider that says the value back in
+  one gives it to the zone.
 - `aws-sigv4` is only for `bedrock-runtime.REGION.amazonaws.com` and `bedrock.REGION.amazonaws.com`, of
   the one region. A host has a secret or a model credential, not both.
 

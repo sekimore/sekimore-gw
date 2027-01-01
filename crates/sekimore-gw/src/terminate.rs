@@ -406,8 +406,8 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
                 Some(value)
             }
         };
-        // a credential of a model provider: its responses other than 2xx are searched; the others
-        // pass as they come, streams of events included
+        // a credential of a model provider: its responses are searched, but for streams of events,
+        // which pass as they come: searching holds back the end of each piece until more comes
         let mut scanned = None;
         if let Some(u) = model {
             if u.aws && expired_token(response.headers()) {
@@ -418,10 +418,10 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
                 k.clean_headers(response.headers_mut());
             }
             response.extensions_mut().clear();
-            if !response.status().is_success() {
+            if !(response.status().is_success() && is_event_stream(response.headers())) {
                 if !is_readable(response.headers()) {
                     return Err(failed(format!(
-                        "{name} sent a compressed error though asked not to: it cannot be searched for the credential"
+                        "{name} sent a compressed response though asked not to: it cannot be searched for the credential"
                     )));
                 }
                 scanned = Some(u.known);
@@ -450,6 +450,14 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
 }
 
 /// What AWS answers to a credential past its expiry.
+/// AWS's event stream or server-sent events.
+fn is_event_stream(h: &HeaderMap) -> bool {
+    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let ct = ct.unwrap_or_default().split(';').next().unwrap_or_default();
+    let ct = ct.trim().to_ascii_lowercase();
+    ct == "application/vnd.amazon.eventstream" || ct == "text/event-stream"
+}
+
 fn expired_token(h: &HeaderMap) -> bool {
     let t = h.get("x-amzn-errortype").map(HeaderValue::as_bytes);
     t.is_some_and(|t| t.starts_with(b"ExpiredToken"))

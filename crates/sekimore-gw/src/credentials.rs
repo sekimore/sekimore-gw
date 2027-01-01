@@ -3,8 +3,8 @@
 //! requests that leave for the provider. The zone has placeholders in their place.
 //!
 //! - A value belongs to a tenant as it runs now (its `instance`): a stop, a delete and a restart
-//!   of the service drop it. Rules that no longer name it, or name it with another kind, drop it
-//!   as well. Other rules keep it.
+//!   of the service drop it. Rules that no longer name it, or name it with another kind, region,
+//!   header or set of hosts, drop it as well: the host gives it for those hosts. Other rules keep it.
 //! - Only a request with the placeholder gets the value, and only at a host the rules bind the
 //!   credential to in that zone. A placeholder in a request for any other host the gateway judges
 //!   is refused (`stray`).
@@ -12,9 +12,8 @@
 //!   it with the same call.
 //! - At Bedrock only requests signed with the placeholder pass, and they are signed again with the
 //!   real credential. The handler has judged the operation before.
-//! - No value is logged, recorded, shown by the API or put into an error. Responses other than 2xx
-//!   are searched for them; 2xx responses pass as they come, so that streams of events are not held
-//!   back.
+//! - No value is logged, recorded, shown by the API or put into an error. Responses are searched
+//!   for them, but for streams of events (2xx), which pass as they come.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -152,9 +151,18 @@ impl Given {
 
 struct Stored {
     given: Arc<Given>,
+    /// The hosts it was given for: rules that send it elsewhere drop it
+    to: Vec<String>,
     expires_unix: u64,
     /// The expiry has been logged
     told: bool,
+}
+
+impl Stored {
+    /// Whether it was given for this binding: its kind (with region or header) and its hosts.
+    fn fits(&self, b: &ModelBinding) -> bool {
+        self.given.fits(&b.kind) && self.to == b.to
+    }
 }
 
 #[derive(Default)]
@@ -230,7 +238,7 @@ impl Credentials {
             if slot.placeholders.as_ref().is_some_and(|p| !p.fits(&b.kind)) {
                 slot.placeholders = None;
             }
-            if slot.value.as_ref().is_some_and(|v| !v.given.fits(&b.kind)) {
+            if slot.value.as_ref().is_some_and(|v| !v.fits(b)) {
                 slot.value = None;
             }
             true
@@ -283,7 +291,7 @@ impl Credentials {
     fn given(&self, b: &ModelBinding, tenant: &str, now: u64) -> Result<Arc<Given>, Denied> {
         let mut slots = self.lock();
         let stored = slots.get_mut(&b.name).and_then(|s| s.value.as_mut());
-        let Some(v) = stored.filter(|v| v.given.fits(&b.kind)) else {
+        let Some(v) = stored.filter(|v| v.fits(b)) else {
             return Err(Denied::Missing(format!(
                 "the host has not given the credential {}",
                 b.name
@@ -478,11 +486,17 @@ impl Credentials {
             return Err(Denied::Failed("the credential is of another kind".into()));
         };
         let h = &mut parts.headers;
-        for n in [header::AUTHORIZATION.as_str(), AMZ_DATE, AMZ_TOKEN] {
+        h.remove(header::AUTHORIZATION);
+        // AWS reads every x-amz-* header as a parameter; unsigned, the zone could add one that
+        // changes what is done. Only those of the signature go, made here.
+        let zones: Vec<HeaderName> = h
+            .keys()
+            .filter(|n| n.as_str().starts_with("x-amz-"))
+            .filter(|n| !(keep_hash && n.as_str() == AMZ_SHA256))
+            .cloned()
+            .collect();
+        for n in zones {
             h.remove(n);
-        }
-        if !keep_hash {
-            h.remove(AMZ_SHA256);
         }
         let extra: Vec<(&str, &str)> = match keep_hash {
             true => vec![(AMZ_SHA256, &hash)],
@@ -781,6 +795,8 @@ impl http_body::Body for Checked {
 struct Put {
     instance: String,
     kind: String,
+    /// The hosts the caller means the value for: all those of the rules, no other
+    hosts: Vec<String>,
     expires_unix: u64,
     #[serde(default)]
     region: Option<String>,
@@ -875,7 +891,7 @@ fn row(rt: &Runtime, name: &str) -> Result<Value, Refused> {
     let value = slots
         .get(name)
         .and_then(|s| s.value.as_ref())
-        .filter(|v| v.given.fits(&b.kind));
+        .filter(|v| v.fits(&b));
     let now = now_unix();
     let state = match value {
         None => "missing",
@@ -931,6 +947,18 @@ pub async fn put(
         return refuse(
             422,
             format!("kind: {name} is of the kind {} in the rules", b.kind.name()),
+        );
+    }
+    let mut hosts = p.hosts.clone();
+    hosts.sort();
+    hosts.dedup();
+    if hosts != b.to {
+        return refuse(
+            422,
+            format!(
+                "hosts: the rules in force send {name} to {}, not the hosts given",
+                b.to.join(", ")
+            ),
         );
     }
     let now = now_unix();
@@ -1000,6 +1028,7 @@ pub async fn put(
         let slot = slots.entry(name.to_string()).or_default();
         let had = slot.value.replace(Stored {
             given: Arc::new(given),
+            to: b.to.clone(),
             expires_unix: p.expires_unix,
             told: false,
         });
