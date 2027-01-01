@@ -34,7 +34,7 @@ fn names(v: &Value, p: &str, key: &str) -> Vec<String> {
 }
 
 /// `, label: a, b`, or nothing.
-fn part(label: &str, v: &Value) -> String {
+pub fn part(label: &str, v: &Value) -> String {
     let all: Vec<String> = match v {
         Value::String(s) => vec![line(s)],
         Value::Array(a) => a.iter().filter_map(Value::as_str).map(line).collect(),
@@ -47,7 +47,7 @@ fn part(label: &str, v: &Value) -> String {
     }
 }
 
-fn updated(v: &Value, show: bool) -> String {
+pub fn updated(v: &Value, show: bool) -> String {
     let day: String = at(v, "/updated_at").chars().take(10).collect();
     if show && !day.is_empty() {
         format!(", updated {day}")

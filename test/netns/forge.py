@@ -14,6 +14,9 @@ To start with there are pull request 1 (from the branch "topic"), the issues 2 t
 orgs/org/projects/3 with 5 items, users/me/projects/3 with none, the milestone "1.0", and one run of a workflow for each commit,
 whose job failed; its log is at LOG_HOST. A comment with the text "break" is made and answered with
 half a reply, one with "html" with no JSON, one with "502" with that status; the issue 666 is no JSON, and 429 is over the rate limit.
+/search/issues looks at the repo: qualifiers, is:open and is:closed and the words of the query: the issues and the pull request of
+org/app, and for repo:other/thing one more that is of no repository of the project. With the word "many" in it there are 1500
+hits, of which it serves the first 1000, and no Link names a page past them, as GitHub does.
 There are the Dependabot alerts 1 to 5, of which 2 is dismissed and 4 is fixed. They are listed by a cursor of their own
 ("after": "c" and the number of those before), as GitHub does it. While there is a file DIR/noscope every path of them is
 answered with 403, as for a sign-in without the scope security_events.
@@ -71,6 +74,20 @@ archived = set()
 releases = []
 
 
+def search(q):
+    terms = q.get("q", "").replace("(", " ").replace(")", " ").split()
+    repos = [t[5:] for t in terms if t.startswith("repo:")]
+    words = [t for t in terms if ":" not in t]
+    state = "closed" if "is:closed" in terms else "open" if "is:open" in terms else None
+    found = []
+    if "many" in words:
+        found = [{**issues[2], "number": 1000 + k, "title": "Many %d" % k} for k in range(1, 1501)]
+    elif REPO in repos:
+        found = [i for n, i in sorted(issues.items(), reverse=True) if state in (None, i["state"]) and all(w.lower() in i["title"].lower() for w in words)]
+    found = [{**i, "repository_url": "https://api.example/repos/" + REPO, "score": 1.0} for i in found]
+    if "repo:other/thing" in terms:
+        found.append({**issues[2], "number": 99, "title": "Elsewhere", "repository_url": "https://api.example/repos/other/thing", "score": 1.0})
+    return {"total_count": len(found), "incomplete_results": False, "items": found}
 def new_alert(n, state, package):
     a = {"number": n, "state": state, "url": "https://api.example/repos/%s/dependabot/alerts/%d" % (REPO, n),
          "html_url": "%ssecurity/dependabot/%d" % (URL, n), "created_at": WHEN, "updated_at": WHEN,
@@ -181,6 +198,8 @@ def rest(method, path, q, b):
         return d and (200, {"data": None, "errors": [{"message": d}]} if isinstance(d, str) else {"data": d})
     if path == "/user":
         return 200, ME
+    if path == "/search/issues":
+        return 200, search(q)
     top = "/repos/" + REPO
     if path == top:
         return 200, {"id": 1, "full_name": REPO, "default_branch": "main", "private": True, "archived": False}
@@ -373,6 +392,13 @@ class Forge(Web):
                 more = urllib.parse.urlencode({**q, "page": page + 1})
                 links = [("Link", '<https://%s%s?%s>; rel="next"' % (host, path, more))]
             text = json.dumps(v[(page - 1) * per:page * per])
+        if path == "/search/issues" and code == 200:
+            page, per = int(q.get("page", 1)), int(q.get("per_page", 30))
+            served = v["items"][:1000]
+            if page * per < len(served):
+                more = urllib.parse.urlencode({**q, "page": page + 1})
+                links = [("Link", '<https://%s%s?%s>; rel="next"' % (host, path, more))]
+            text = json.dumps({**v, "items": served[(page - 1) * per:page * per]})
         if code == 201 and b.get("body") == "break":
             self.send_response(code)
             self.send_header("Content-Length", str(len(text)))

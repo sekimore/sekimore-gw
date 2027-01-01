@@ -333,3 +333,4 @@ push takes as long as it needs if each hour brings 64 MiB, and ends after five m
 | `issue.sub_issue_remove` | Take a sub-issue from its parent | issue:update; on both repositories | repo*, number* (int), child* (int), child_repo |
 | `issue.tasks` | List the task boxes in the text of an issue, pull request or comment | issue:read or pr:read; by what the number is | repo*, number* (int), comment_id (int) |
 | `issue.check` | Check or uncheck one task box, and change nothing else | issue:check or pr:check; by what the number is | repo*, number* (int), comment_id (int), checked (bool), task_id, match, under, parent |
+| `search.issues` | Search issues and pull requests of the repositories that permit it | search:read; on the repositories that permit it; the query is limited to them | query*, owner, per_page (int), page (int) |

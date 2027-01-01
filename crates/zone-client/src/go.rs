@@ -46,6 +46,9 @@ pub struct Go<'a, 'b> {
     pub repo: String,
 }
 
+/// A line under a page: of its items, whether there are more, and how many the forge says there are.
+pub type Tail<'a> = dyn Fn(&[Value], bool, Option<u64>) -> Option<String> + 'a;
+
 /// Where a list goes on: `page` or `after`, and its value.
 type Next = (String, String);
 
@@ -335,7 +338,7 @@ impl Go<'_, '_> {
         l: &List<'_>,
         limit: usize,
         after: Option<&str>,
-    ) -> Result<(Vec<Value>, Option<String>), Fail> {
+    ) -> Result<(Vec<Value>, Option<String>, Option<u64>), Fail> {
         let fields = self.fields(l.op, l.fields.clone());
         let size = if l.keep.is_some() {
             100
@@ -346,23 +349,24 @@ impl Go<'_, '_> {
             Some(a) => read_cursor(a).map_or_else(|| fail(FAILED, BAD_CURSOR), Ok)?,
             None => (("page".into(), "1".into()), 0, size),
         };
-        let mut out = Vec::new();
+        let (mut out, mut total) = (Vec::new(), None);
         for _ in 0..SCAN_PAGES {
             let first = at.1 == "1" && at.0 == "page";
             let page = self
                 .page(l.op, &fields, per, (!first).then_some(&at))
                 .await?;
+            total = page.total;
             for (i, v) in page.items.into_iter().enumerate().skip(skip) {
                 if l.keep.is_some_and(|keep| !keep(&v)) {
                     continue;
                 }
                 if out.len() == limit {
-                    return Ok((out, Some(cursor(&at, i, per))));
+                    return Ok((out, Some(cursor(&at, i, per)), total));
                 }
                 out.push(v);
             }
             match page.next {
-                None => return Ok((out, None)),
+                None => return Ok((out, None, total)),
                 Some(n) if n == at => {
                     return fail(
                         FAILED,
@@ -378,23 +382,18 @@ impl Go<'_, '_> {
                 break;
             }
         }
-        Ok((out, Some(cursor(&at, 0, per))))
+        Ok((out, Some(cursor(&at, 0, per)), total))
     }
 
     /// Shows a list as the 0.3 gateway's command does: the page asked for and how to get the next
-    /// one, or with `--all` every page. `tail` is a line under a page: of its items, and whether
-    /// there are more.
-    pub async fn list(
-        &mut self,
-        part: Part,
-        l: List<'_>,
-        tail: &dyn Fn(&[Value], bool) -> Option<String>,
-    ) -> Result<(), Fail> {
+    /// one, or with `--all` every page. `tail` is a line under a page: of its items, whether
+    /// there are more, and how many the forge says there are in all.
+    pub async fn list(&mut self, part: Part, l: List<'_>, tail: &Tail<'_>) -> Result<(), Fail> {
         let (mut after, mut joined, mut printed, mut seen) =
             (part.after, Vec::new(), false, HashSet::new());
         loop {
             let limit = if part.all { 100 } else { part.limit };
-            let (items, next) = self.window(&l, limit, after.as_deref()).await?;
+            let (items, next, total) = self.window(&l, limit, after.as_deref()).await?;
             let items: Vec<Value> = items.iter().map(l.json).collect();
             if part.json {
                 joined.extend(items);
@@ -404,7 +403,7 @@ impl Go<'_, '_> {
                 }
                 printed |= !items.is_empty();
                 if printed || next.is_some() {
-                    if let Some(t) = tail(&items, next.is_some()) {
+                    if let Some(t) = tail(&items, next.is_some(), total) {
                         self.out.say(t)?;
                     }
                 } else {

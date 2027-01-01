@@ -906,7 +906,7 @@ async fn what_a_client_is_told_of_the_service() {
         )
     );
     let resources = [
-        "ci", "issue", "pr", "project", "release", "repo", "security",
+        "ci", "issue", "pr", "project", "release", "repo", "search", "security",
     ];
     assert_eq!(v["resources"], json!(resources));
     assert!(v["guide"].as_str().unwrap().contains("pr.create"));

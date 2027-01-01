@@ -138,7 +138,7 @@ async fn alerts(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         line: &line,
         none: format!("no {state} Dependabot alerts in {}", go.repo),
     };
-    go.list(part, l, &|_, _| None).await
+    go.list(part, l, &|_, _, _| None).await
 }
 
 async fn view(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {

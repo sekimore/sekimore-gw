@@ -528,11 +528,6 @@ async fn a_refusal_is_said_in_the_gateways_words() {
     assert!(z.asked.lock().unwrap().is_empty());
     let (code, err) = z.bad("pr list").await;
     assert!(code == 2 && err.contains("sekimore github pr"), "{err}");
-    let (code, err) = z.bad("github search x").await;
-    assert_eq!(
-        (code, err.as_str()),
-        (1, "sekimore: this gateway has no `github search x`\n")
-    );
 }
 
 #[tokio::test]
@@ -2056,5 +2051,160 @@ async fn a_403_for_the_scope_is_not_the_rules_refusal() {
     assert!(
         err.starts_with("sekimore: denied: sekimore-gw: security:dismiss is not permitted"),
         "{err}"
+    );
+}
+
+/// A hit as the gateway gives it on (GitHub's own, cut down to what a line shows; from memory).
+fn hit(n: u64) -> Value {
+    let mut v = json!({"number": n, "title": format!("Hit {n}"), "state": "open",
+        "repository_url": "https://api.github.com/repos/org/app", "html_url": format!("https://git.example/org/app/issues/{n}"),
+        "updated_at": "2026-12-30T10:00:00Z", "user": {"login": "ann"}, "assignees": [], "milestone": null});
+    if n % 5 == 0 {
+        v["pull_request"] = json!({});
+    }
+    if n == 1 {
+        v["assignees"] = json!([{"login": "bob"}, {"login": "cy"}]);
+        v["milestone"] = json!({"title": "1.0"});
+    }
+    v
+}
+
+/// The search of the forge in pages of `per`: GitHub serves the first 1000 and names no page past them.
+fn results(a: &Value, total: u64) -> Reply {
+    let n = |k: &str, or: u64| a[k].as_u64().unwrap_or(or);
+    let (per, page) = (n("per_page", 30), n("page", 1));
+    let served = total.min(1000);
+    let items: Vec<Value> = (1..=served)
+        .skip(((page - 1) * per) as usize)
+        .take(per as usize)
+        .map(hit)
+        .collect();
+    let mut r = ok(json!({"total_count": total, "incomplete_results": false, "items": items}));
+    if page * per < served {
+        r.link = Some(format!(
+            "<https://api.example/search/issues?q=x&per_page={per}&page={}>; rel=\"next\"",
+            page + 1
+        ));
+    }
+    r
+}
+
+#[tokio::test]
+async fn a_search_lists_issues_and_pull_requests_a_page_at_a_time() {
+    let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let t = total.clone();
+    let z = zone(None, move |op, a| {
+        assert_eq!(op, "search.issues");
+        results(a, t.load(Ordering::Relaxed))
+    })
+    .await;
+    let row = |n: u64| {
+        let kind = if n % 5 == 0 { "pr" } else { "issue" };
+        let more = if n == 1 {
+            ", assignees: bob, cy, milestone: 1.0"
+        } else {
+            ""
+        };
+        format!("org/app#{n} [open] Hit {n} ({kind}{more})\n")
+    };
+    let rows = |from: u64, to: u64| (from..=to).map(row).collect::<String>();
+    let more = |c: &str| {
+        format!("(more on GitHub: --after {c} for the next page, or --all for every page)\n")
+    };
+    // none
+    assert_eq!(
+        z.good("github search is:open_nothing").await,
+        "no match in this project\n"
+    );
+    // exactly a page: nothing about more
+    total.store(20, Ordering::Relaxed);
+    assert_eq!(z.good("github search is:open label:bug").await, rows(1, 20));
+    {
+        let asked = z.asked.lock().unwrap();
+        let last = asked.last().unwrap();
+        assert_eq!(last.1["query"], "is:open label:bug");
+        assert_eq!(last.1["per_page"], 20);
+        assert!(last.1.get("owner").is_none() && last.1.get("repo").is_none());
+    }
+    // more pages, the last but one, the last
+    total.store(45, Ordering::Relaxed);
+    assert_eq!(
+        z.good("github search is:open").await,
+        rows(1, 20) + &more("2.0.20")
+    );
+    assert_eq!(
+        z.good("github search is:open --after 2.0.20").await,
+        rows(21, 40) + &more("3.0.20")
+    );
+    assert_eq!(
+        z.good("github search is:open --after 3.0.20").await,
+        rows(41, 45)
+    );
+    // a query, and --limit and --owner after it
+    assert_eq!(
+        z.good("github search is:open --limit 2 --owner org").await,
+        rows(1, 2) + &more("2.0.2")
+    );
+    assert_eq!(z.asked.lock().unwrap().last().unwrap().1["owner"], "org");
+    // --all, and --json
+    let (code, out, err) = z.sh("github search is:open --all --json").await;
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (code, err.as_str(), v.as_array().unwrap().len()),
+        (0, "", 45)
+    );
+    assert_eq!(
+        v[0],
+        json!({"number": 1, "title": "Hit 1", "state": "open", "kind": "issue", "repository": "org/app", "author": "ann",
+            "html_url": "https://git.example/org/app/issues/1", "updated_at": "2026-12-30T10:00:00Z",
+            "assignees": ["bob", "cy"], "milestone": "1.0"})
+    );
+    assert_eq!(v[4]["kind"], "pr");
+    // the updated day is shown when the query orders by it
+    total.store(1, Ordering::Relaxed);
+    assert_eq!(
+        z.good("github search is:open sort:updated").await,
+        "org/app#1 [open] Hit 1 (issue, assignees: bob, cy, milestone: 1.0, updated 2026-12-30)\n"
+    );
+    // the end of what GitHub serves: 1000 of 1500, and the last page says so
+    total.store(1500, Ordering::Relaxed);
+    let out = z.good("github search x --limit 100 --after 10.0.100").await;
+    assert_eq!(out.lines().count(), 101);
+    assert!(out.ends_with(
+        "(GitHub's search serves the first 1000 of its 1500 results; narrow the query for the rest)\n"
+    ), "{out}");
+    let out = z.good("github search x --limit 100 --after 9.0.100").await;
+    assert!(out.ends_with(&more("10.0.100")), "{out}");
+    // an exact 1000 has nothing to say
+    total.store(1000, Ordering::Relaxed);
+    let out = z.good("github search x --limit 100 --after 10.0.100").await;
+    assert_eq!(out.lines().count(), 100);
+    // mistakes of the command line: no request
+    let before = z.asked.lock().unwrap().len();
+    let (code, err) = z.bad("github search").await;
+    assert!(code == 2 && err.contains("the query is missing"), "{err}");
+    let (code, err) = z.bad("github search x --after a.b").await;
+    assert!(
+        code == 1 && err.contains("--after takes the cursor"),
+        "{err}"
+    );
+    let (code, _) = z.bad("github search x --after 2.0.20 --all").await;
+    assert_eq!(code, 2);
+    assert_eq!(z.asked.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_search_is_refused_in_the_gateways_words_without_the_permission() {
+    let z = zone(None, |_, _| {
+        text(403, &json!({"message": "sekimore-gw: search:read is not permitted on any repository by the approved rules", "kind": "not_permitted"}).to_string())
+    })
+    .await;
+    let (code, err) = z.bad("github search is:open").await;
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            1,
+            "sekimore: denied: sekimore-gw: search:read is not permitted on any repository by the approved rules\n"
+        )
     );
 }
