@@ -308,6 +308,9 @@ push takes as long as it needs if each hour brings 64 MiB, and ends after five m
 | `release.by_tag` | Show the release of a tag; drafts are not found | release:read | repo*, tag* |
 | `release.create` | Make a release of a tag that is pushed | release:create | repo*, tag_name*, name, body, draft (bool), prerelease (bool), generate_release_notes (bool), make_latest (true/false/legacy) |
 | `release.edit` | Change a release, or publish a draft | release:create; and release:publish to end a draft or for make_latest | repo*, id* (int), name, body, draft (bool), prerelease (bool), make_latest (true/false/legacy) |
+| `security.alerts` | List the Dependabot alerts of a repository | security:read | repo*, state (open/dismissed/fixed/auto_dismissed), sort (created/updated), direction (asc/desc), per_page (int), after |
+| `security.alert` | Show a Dependabot alert | security:read | repo*, number* (int) |
+| `security.update` | Dismiss a Dependabot alert with a reason, or open it again | security:dismiss | repo*, number* (int), state* (open/dismissed), dismissed_reason (fix_started/inaccurate/no_bandwidth/not_used/tolerable_risk), dismissed_comment |
 | `repo.view` | Show the repository | repo:read | repo* |
 | `repo.branches` | List branches | repo:read | repo*, per_page (int), page (int), after |
 | `repo.branch` | Show a branch and whether it is protected | repo:read | repo*, branch* |

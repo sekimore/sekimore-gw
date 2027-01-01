@@ -2679,3 +2679,274 @@ fn a_note_on_one_line_has_no_beginning_of_its_own() {
         );
     }
 }
+
+/// A Dependabot alert as GitHub sends it (from memory: cut down, and the field names are those
+/// of the documentation of "List Dependabot alerts for a repository").
+fn alert(number: u64) -> Value {
+    json!({
+        "number": number, "state": "open",
+        "dependency": {"package": {"ecosystem": "cargo", "name": "rustls"}, "manifest_path": "Cargo.lock", "scope": "runtime", "relationship": "transitive"},
+        "security_advisory": {"ghsa_id": "GHSA-aaaa-bbbb-cccc", "cve_id": "CVE-2024-00001", "summary": "Infinite loop in a handshake", "severity": "high", "cvss": {"score": 7.5}},
+        "security_vulnerability": {"package": {"ecosystem": "cargo", "name": "rustls"}, "severity": "high", "vulnerable_version_range": "< 0.23.5", "first_patched_version": {"identifier": "0.23.5"}},
+        "url": format!("https://api.github.com/repos/org/app/dependabot/alerts/{number}"),
+        "html_url": format!("https://github.com/org/app/security/dependabot/{number}"),
+        "created_at": "2026-12-01T10:00:00Z", "dismissed_at": null, "dismissed_by": null, "dismissed_reason": null, "dismissed_comment": null, "fixed_at": null,
+    })
+}
+
+#[test]
+fn alerts_are_read_with_security_read_and_changed_only_with_security_dismiss() {
+    let f = forge("security:read", "");
+    let r = http(
+        &f,
+        "GET",
+        "/repos/org/app/dependabot/alerts?state=open",
+        Value::Null,
+        |_, _| ok(json!([alert(2)])),
+    );
+    assert_eq!(
+        r.asked(),
+        ["GET /repos/org/app/dependabot/alerts?state=open"]
+    );
+    assert_eq!(r.json()[0]["number"], 2);
+    let r = named(
+        &f,
+        "security.alert",
+        json!({"repo": "org/docs", "number": 2}),
+        |_, _| ok(alert(2)),
+    );
+    assert_eq!(r.asked(), ["GET /repos/org/docs/dependabot/alerts/2"]);
+    // reading is not enough to hide one, and nothing is sent
+    for target in [
+        "/repos/org/app/dependabot/alerts/2",
+        "/repos/org/docs/dependabot/alerts/2",
+    ] {
+        let body = json!({"state": "dismissed", "dismissed_reason": "not_used"});
+        assert_eq!(
+            http(&f, "PATCH", target, body, unasked).kind(),
+            "not_permitted",
+            "{target}"
+        );
+        let body = json!({"state": "open"});
+        assert_eq!(
+            http(&f, "PATCH", target, body, unasked).kind(),
+            "not_permitted"
+        );
+    }
+    let by_name = json!({"repo": "org/app", "number": 2, "state": "open"});
+    assert_eq!(
+        named(&f, "security.update", by_name, unasked).kind(),
+        "not_permitted"
+    );
+    // and the other way round: dismissing lets nobody read
+    let f = forge("security:dismiss", "");
+    assert_eq!(
+        http(
+            &f,
+            "GET",
+            "/repos/org/app/dependabot/alerts",
+            Value::Null,
+            unasked
+        )
+        .kind(),
+        "not_permitted"
+    );
+    // a read-only repository (org/docs) has no dismiss, though it is permitted for all
+    let body = json!({"state": "open"});
+    let target = "/repos/org/docs/dependabot/alerts/2";
+    assert_eq!(
+        http(&f, "PATCH", target, body, unasked).kind(),
+        "not_permitted"
+    );
+    let target = "/repos/org/app/dependabot/alerts/2";
+    let body = json!({"state": "dismissed", "dismissed_reason": "not_used", "dismissed_comment": "test only"});
+    let r = http(&f, "PATCH", target, body.clone(), |_, _| ok(alert(2)));
+    assert_eq!(r.asked(), [format!("PATCH {target}")]);
+    assert_eq!(r.sent[0].body.as_ref(), Some(&body));
+    assert!(r.writing[0]);
+    // reopening is the same authority, and sends the state alone
+    let r = named(
+        &f,
+        "security.update",
+        json!({"repo": "org/app", "number": 2, "state": "open"}),
+        |_, _| ok(alert(2)),
+    );
+    assert_eq!(r.sent[0].body, Some(json!({"state": "open"})));
+    assert_eq!(r.sent[0].owner, "org");
+}
+
+#[test]
+fn a_dismissal_has_a_reason_and_a_short_comment_before_anything_is_sent() {
+    let f = forge("security:dismiss", "");
+    let target = "/repos/org/app/dependabot/alerts/2";
+    let many = "é".repeat(281);
+    for body in [
+        json!({}),
+        json!({"dismissed_reason": "not_used"}),
+        json!({"state": "dismissed"}),
+        json!({"state": "dismissed", "dismissed_comment": "why"}),
+        json!({"state": "dismissed", "dismissed_reason": "meh"}),
+        json!({"state": "dismissed", "dismissed_reason": "not_used", "dismissed_comment": many}),
+        json!({"state": "fixed"}),
+        json!({"state": "open", "dismissed_reason": "not_used"}),
+        json!({"state": "open", "dismissed_comment": "x"}),
+    ] {
+        let r = http(&f, "PATCH", target, body.clone(), unasked);
+        assert_eq!(r.kind(), "bad_request", "{body}");
+        let fields = json!({"repo": "org/app", "number": 2});
+        let mut fields = fields.as_object().unwrap().clone();
+        fields.extend(body.as_object().unwrap().clone());
+        let r = named(&f, "security.update", Value::Object(fields), unasked);
+        assert_eq!(r.kind(), "bad_request", "{body}");
+    }
+    // 280 characters are the limit, of which each of these is two bytes
+    let comment = "é".repeat(280);
+    let body = json!({"state": "dismissed", "dismissed_reason": "tolerable_risk", "dismissed_comment": comment});
+    assert_eq!(
+        http(&f, "PATCH", target, body, |_, _| ok(alert(2))).kind(),
+        "answered"
+    );
+    for reason in [
+        "fix_started",
+        "inaccurate",
+        "no_bandwidth",
+        "not_used",
+        "tolerable_risk",
+    ] {
+        let body = json!({"state": "dismissed", "dismissed_reason": reason});
+        assert_eq!(
+            http(&f, "PATCH", target, body, |_, _| ok(alert(2))).kind(),
+            "answered"
+        );
+    }
+}
+
+/// Alerts in pages that Dependabot marks by a cursor of its own.
+fn alert_pages(total: usize, per: usize) -> impl FnMut(&str, Option<&Value>) -> Canned {
+    move |what, _| {
+        let at: usize = what
+            .split("&after=")
+            .nth(1)
+            .map_or(0, |c| c.strip_prefix("cursor%3A").unwrap().parse().unwrap());
+        let items: Vec<Value> = (at..total).take(per).map(|i| alert(i as u64 + 1)).collect();
+        let end = at + items.len();
+        let link = (end < total).then(|| {
+            format!("<https://api.github.com/repositories/1300192/dependabot/alerts?per_page={per}&after=cursor%3A{end}>; rel=\"next\"")
+        });
+        Canned(200, link, Value::from(items).to_string())
+    }
+}
+
+#[test]
+fn alerts_page_by_dependabots_cursor() {
+    let f = forge("security:read", "");
+    for (total, want) in [(0, vec![0]), (2, vec![2]), (3, vec![2, 1]), (4, vec![2, 2])] {
+        let mut target = Some("/repos/org/app/dependabot/alerts?state=open&per_page=2".to_string());
+        let mut got = vec![];
+        while let Some(t) = target {
+            let r = http(&f, "GET", &t, Value::Null, alert_pages(total, 2));
+            got.push(r.json().as_array().unwrap().len());
+            target = r.end.unwrap().next;
+            // the cursor is handed on as it was given, and the rest of the query is the request's own
+            assert!(
+                target.as_ref().is_none_or(|t| t.starts_with(
+                    "/repos/org/app/dependabot/alerts?state=open&per_page=2&after=cursor%3A"
+                )),
+                "{target:?}"
+            );
+        }
+        assert_eq!(got, want, "{total} alerts");
+    }
+    // a cursor cannot carry another parameter with it
+    let r = http(
+        &f,
+        "GET",
+        "/repos/org/app/dependabot/alerts?after=x%26state%3Dall",
+        Value::Null,
+        |what, _| {
+            assert!(what.ends_with("?after=x%26state%3Dall"), "{what}");
+            ok(json!([]))
+        },
+    );
+    assert_eq!(r.kind(), "answered");
+    assert_eq!(
+        http(
+            &f,
+            "GET",
+            "/repos/org/app/dependabot/alerts?after=a&after=b",
+            Value::Null,
+            unasked
+        )
+        .kind(),
+        "bad_request"
+    );
+    assert_eq!(
+        http(
+            &f,
+            "GET",
+            "/repos/org/app/dependabot/alerts?state=all",
+            Value::Null,
+            unasked
+        )
+        .kind(),
+        "bad_request"
+    );
+    assert_eq!(
+        http(
+            &f,
+            "GET",
+            "/repos/org/app/dependabot/alerts?page=2",
+            Value::Null,
+            unasked
+        )
+        .kind(),
+        "bad_request"
+    );
+}
+
+#[test]
+fn a_403_of_the_forge_for_the_scope_is_told_from_one_for_the_rules() {
+    let f = forge("security:read", "");
+    let target = "/repos/org/app/dependabot/alerts";
+    let says = |status: u16, body: &str, link: Option<&str>| {
+        let (body, link) = (body.to_string(), link.map(str::to_string));
+        http(&f, "GET", target, Value::Null, move |_, _| {
+            Canned(status, link.clone(), body.clone())
+        })
+    };
+    // the gateway's own refusal has a kind of its own, and the forge is not asked
+    let g = forge("repo:read", "");
+    assert_eq!(
+        http(&g, "GET", target, Value::Null, unasked).kind(),
+        "not_permitted"
+    );
+    let forge_403 = r#"{"message":"Resource not accessible by personal access token","documentation_url":"https://docs.github.com/rest/dependabot/alerts"}"#;
+    let r = says(403, forge_403, None);
+    let a = r.end.unwrap();
+    assert_eq!(a.status, 403);
+    let v: Value = serde_json::from_slice(&a.body).unwrap();
+    assert_eq!(v["kind"], "upstream");
+    let message = v["message"].as_str().unwrap();
+    assert!(message.starts_with("Resource not accessible"), "{message}");
+    assert!(
+        message.contains("security_events") && message.contains("sign in again"),
+        "{message}"
+    );
+    // a limit says so and is not taken for a missing scope
+    let r = says(
+        403,
+        r#"{"message":"API rate limit exceeded"}"#,
+        Some("retry 30"),
+    );
+    let a = r.end.unwrap();
+    let v: Value = serde_json::from_slice(&a.body).unwrap();
+    assert_eq!((a.status, v["kind"].as_str()), (429, Some("rate_limited")));
+    assert!(!v["message"].as_str().unwrap().contains("security_events"));
+    // an alert that is not there is not a scope
+    let r = http(&f, "GET", &format!("{target}/9"), Value::Null, |_, _| {
+        Canned(404, None, r#"{"message":"Not Found"}"#.into())
+    });
+    let a = r.end.unwrap();
+    let v: Value = serde_json::from_slice(&a.body).unwrap();
+    assert_eq!((a.status, v["message"].as_str()), (404, Some("Not Found")));
+}
