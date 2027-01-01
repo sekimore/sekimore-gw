@@ -683,32 +683,19 @@ async fn searching() {
         ],
     )
     .await;
-    // a repo: of the person's own reaches the forge, which answers with a hit of another repository: it is dropped
-    let (code, out, err) = w
-        .sh("github search is:open repo:other/thing --limit 20")
-        .await;
-    assert_eq!(
-        (code, err.as_str(), out.lines().count()),
-        (0, "", 7),
-        "{out}"
-    );
-    assert!(
-        !out.contains("other/thing") && !out.contains("Elsewhere"),
-        "{out}"
-    );
+    // a place of the person's own is refused before anything is sent; the hit of another repository
+    // that the forge would give (test/netns/forge.py) is dropped at the gateway (crates/forge/tests/api.rs)
+    for q in ["repo:other/thing", "REPO:org/app", "org:other", "(x"] {
+        let (code, out, err) = w.sh(&format!("github search {q}")).await;
+        assert_eq!((code, out.as_str()), (1, ""), "{q}");
+        assert!(err.contains("bad") || err.contains("query"), "{q}: {err}");
+    }
     let sent = w
         .log()
         .into_iter()
-        .filter(|l| {
-            l["path"]
-                .as_str()
-                .is_some_and(|p| p.contains("repo%3Aother%2Fthing"))
-        })
+        .filter(|l| l["path"].as_str().is_some_and(|p| p.contains("other")))
         .count();
-    assert_eq!(
-        sent, 1,
-        "the forge was asked, and what it answered is judged"
-    );
+    assert_eq!(sent, 0, "nothing of it reached the forge");
     let asked = w.log().into_iter().find_map(|l| {
         let p = l["path"].as_str()?.to_string();
         p.starts_with("/search/issues").then_some(p)

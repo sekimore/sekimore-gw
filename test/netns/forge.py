@@ -72,7 +72,7 @@ releases = []
 
 
 def search(q):
-    terms = q.get("q", "").split()
+    terms = q.get("q", "").replace("(", " ").replace(")", " ").split()
     repos = [t[5:] for t in terms if t.startswith("repo:")]
     words = [t for t in terms if ":" not in t]
     state = "closed" if "is:closed" in terms else "open" if "is:open" in terms else None

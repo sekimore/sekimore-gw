@@ -24,7 +24,7 @@ use crate::rules::{Denied, Forge, Repo, plain};
 pub const NAME: &str = "search.issues";
 pub const PERMISSION: &str = "search:read";
 /// As much of the forge's own query as a person writes. The repositories come on top of it.
-const QUERY_MAX: usize = 1024;
+const QUERY_MAX: usize = 256;
 
 /// The fields, and whether each is required.
 pub const FIELDS: &[(&str, Kind, bool)] = &[
@@ -38,6 +38,48 @@ pub struct Search {
     subject: String,
     repos: Vec<Arc<Repo>>,
     per_page: Option<u64>,
+    /// The whole query as it goes to the forge, escaped
+    q: String,
+}
+
+/// Qualifiers that name where to search. They would add to the repositories of the rules, not
+/// narrow them, and what the forge says of one that is not there would tell of repositories
+/// that the rules do not name.
+const PLACES: &[&str] = &["repo", "org", "user", "owner"];
+
+/// Whether the text has a qualifier of [`PLACES`], in any way it can be written: after a minus or
+/// a bracket, in capitals, with quotes.
+fn names_a_place(query: &str) -> bool {
+    let plain: String = query
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\'' | '`'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    PLACES.iter().any(|p| {
+        let key = format!("{p}:");
+        plain.match_indices(&key).any(|(i, _)| {
+            let before = plain[..i].chars().next_back();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    })
+}
+
+/// Whether the brackets of the text close, ignoring what is in double quotes: a text that closes
+/// the bracket put around it could leave it.
+fn brackets_close(query: &str) -> bool {
+    let (mut depth, mut quoted) = (0u32, false);
+    for c in query.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0 && !quoted
 }
 
 impl Search {
@@ -62,6 +104,14 @@ impl Search {
             return Err(bad(format!(
                 "query is a text of one line and at most {QUERY_MAX} bytes"
             )));
+        }
+        if names_a_place(query) {
+            return Err(bad(
+                "query has no repo:, org:, user: or owner: of its own: the search is of the repositories the approved rules permit (owner names whose)",
+            ));
+        }
+        if !brackets_close(query) {
+            return Err(bad("the brackets and quotes of query do not close"));
         }
         let permitted = perm(PERMISSION)?;
         let all: Vec<&Arc<Repo>> = forge
@@ -106,10 +156,9 @@ impl Search {
             .cloned()
             .collect();
         let scope: Vec<String> = repos.iter().map(|r| format!("repo:{}", r.name)).collect();
-        let mut target = format!(
-            "/search/issues?q={}",
-            escape(&format!("{query} {}", scope.join(" ")))
-        );
+        // the person's text is one group: what is in it cannot reach the repositories
+        let q = escape(&format!("({query}) {}", scope.join(" ")));
+        let mut target = format!("/search/issues?q={q}");
         let per_page = fields.get("per_page").and_then(Value::as_u64);
         for (k, v) in [
             ("per_page", per_page),
@@ -130,6 +179,7 @@ impl Search {
                 subject,
                 repos,
                 per_page,
+                q,
             },
             first,
         ))
@@ -145,7 +195,12 @@ impl Search {
         let per = self
             .per_page
             .map_or(String::new(), |p| format!("per_page={p}&"));
-        format!("/search/issues?{per}{}={}", next.0, escape(&next.1))
+        format!(
+            "/search/issues?q={}&{per}{}={}",
+            self.q,
+            next.0,
+            escape(&next.1)
+        )
     }
 
     /// The reply of the forge, as it is shown to the zone: the hits in the repositories that were
@@ -156,6 +211,7 @@ impl Search {
             .get_mut("items")
             .and_then(Value::as_array_mut)
             .ok_or_else(unread)?;
+        let before = items.len();
         let mut kept = Vec::new();
         for item in items.iter() {
             let url = item
@@ -168,18 +224,32 @@ impl Search {
             }
             kept.push(hit(item));
         }
+        let dropped = kept.len() != before;
         *items = kept;
-        // how many were dropped is not said, and the forge's own count stays: it is what says
-        // that the forge serves no more than its first 1000
-        let total = v
-            .get("total_count")
-            .and_then(Value::as_u64)
-            .ok_or_else(unread)?;
+        // the forge's count is of all it found: where one was dropped it says how many there are
+        // elsewhere, so it is not given on. Else it says where the forge's 1000 end
+        let total = v.get("total_count").and_then(Value::as_u64);
+        let total = total.ok_or_else(unread)?;
         let incomplete = v.get("incomplete_results").and_then(Value::as_bool);
         let items = v["items"].take();
-        *v = json!({"total_count": total, "incomplete_results": incomplete.unwrap_or(false), "items": items});
+        *v = json!({"incomplete_results": incomplete.unwrap_or(false), "items": items});
+        if !dropped {
+            v["total_count"] = total.into();
+        }
         Ok(())
     }
+}
+
+/// What the zone is told when the forge cannot search a repository of the rules: it says which
+/// ones, with its reasons, and which it does not see is not for the zone to learn.
+pub const CANNOT: &str = "the forge cannot search one of the repositories of the approved rules (it may not exist, or the sign-in may not see it), or does not take the query";
+
+/// Whether a 422 is about the repositories and not about the query.
+pub fn is_about_places(v: &Value) -> bool {
+    let text = v.to_string().to_ascii_lowercase();
+    text.contains("cannot be searched")
+        || text.contains("do not exist")
+        || text.contains("repositor")
 }
 
 /// One hit, as the forge has it, with the fields of a line.

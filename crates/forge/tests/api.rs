@@ -2728,7 +2728,9 @@ fn a_search_is_scoped_to_the_repositories_and_judged_again() {
     // the query has the repositories of the rules, and nothing else reaches the forge
     assert_eq!(
         r.asked(),
-        ["GET /search/issues?q=is%3Aopen%20label%3Abug%20repo%3Aorg%2Fapp%20repo%3Aorg%2Fdocs"]
+        [
+            "GET /search/issues?q=%28is%3Aopen%20label%3Abug%29%20repo%3Aorg%2Fapp%20repo%3Aorg%2Fdocs"
+        ]
     );
     assert_eq!(r.sent[0].owner, "org");
     // the results outside them are dropped, not reported
@@ -2751,21 +2753,25 @@ fn a_search_is_scoped_to_the_repositories_and_judged_again() {
     );
     assert!(v["items"][1].get("pull_request").is_some() && first.get("pull_request").is_none());
     assert!(!v.to_string().contains("only issue:read"));
-    assert_eq!(v["total_count"], 4);
-    // the query of the person with a repo: of their own is sent as it is: it is the answer that is judged
+    // the forge's count is of what it found outside as well: not given on where a hit was dropped
+    assert!(v.get("total_count").is_none(), "{v}");
+    // where nothing was dropped the count is the forge's
+    let r = named(&f, "search.issues", json!({"query": "x"}), |_, _| {
+        found(vec![hit(1, "org/app", false)], 1500)
+    });
+    assert_eq!(r.json()["total_count"], 1500);
+    // the next page is of the same query
     let r = named(
         &f,
         "search.issues",
-        json!({"query": "repo:other/thing x"}),
-        |what, _| {
-            assert!(
-                what.contains("repo%3Aother%2Fthing%20x%20repo%3Aorg%2Fapp"),
-                "{what}"
-            );
-            found(vec![hit(9, "other/thing", false)], 1)
-        },
+        json!({"query": "x", "per_page": 1}),
+        searched(3, 1),
     );
-    assert_eq!(r.json()["items"], json!([]));
+    let next = r.end.unwrap().next.unwrap();
+    assert_eq!(
+        next,
+        "/search/issues?q=%28x%29%20repo%3Aorg%2Fapp%20repo%3Aorg%2Fdocs&per_page=1&page=2"
+    );
 }
 
 #[test]
@@ -2789,7 +2795,10 @@ fn only_the_repositories_that_permit_the_search_are_searched() {
         json!({"query": "x"}),
         |_, _| found(vec![hit(1, "org/app", false), hit(2, "org/docs", false)], 2),
     );
-    assert_eq!(r.asked(), ["GET /search/issues?q=x%20repo%3Aorg%2Fdocs"]);
+    assert_eq!(
+        r.asked(),
+        ["GET /search/issues?q=%28x%29%20repo%3Aorg%2Fdocs"]
+    );
     let v = r.json();
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["number"], 2);
@@ -2817,7 +2826,10 @@ fn a_search_is_made_with_the_sign_in_of_one_owner() {
             )
         },
     );
-    assert_eq!(r.asked(), ["GET /search/issues?q=x%20repo%3Aother%2Fthing"]);
+    assert_eq!(
+        r.asked(),
+        ["GET /search/issues?q=%28x%29%20repo%3Aother%2Fthing"]
+    );
     assert_eq!(r.sent[0].owner, "other");
     assert_eq!(r.json()["items"].as_array().unwrap().len(), 1);
     // an owner that the rules do not let search is not one
@@ -2835,7 +2847,7 @@ fn a_search_is_made_with_the_sign_in_of_one_owner() {
 #[test]
 fn a_search_has_a_form() {
     let f = forge("search:read", "");
-    let long = "x".repeat(1025);
+    let long = "x".repeat(257);
     for fields in [
         json!({}),
         json!({"query": ""}),
@@ -2843,6 +2855,21 @@ fn a_search_has_a_form() {
         json!({"query": 5}),
         json!({"query": "a\nb"}),
         json!({"query": long}),
+        // where to search is the rules' to say, in every way it can be written
+        json!({"query": "repo:other/thing"}),
+        json!({"query": "x -repo:org/app"}),
+        json!({"query": "x (repo:other/thing OR y)"}),
+        json!({"query": "REPO:other/thing"}),
+        json!({"query": "x Repo:\"other/thing\""}),
+        json!({"query": "\"repo\":other/thing"}),
+        json!({"query": "org:other"}),
+        json!({"query": "user:me"}),
+        json!({"query": "-user:me x"}),
+        json!({"query": "owner:me"}),
+        json!({"query": "x)  repo:org/app (y"}),
+        json!({"query": "x) OR (y"}),
+        json!({"query": "(x"}),
+        json!({"query": "\"x"}),
         json!({"query": "x", "per_page": 101}),
         json!({"query": "x", "per_page": 0}),
         json!({"query": "x", "page": 0}),
@@ -2854,6 +2881,18 @@ fn a_search_has_a_form() {
             "bad_request",
             "{fields}"
         );
+    }
+    // a word that only ends in one is a word
+    for q in [
+        "myrepo:x",
+        "is:open in:title",
+        "label:\"a (b\"",
+        "(a OR b) c",
+    ] {
+        let r = named(&f, "search.issues", json!({"query": q}), |_, _| {
+            found(vec![], 0)
+        });
+        assert_eq!(r.kind(), "answered", "{q}");
     }
     // a request of the forge's own API is no way to it
     assert_eq!(
@@ -2918,11 +2957,8 @@ fn a_search_goes_on_until_it_ends() {
                 break;
             };
             // what it asks for next is a page of the same search
-            let p: u64 = next
-                .strip_prefix("/search/issues?per_page=2&page=")
-                .unwrap()
-                .parse()
-                .unwrap();
+            assert!(next.starts_with("/search/issues?q=%28x%29%20repo%3Aorg%2Fapp%20repo%3Aorg%2Fdocs&per_page=2&page="), "{next}");
+            let p: u64 = next.rsplit('=').next().unwrap().parse().unwrap();
             page = Some(p);
         }
         assert_eq!(got, want, "{total} results");
@@ -2957,7 +2993,7 @@ fn what_the_forge_says_of_a_search_is_told_as_it_is() {
             Canned(status, extra.clone(), body.clone())
         })
     };
-    let a = says(422, r#"{"message":"Validation Failed","errors":[{"message":"The search is longer than 256 characters.","resource":"Search","field":"q","code":"invalid"}],"documentation_url":"https://docs.github.com/v3/search/"}"#, None).end.unwrap();
+    let a = says(422, r#"{"message":"Validation Failed","errors":[{"message":"The search contains an operator that is not valid.","resource":"Search","field":"q","code":"invalid"}],"documentation_url":"https://docs.github.com/v3/search/"}"#, None).end.unwrap();
     let v: Value = serde_json::from_slice(&a.body).unwrap();
     assert_eq!((a.status, v["kind"].as_str()), (422, Some("upstream")));
     assert_eq!(v["errors"][0]["field"], "q");

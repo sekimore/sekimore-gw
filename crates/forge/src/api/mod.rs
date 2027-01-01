@@ -981,6 +981,14 @@ impl Exchange {
         }
         let read = serde_json::from_slice::<Value>(r.body);
         if !good {
+            if matches!(self.what, What::Search(_)) && r.status == 422 {
+                // what it says may name repositories; the person's own text cannot have named them
+                let said = read.as_ref().ok().filter(|v| !search::is_about_places(v));
+                if said.is_none() {
+                    let v = json!({"message": search::CANNOT});
+                    return fault(r, v, false, redactor);
+                }
+            }
             let v = read.unwrap_or_else(|_| {
                 let text = String::from_utf8_lossy(r.body);
                 json!({"message": format!("the forge answers {}: {}", r.status, plain(&text))})
