@@ -701,7 +701,9 @@ DELETE /v1/tenants/sandbox/credentials/bedrock     {"instance": "5f0c..."}
   with another kind, region, header or set of hosts. Other rules keep it.
 - **The host says which hosts it gives the value for** (`hosts`): all those of the rules in force, no
   other, or the value is not taken (422). So rules approved later cannot send it elsewhere: the host
-  gives it again for the new hosts, or not. No value is in the log, the records, the API's answers or its
+  gives it again for the new hosts, or not.
+  The host takes `hosts` from its own settings, not from the answer of `GET`: copied from there, the
+  check means nothing. No value is in the log, the records, the API's answers or its
   errors.
 - **Only a request with the placeholder gets the value**, in place of it, at a host in `to`. The header
   must be exactly the placeholder (`Bearer ` and the placeholder for `bearer`), once. A request without
