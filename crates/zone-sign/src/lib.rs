@@ -270,10 +270,15 @@ fn receive(r: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(m)
 }
 
-/// `None` if there is no reason, or from an older gateway.
+/// `None` if the gateway has no reason. One that does not answer the question is said to.
 fn why(g: &mut TcpStream) -> Option<String> {
-    let a = exchange(g, WHY).ok()?;
-    let text = a.strip_prefix(&[6]).and_then(string)?;
+    let a = match exchange(g, WHY) {
+        Ok(a) => a,
+        Err(e) => return Some(format!("the gateway refused, and did not say why: {e}")),
+    };
+    let Some(text) = a.strip_prefix(&[6]).and_then(string) else {
+        return Some("the gateway refused, and its answer of why is not one".into());
+    };
     let text = String::from_utf8_lossy(text).replace(char::is_control, " ");
     (!text.is_empty()).then_some(text)
 }
@@ -414,6 +419,48 @@ mod tests {
         drop(l.accept().unwrap());
         let e = Key::shown_by(&mut g, SHORT).err().unwrap();
         assert!(e.starts_with("the gateway ended the connection"), "{e}");
+    }
+
+    /// A gateway that answers each message with the next of `answers`.
+    fn answering(answers: Vec<Vec<u8>>) -> TcpStream {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let g = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            for a in answers {
+                if receive(&mut c).is_err() {
+                    return;
+                }
+                send(&mut c, &a).unwrap();
+            }
+        });
+        g
+    }
+
+    #[test]
+    fn a_refusal_says_the_gateways_reason_or_that_it_gave_none() {
+        let e = |why: Vec<u8>| Key::shown_by(&mut answering(vec![vec![5], why]), SHORT).err();
+        let said = [vec![6], framed(b"no key\n")].concat();
+        assert_eq!(e(said).unwrap(), "no key ");
+        let none = [vec![6], framed(b"")].concat();
+        assert_eq!(
+            e(none).unwrap(),
+            "the gateway does not show a key to sign with"
+        );
+        assert_eq!(
+            e(vec![5]).unwrap(),
+            "the gateway refused, and its answer of why is not one"
+        );
+        let mut g = answering(vec![vec![5]]);
+        let e = Key::shown_by(&mut g, SHORT).err().unwrap();
+        assert!(
+            e.starts_with("the gateway refused, and did not say why: "),
+            "{e}"
+        );
+    }
+
+    fn framed(b: &[u8]) -> Vec<u8> {
+        [&(b.len() as u32).to_be_bytes()[..], b].concat()
     }
 
     #[test]

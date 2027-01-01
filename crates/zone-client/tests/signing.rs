@@ -351,8 +351,12 @@ fn a_commit_that_is_not_signed_fails_and_says_why() {
     ok(z.cmd("ssh-keygen")
         .args(["-q", "-N", "", "-t", "ed25519", "-f", &again]));
     ok(z.host("ssh-add").args(["-q", "-D"]));
+    // the person's agent stands in for the gateway here, and does not know the question of why
     let e = fails(&mut z.commit());
-    assert!(e.contains("does not show a key"), "{e}");
+    assert!(
+        e.contains("the gateway refused, and its answer of why is not one"),
+        "{e}"
+    );
     ok(z.host("ssh-add").args(["-q", &again]));
 
     // the key goes between the list and the signature
@@ -361,7 +365,7 @@ fn a_commit_that_is_not_signed_fails_and_says_why() {
     ok(&mut z.commit());
     ok(z.host("ssh-add").arg("-q").arg("-D"));
     let e = fails(&mut z.commit());
-    assert!(e.contains("does not show a key"), "{e}");
+    assert!(e.contains("its answer of why is not one"), "{e}");
     z.nothing_left();
 
     fs::remove_file(z.dir.join("services.json")).unwrap();
