@@ -321,6 +321,33 @@ pub fn run(config_path: PathBuf) -> i32 {
 }
 
 impl State {
+    /// A service with these and no tenants, for tests of the API.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        config: Config,
+        shared: Arc<Shared>,
+        records: sekimore_gw_records::Records,
+    ) -> Arc<State> {
+        Arc::new(State {
+            config_path: PathBuf::from("/nowhere/gateway.yml"),
+            mode: config.mode,
+            started: Instant::now(),
+            started_unix: now_unix(),
+            tenants: Mutex::new(BTreeMap::new()),
+            last_reload: Mutex::new(None),
+            running: Mutex::new(BTreeMap::new()),
+            stopping: false.into(),
+            guards_known: Mutex::default(),
+            manage: crate::manage::Manage::default(),
+            shared,
+            records,
+            records_config: config.records.clone(),
+            record_places: Arc::new(tokio::sync::Semaphore::new(record::PLACES)),
+            approval_keys: RwLock::new(config.approval_keys.clone().into()),
+            config: Mutex::new(config),
+        })
+    }
+
     pub fn lock_tenants(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, TenantState>> {
         self.tenants.lock().unwrap_or_else(|p| p.into_inner())
     }

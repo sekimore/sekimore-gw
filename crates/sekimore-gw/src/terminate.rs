@@ -411,10 +411,8 @@ impl<F: Fn(Option<Ipv4Addr>) -> bool> Session<'_, F> {
         let mut scanned = None;
         if let Some(u) = model {
             if u.aws && expired_token(response.headers()) {
-                info!(
-                    "credential tenant={} name={}: {name} says it has expired",
-                    self.rt.cfg.name, u.name
-                );
+                let what = format!("credential={} expired, says {name}", u.name);
+                self.log(false, &what);
             }
             for k in &u.known {
                 k.clean_headers(response.headers_mut());

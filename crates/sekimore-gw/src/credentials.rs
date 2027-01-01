@@ -119,14 +119,15 @@ enum Given {
         session_token: Option<Arc<Known>>,
         region: String,
     },
-    Token(Arc<Known>),
+    /// With the kind it was given for: a bearer is not put into a header of another name
+    Token(Arc<Known>, Kind),
 }
 
 impl Given {
     fn fits(&self, kind: &Kind) -> bool {
         match (self, kind) {
             (Given::Aws { region, .. }, Kind::AwsSigV4 { region: r }) => region == r,
-            (Given::Token(_), Kind::Bearer | Kind::Header(_)) => true,
+            (Given::Token(_, k), Kind::Bearer | Kind::Header(_)) => k == kind,
             _ => false,
         }
     }
@@ -143,7 +144,7 @@ impl Given {
                 .chain(session_token)
                 .cloned()
                 .collect(),
-            Given::Token(t) => vec![t.clone()],
+            Given::Token(t, _) => vec![t.clone()],
         }
     }
 }
@@ -407,7 +408,7 @@ impl Credentials {
                     ));
                 }
                 let given = self.given(b, tenant, now)?;
-                let Given::Token(value) = &*given else {
+                let Given::Token(value, _) = &*given else {
                     return Err(Denied::Failed("the credential is of another kind".into()));
                 };
                 let text = match &b.kind {
@@ -699,12 +700,12 @@ impl http_body::Body for Checked {
                 Some(Err(e)) => return Poll::Ready(Some(Err(e))),
                 None => {
                     let got = me.hash.take().map(|h| sigv4::hex(h.finish().as_ref()));
-                    return Poll::Ready(match got.as_deref() == Some(me.want.as_str()) {
-                        true => None,
-                        false => {
-                            Some(Err(format!("the body is not what {AMZ_SHA256} says").into()))
-                        }
-                    });
+                    if got.as_deref() == Some(me.want.as_str()) {
+                        return Poll::Ready(None);
+                    }
+                    // the zone's doing: its request fails, and that is logged with a limit
+                    let why = format!("the body is not what {AMZ_SHA256} says");
+                    return Poll::Ready(Some(Err(why.into())));
                 }
             }
         }
@@ -925,7 +926,7 @@ pub async fn put(
                 ("header", p.header.is_some()),
                 ("value", p.value.is_some()),
             ])?;
-            Given::Token(secret("token", p.token)?)
+            Given::Token(secret("token", p.token)?, b.kind.clone())
         }
         Kind::Header(h) => {
             unused(&[
@@ -941,7 +942,7 @@ pub async fn put(
             {
                 return refuse(422, format!("header: the rules have {h} for {name}"));
             }
-            Given::Token(secret("value", p.value)?)
+            Given::Token(secret("value", p.value)?, b.kind.clone())
         }
     };
     rt.credentials
