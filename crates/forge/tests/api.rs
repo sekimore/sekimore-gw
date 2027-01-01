@@ -2679,3 +2679,307 @@ fn a_note_on_one_line_has_no_beginning_of_its_own() {
         );
     }
 }
+
+/// A hit of `GET /search/issues` as GitHub sends it (from memory: cut down, and with the text of
+/// the issue, which is what the gateway does not pass on).
+fn hit(number: u64, repo: &str, is_pull: bool) -> Value {
+    let mut v = json!({
+        "url": format!("https://api.github.com/repos/{repo}/issues/{number}"),
+        "repository_url": format!("https://api.github.com/repos/{repo}"),
+        "html_url": format!("https://github.com/{repo}/issues/{number}"),
+        "id": 1000 + number, "node_id": "I_kwDO", "number": number, "title": format!("Hit {number}"),
+        "user": {"login": "ann", "id": 5, "type": "User"},
+        "labels": [{"name": "bug", "color": "d73a4a"}], "state": "open", "locked": false,
+        "assignees": [{"login": "bob", "id": 6}], "assignee": {"login": "bob", "id": 6},
+        "milestone": {"title": "1.0", "number": 1, "state": "open"},
+        "comments": 2, "created_at": "2026-12-01T10:00:00Z", "updated_at": "2026-12-30T10:00:00Z",
+        "body": "the text of the issue, which only issue:read shows", "score": 1.0,
+        "reactions": {"total_count": 0}, "author_association": "MEMBER",
+    });
+    if is_pull {
+        v["pull_request"] = json!({"url": format!("https://api.github.com/repos/{repo}/pulls/{number}"), "merged_at": null});
+    }
+    v
+}
+
+fn found(items: Vec<Value>, total: usize) -> Canned {
+    ok(json!({"total_count": total, "incomplete_results": false, "items": items}))
+}
+
+#[test]
+fn a_search_is_scoped_to_the_repositories_and_judged_again() {
+    let f = forge("search:read", "");
+    let r = named(
+        &f,
+        "search.issues",
+        json!({"query": "is:open label:bug"}),
+        |_, _| {
+            found(
+                vec![
+                    hit(1, "org/app", false),
+                    hit(9, "other/thing", false),
+                    hit(2, "ORG/Docs", true),
+                    hit(3, "org/app-other", false),
+                ],
+                4,
+            )
+        },
+    );
+    // the query has the repositories of the rules, and nothing else reaches the forge
+    assert_eq!(
+        r.asked(),
+        ["GET /search/issues?q=is%3Aopen%20label%3Abug%20repo%3Aorg%2Fapp%20repo%3Aorg%2Fdocs"]
+    );
+    assert_eq!(r.sent[0].owner, "org");
+    // the results outside them are dropped, not reported
+    let v = r.json();
+    let numbers: Vec<u64> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["number"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, [1, 2]);
+    assert!(!v.to_string().contains("other/thing"));
+    // and no text of an issue goes to somebody who may only search
+    let first = &v["items"][0];
+    assert_eq!(
+        *first,
+        json!({"number": 1, "title": "Hit 1", "state": "open", "repository_url": "https://api.github.com/repos/org/app",
+            "html_url": "https://github.com/org/app/issues/1", "updated_at": "2026-12-30T10:00:00Z", "user": {"login": "ann"},
+            "assignees": [{"login": "bob"}], "milestone": {"title": "1.0"}})
+    );
+    assert!(v["items"][1].get("pull_request").is_some() && first.get("pull_request").is_none());
+    assert!(!v.to_string().contains("only issue:read"));
+    assert_eq!(v["total_count"], 4);
+    // the query of the person with a repo: of their own is sent as it is: it is the answer that is judged
+    let r = named(
+        &f,
+        "search.issues",
+        json!({"query": "repo:other/thing x"}),
+        |what, _| {
+            assert!(
+                what.contains("repo%3Aother%2Fthing%20x%20repo%3Aorg%2Fapp"),
+                "{what}"
+            );
+            found(vec![hit(9, "other/thing", false)], 1)
+        },
+    );
+    assert_eq!(r.json()["items"], json!([]));
+}
+
+#[test]
+fn only_the_repositories_that_permit_the_search_are_searched() {
+    // the read-only repository is searched
+    let f = forge("repo:read", "");
+    assert_eq!(
+        named(&f, "search.issues", json!({"query": "x"}), unasked).kind(),
+        "not_permitted"
+    );
+    let only_docs = Forge::new(
+        &serde_yaml_ng::from_str::<ForgeDoc>(
+            "repos:\n- {name: org/app, mode: read-write}\n- {name: org/docs, permissions: {allow: [search:read]}}\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let r = named(
+        &only_docs,
+        "search.issues",
+        json!({"query": "x"}),
+        |_, _| found(vec![hit(1, "org/app", false), hit(2, "org/docs", false)], 2),
+    );
+    assert_eq!(r.asked(), ["GET /search/issues?q=x%20repo%3Aorg%2Fdocs"]);
+    let v = r.json();
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["number"], 2);
+}
+
+#[test]
+fn a_search_is_made_with_the_sign_in_of_one_owner() {
+    let doc = "permissions: {allow: [search:read]}\nrepos:\n- {name: Org/App}\n- {name: org/docs}\n- {name: other/thing}\n- {name: third/x, permissions: {deny: [search:read]}}\n";
+    let f = Forge::new(&serde_yaml_ng::from_str::<ForgeDoc>(doc).unwrap()).unwrap();
+    let said = named(&f, "search.issues", json!({"query": "x"}), unasked);
+    assert_eq!(said.kind(), "bad_request");
+    let why = said.end.unwrap_err().message;
+    assert!(
+        why.contains("Org, other") && why.contains("owner") && !why.contains("third"),
+        "{why}"
+    );
+    let r = named(
+        &f,
+        "search.issues",
+        json!({"query": "x", "owner": "OTHER"}),
+        |_, _| {
+            found(
+                vec![hit(1, "other/thing", false), hit(2, "org/app", false)],
+                2,
+            )
+        },
+    );
+    assert_eq!(r.asked(), ["GET /search/issues?q=x%20repo%3Aother%2Fthing"]);
+    assert_eq!(r.sent[0].owner, "other");
+    assert_eq!(r.json()["items"].as_array().unwrap().len(), 1);
+    // an owner that the rules do not let search is not one
+    for owner in ["third", "nobody"] {
+        let r = named(
+            &f,
+            "search.issues",
+            json!({"query": "x", "owner": owner}),
+            unasked,
+        );
+        assert_eq!(r.kind(), "not_permitted", "{owner}");
+    }
+}
+
+#[test]
+fn a_search_has_a_form() {
+    let f = forge("search:read", "");
+    let long = "x".repeat(1025);
+    for fields in [
+        json!({}),
+        json!({"query": ""}),
+        json!({"query": "   "}),
+        json!({"query": 5}),
+        json!({"query": "a\nb"}),
+        json!({"query": long}),
+        json!({"query": "x", "per_page": 101}),
+        json!({"query": "x", "per_page": 0}),
+        json!({"query": "x", "page": 0}),
+        json!({"query": "x", "after": "a"}),
+        json!({"query": "x", "repo": "org/app"}),
+    ] {
+        assert_eq!(
+            named(&f, "search.issues", fields.clone(), unasked).kind(),
+            "bad_request",
+            "{fields}"
+        );
+    }
+    // a request of the forge's own API is no way to it
+    assert_eq!(
+        http(&f, "GET", "/search/issues?q=x", Value::Null, unasked).kind(),
+        "no_operation"
+    );
+}
+
+/// Results of a search, `per` at a time; GitHub serves the first 1000 and names no page past them.
+fn searched(total: usize, per: usize) -> impl FnMut(&str, Option<&Value>) -> Canned {
+    move |what, _| {
+        let page: usize = what
+            .split("&page=")
+            .nth(1)
+            .map_or(1, |p| p.parse().unwrap());
+        assert!(what.contains("per_page="), "{what}");
+        let served = total.min(1000);
+        let items: Vec<Value> = (0..served)
+            .skip((page - 1) * per)
+            .take(per)
+            .map(|i| hit(i as u64 + 1, "org/app", false))
+            .collect();
+        let url = |n: usize| {
+            format!("<https://api.github.com/search/issues?q=x&per_page={per}&page={n}>")
+        };
+        let mut link = vec![];
+        if page > 1 {
+            link.push(format!("{}; rel=\"prev\"", url(page - 1)));
+        }
+        if page * per < served {
+            link.push(format!("{}; rel=\"next\"", url(page + 1)));
+            link.push(format!("{}; rel=\"last\"", url(served.div_ceil(per))));
+        }
+        Canned(
+            200,
+            (!link.is_empty()).then(|| link.join(", ")),
+            json!({"total_count": total, "incomplete_results": false, "items": items}).to_string(),
+        )
+    }
+}
+
+#[test]
+fn a_search_goes_on_until_it_ends() {
+    let f = forge("search:read", "");
+    for (total, want) in [
+        (0, vec![0]),
+        (2, vec![2]),
+        (3, vec![2, 1]),
+        (4, vec![2, 2]),
+        (5, vec![2, 2, 1]),
+    ] {
+        let mut page = None;
+        let mut got = vec![];
+        loop {
+            let mut fields = json!({"query": "x", "per_page": 2});
+            if let Some(p) = page {
+                fields["page"] = json!(p);
+            }
+            let r = named(&f, "search.issues", fields, searched(total, 2));
+            got.push(r.json()["items"].as_array().unwrap().len());
+            let Some(next) = r.end.unwrap().next else {
+                break;
+            };
+            // what it asks for next is a page of the same search
+            let p: u64 = next
+                .strip_prefix("/search/issues?per_page=2&page=")
+                .unwrap()
+                .parse()
+                .unwrap();
+            page = Some(p);
+        }
+        assert_eq!(got, want, "{total} results");
+    }
+    // the end of what the forge serves: 1000 of 1500, and no next page named
+    let mut page = 1;
+    let mut seen = 0;
+    loop {
+        let r = named(
+            &f,
+            "search.issues",
+            json!({"query": "x", "per_page": 100, "page": page}),
+            searched(1500, 100),
+        );
+        seen += r.json()["items"].as_array().unwrap().len();
+        assert_eq!(r.json()["total_count"], 1500);
+        let next = r.end.unwrap().next;
+        match next {
+            Some(n) => page = n.rsplit('=').next().unwrap().parse().unwrap(),
+            None => break,
+        }
+    }
+    assert_eq!((page, seen), (10, 1000));
+}
+
+#[test]
+fn what_the_forge_says_of_a_search_is_told_as_it_is() {
+    let f = forge("search:read", "");
+    let says = |status: u16, body: &str, extra: Option<&str>| {
+        let (body, extra) = (body.to_string(), extra.map(str::to_string));
+        named(&f, "search.issues", json!({"query": "x"}), move |_, _| {
+            Canned(status, extra.clone(), body.clone())
+        })
+    };
+    let a = says(422, r#"{"message":"Validation Failed","errors":[{"message":"The search is longer than 256 characters.","resource":"Search","field":"q","code":"invalid"}],"documentation_url":"https://docs.github.com/v3/search/"}"#, None).end.unwrap();
+    let v: Value = serde_json::from_slice(&a.body).unwrap();
+    assert_eq!((a.status, v["kind"].as_str()), (422, Some("upstream")));
+    assert_eq!(v["errors"][0]["field"], "q");
+    let a = says(
+        403,
+        r#"{"message":"API rate limit exceeded for user ID 1."}"#,
+        Some("retry 30"),
+    )
+    .end
+    .unwrap();
+    assert_eq!(a.status, 429);
+    // a reply that is no list is no answer
+    assert_eq!(
+        says(200, r#"{"message":"x"}"#, None).kind(),
+        "upstream_reply"
+    );
+    assert_eq!(says(200, "[]", None).kind(), "upstream_reply");
+    // a credential in a title does not get through
+    let r = named(&f, "search.issues", json!({"query": "x"}), |_, _| {
+        let mut h = hit(1, "org/app", false);
+        h["title"] = format!("token {CREDENTIAL}").into();
+        found(vec![h], 1)
+    });
+    assert!(!r.json().to_string().contains(CREDENTIAL));
+}

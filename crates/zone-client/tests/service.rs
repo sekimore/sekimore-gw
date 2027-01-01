@@ -650,6 +650,116 @@ async fn a_branch_that_may_not_go_keeps_the_pull_request_open() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn searching() {
+    let w = world(
+        "searching",
+        &RULES.replace("repo:read,", "repo:read, search:read,"),
+    )
+    .await;
+    let row = |n: u64| match n {
+        1 => "org/app#1 [open] The first change (pr)".to_string(),
+        n => format!("org/app#{n} [open] Issue {n} (issue)"),
+    };
+    let join = |l: &[String]| l.join("\n");
+    let more = |c: &str| {
+        format!("(more on GitHub: --after {c} for the next page, or --all for every page)")
+    };
+    check(
+        &w,
+        &[
+            // none; exactly one page; more, the last but one, the last
+            ("github search is:closed", 0, "no match in this project"),
+            ("github search is:open --limit 7", 0, &join(&(1..=7).rev().map(row).collect::<Vec<_>>())),
+            ("github search is:open --limit 3", 0, &join(&[row(7), row(6), row(5), more("2.0.3")])),
+            ("github search is:open --limit 3 --after 2.0.3", 0, &join(&[row(4), row(3), row(2), more("3.0.3")])),
+            ("github search is:open --limit 3 --after 3.0.3", 0, &row(1)),
+            ("github search Issue%205", 0, &row(5)),
+            ("github search is:open --limit 2 --owner org", 0, &join(&[row(7), row(6), more("2.0.2")])),
+            ("github search is:open --owner other", 1, "sekimore: denied: sekimore-gw: search:read is not permitted on any repository of other by the approved rules (it is on those of org)"),
+            // the end of what the forge serves: 1000 of 1500
+            ("github search many --limit 100 --after 10.0.100", 0, "…\n(GitHub's search serves the first 1000 of its 1500 results; narrow the query for the rest)"),
+            ("github search many --limit 100 --after 9.0.100", 0, &format!("…\n{}", more("10.0.100"))),
+        ],
+    )
+    .await;
+    // a repo: of the person's own reaches the forge, which answers with a hit of another repository: it is dropped
+    let (code, out, err) = w
+        .sh("github search is:open repo:other/thing --limit 20")
+        .await;
+    assert_eq!(
+        (code, err.as_str(), out.lines().count()),
+        (0, "", 7),
+        "{out}"
+    );
+    assert!(
+        !out.contains("other/thing") && !out.contains("Elsewhere"),
+        "{out}"
+    );
+    let sent = w
+        .log()
+        .into_iter()
+        .filter(|l| {
+            l["path"]
+                .as_str()
+                .is_some_and(|p| p.contains("repo%3Aother%2Fthing"))
+        })
+        .count();
+    assert_eq!(
+        sent, 1,
+        "the forge was asked, and what it answered is judged"
+    );
+    let asked = w.log().into_iter().find_map(|l| {
+        let p = l["path"].as_str()?.to_string();
+        p.starts_with("/search/issues").then_some(p)
+    });
+    let asked = asked.unwrap();
+    assert!(
+        asked.contains("repo%3Aorg%2Fapp%20repo%3Aorg%2Fdocs"),
+        "{asked}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_reaches_only_the_repositories_that_permit_it() {
+    // nothing permits it: refused with the permission named, and nothing reaches the forge
+    let w = world("no-search", RULES).await;
+    let (code, out, err) = w.sh("github search is:open").await;
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "sekimore: denied: sekimore-gw: search:read is not permitted on any repository by the approved rules\n"
+    );
+    assert!(
+        w.log()
+            .iter()
+            .all(|l| !l["path"].as_str().unwrap().contains("search"))
+    );
+    // the read-only repository alone: it is searched, the other one is not
+    let only_docs = RULES.replace(
+        "- { name: org/docs }",
+        "- { name: org/docs, permissions: { allow: [search:read] } }",
+    );
+    let w = world("docs-search", &only_docs).await;
+    let (code, out, err) = w.sh("github search is:open").await;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "no match in this project\n", "")
+    );
+    let asked: Vec<String> = w
+        .log()
+        .iter()
+        .filter_map(|l| l["path"].as_str())
+        .filter(|p| p.starts_with("/search/issues"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("repo%3Aorg%2Fdocs") && !asked[0].contains("org%2Fapp"),
+        "{asked:?}"
+    );
+}
+
 /// The other tests of the client use this file for the service. After a change of the service:
 /// `UPDATE_DESCRIPTION=1 cargo test -p sekimore-gw-zone-client --test service`
 #[tokio::test]

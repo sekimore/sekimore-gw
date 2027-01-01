@@ -26,6 +26,7 @@ mod graphql;
 mod ops;
 mod own;
 mod redact;
+mod search;
 pub mod size;
 mod tasks;
 
@@ -44,6 +45,7 @@ use graphql::{About, GRAPH_OPS, GraphOp};
 use ops::{Extra, Needs, OPS};
 use own::{OWN_OPS, Own};
 pub use redact::{MASK, Redactor};
+use search::Search;
 
 /// A request for the forge's API.
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +156,7 @@ enum What {
         subject: String,
     },
     Own(Own),
+    Search(Search),
 }
 
 /// One operation on its way.
@@ -172,6 +175,7 @@ pub(crate) fn known(name: &str) -> Option<&'static str> {
     let all = OPS.iter().map(|o| o.name);
     let all = all.chain(GRAPH_OPS.iter().map(|o| o.name));
     all.chain(OWN_OPS.iter().map(|o| o.name))
+        .chain([search::NAME])
         .find(|n| *n == name)
 }
 
@@ -223,6 +227,17 @@ impl Exchange {
         };
         fields.retain(|k, v| !v.is_null() || clears(k));
         let fields = &fields;
+        if name == search::NAME {
+            let (search, first) = Search::new(forge, fields)?;
+            let exchange = Exchange {
+                forge: forge.clone(),
+                what: What::Search(search),
+                wait: Wait::Main,
+                delete: None,
+                changed: false,
+            };
+            return Ok((exchange, Step::Send(first)));
+        }
         if let Some(op) = OWN_OPS.iter().find(|o| o.name == name) {
             let (own, first) = Own::new(forge, op, fields)?;
             let exchange = Exchange {
@@ -488,6 +503,7 @@ impl Exchange {
             What::Rest { call, .. } => call.op.name,
             What::Graph { op, .. } => op.name,
             What::Own(own) => own.op.name,
+            What::Search(_) => search::NAME,
         }
     }
 
@@ -497,6 +513,7 @@ impl Exchange {
             What::Rest { repo, .. } => &repo.name,
             What::Graph { subject, .. } => subject,
             What::Own(own) => &own.repo().name,
+            What::Search(search) => search.subject(),
         }
     }
 
@@ -521,6 +538,7 @@ impl Exchange {
                     What::Own(own) => own.is_writing(),
                     What::Rest { call, .. } => call.op.method != "GET",
                     What::Graph { op, .. } => op.query.starts_with("mutation"),
+                    What::Search(_) => false,
                 }
     }
 
@@ -939,7 +957,7 @@ impl Exchange {
                 };
                 graph(owner, query, Value::Object(variables.clone()))
             }
-            What::Own(_) => return Err(unread("anything that was asked")),
+            What::Own(_) | What::Search(_) => return Err(unread("anything that was asked")),
         }))
     }
 
@@ -955,6 +973,7 @@ impl Exchange {
             What::Rest { call, .. } => (call.op.extra == Extra::Log, call.op.method == "GET"),
             What::Graph { .. } => (false, true),
             What::Own(_) => (false, false),
+            What::Search(_) => (false, true),
         };
         // what a deletion answers with; a read has something to say
         if r.body.is_empty() && good && !reads {
@@ -1047,6 +1066,10 @@ impl Exchange {
                 if call.op.method == "GET" {
                     out.next = next_page(r.link)?.map(|n| call.target_of_page(&n));
                 }
+            }
+            What::Search(search) if good => {
+                search.judge(&mut v)?;
+                out.next = next_page(r.link)?.map(|n| search.target_of_page(&n));
             }
             // GraphQL says 200 to everything
             What::Graph { op, number, .. } if r.status == 200 => {

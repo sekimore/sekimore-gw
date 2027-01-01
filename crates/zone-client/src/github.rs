@@ -10,7 +10,7 @@ use crate::api::{FAILED, Fail, USAGE, fail};
 use crate::args::Args;
 use crate::go::{Go, List, Part};
 use crate::show::{self, at, int, raw};
-use crate::{board, release, text, write};
+use crate::{board, release, search, text, write};
 
 /// Words, options and what it does.
 pub const COMMANDS: [(&str, &str, &str); 14] = [
@@ -91,7 +91,7 @@ pub const CI_LOG: (&str, &str, &str) = (
     "Show a job log from the end. --before pages further back",
 );
 /// What the 0.3 gateway had and the service has not.
-pub const GONE: [&str; 2] = ["search", "security"];
+pub const GONE: [&str; 1] = ["security"];
 
 pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
     COMMANDS
@@ -100,6 +100,7 @@ pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'sta
         .chain(&write::COMMANDS)
         .chain(&board::COMMANDS)
         .chain(&release::COMMANDS)
+        .chain(&search::COMMANDS)
 }
 
 /// The operation that a command of 0.3's form stands or falls with.
@@ -155,6 +156,7 @@ pub fn op_of(own: &str) -> &'static str {
         "release view" => "release.by_tag",
         "release create" => "release.create",
         "release edit" => "release.edit",
+        "search" => "search.issues",
         _ => "",
     }
 }
@@ -225,6 +227,7 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
         "repo vocabulary" => vocabulary(go, args).await,
         w if w.starts_with("release ") => return release::run(go, words, args).await,
         w if w.starts_with("project ") => return board::run(go, words, args).await,
+        "search" => return search::run(go, words, args).await,
         _ => return write::run(go, words, args).await,
     })
 }
@@ -285,7 +288,7 @@ async fn milestones(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         line: &line,
         none: format!("no {} milestones", text::line(&state)),
     };
-    go.list(part, list, &|_, _| None).await
+    go.list(part, list, &|_, _, _| None).await
 }
 
 pub async fn pull(go: &Go<'_, '_>, number: u64) -> Result<Value, Fail> {
@@ -456,7 +459,7 @@ async fn pr_list(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         line: &line,
         none: format!("no {} pull requests", text::line(&state)),
     };
-    go.list(part, list, &|_, _| None).await
+    go.list(part, list, &|_, _, _| None).await
 }
 
 async fn issue_list(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
@@ -495,7 +498,7 @@ async fn issue_list(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         line: &line,
         none: format!("no {} issues", text::line(&state)),
     };
-    go.list(part, list, &|_, _| None).await
+    go.list(part, list, &|_, _, _| None).await
 }
 
 /// What is read of each of the lists a discussion is in.
@@ -644,7 +647,7 @@ async fn pr_files(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         line: &show::file_line,
         none: format!("PR #{number} touches no files"),
     };
-    let tail = |files: &[Value], more: bool| {
+    let tail = |files: &[Value], more: bool, _: Option<u64>| {
         let sum = |p| files.iter().map(|f| int(f, p)).sum::<u64>();
         Some(format!(
             "{}{} files, +{} -{}. sekimore github pr diff --number {number} --path <path>",

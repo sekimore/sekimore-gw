@@ -3,6 +3,7 @@
 use super::graphql::{About, GRAPH_OPS, GraphOp};
 use super::ops::{Extra, Kind, Needs, OPS, Op};
 use super::own::{OWN_OPS, OwnOp};
+use super::search;
 use super::{MASK, call};
 use crate::rules::Forge;
 
@@ -192,12 +193,29 @@ fn own(o: &'static OwnOp) -> Described {
     }
 }
 
+/// A search is of the repositories that permit it, not of one.
+fn search() -> Described {
+    Described {
+        name: search::NAME,
+        about: about(search::NAME),
+        permission: search::PERMISSION.into(),
+        or_permissions: vec![],
+        permission_note: Some("on the repositories that permit it; the query is limited to them"),
+        reply: "json",
+        args: search::FIELDS
+            .iter()
+            .map(|(n, k, required)| arg(search::NAME, n, *k, *required))
+            .collect(),
+    }
+}
+
 /// All operations.
 pub fn operations() -> Vec<Described> {
     OPS.iter()
         .map(rest)
         .chain(GRAPH_OPS.iter().map(graph))
         .chain(OWN_OPS.iter().map(own))
+        .chain([search()])
         .collect()
 }
 
@@ -366,6 +384,10 @@ const ABOUT: &[(&str, &str)] = &[
     ),
     ("release.create", "Make a release of a tag that is pushed"),
     ("release.edit", "Change a release, or publish a draft"),
+    (
+        "search.issues",
+        "Search issues and pull requests of the repositories that permit it",
+    ),
     ("repo.view", "Show the repository"),
     ("repo.branches", "List branches"),
     ("repo.branch", "Show a branch and whether it is protected"),
@@ -489,6 +511,12 @@ fn help(op: &str, name: &str) -> &'static str {
         ("repo", _, "since") => "Only after this time, as 2026-01-31T00:00:00Z",
         ("repo", _, "until") => "Only before this time, as 2026-01-31T00:00:00Z",
         ("repo", _, "branch") => "The name of the branch",
+        ("search", _, "query") => {
+            "In GitHub's search syntax, such as is:open label:bug. The repositories are added to it"
+        }
+        ("search", _, "owner") => {
+            "Of whose repositories; needed when they are of more than one owner"
+        }
         ("project", _, "archived") => "only: the archived items; include: these too",
         ("project", _, "item_id") => "The id of the item, from project.list",
         ("project", _, "field_id") => "The id of the field, from project.fields",

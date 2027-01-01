@@ -182,5 +182,5 @@ async fn list(go: &mut Go<'_, '_>, args: &mut Args) -> Result<(), Fail> {
         line: &line,
         none: "no releases".into(),
     };
-    go.list(part, l, &|_, _| None).await
+    go.list(part, l, &|_, _, _| None).await
 }

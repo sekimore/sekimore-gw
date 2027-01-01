@@ -2924,6 +2924,46 @@
       "permission_note": "by what the number is",
       "reply": "json",
       "requires": []
+    },
+    {
+      "about": "Search issues and pull requests of the repositories that permit it",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "In GitHub's search syntax, such as is:open label:bug. The repositories are added to it",
+          "kind": "string",
+          "name": "query",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Of whose repositories; needed when they are of more than one owner",
+          "kind": "string",
+          "name": "owner",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "The number of the page, from 1",
+          "kind": "int",
+          "name": "page",
+          "required": false
+        }
+      ],
+      "name": "search issues",
+      "permission": "search:read",
+      "permission_note": "on the repositories that permit it; the query is limited to them",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit search:read on no repository"
     }
   ],
   "features": [],
@@ -2937,7 +2977,8 @@
     "pr",
     "project",
     "release",
-    "repo"
+    "repo",
+    "search"
   ],
   "rules": {
     "api": "api.example",

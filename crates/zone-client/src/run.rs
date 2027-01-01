@@ -91,6 +91,14 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     };
     let words = words.join(" ");
     let is_github = service.name == "github";
+    // what follows `search` is the query, not more words of the command
+    let (words, query) = match words.strip_prefix("search ") {
+        Some(q) if is_github => ("search".to_string(), Some(q.to_string())),
+        _ => (words, None),
+    };
+    if let Some(q) = query {
+        args.set("query", q);
+    }
     if is_github && github::GONE.contains(&words.split(' ').next().unwrap_or_default()) {
         return fail(FAILED, format!("this gateway has no `github {words}`"));
     }
@@ -116,8 +124,8 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     }
     let mut repo = String::new();
     let of_board = words.starts_with("project ") && words != "project add-item";
-    if is_github && of_board {
-        // 0.3 took it here as well; a board has none
+    if is_github && (of_board || words == "search") {
+        // 0.3 took it here as well; a board has none, and a search is of all the repositories
         args.text("repo")?;
     } else if is_github && (own.is_some() || found.is_some_and(|c| c.has("repo"))) {
         repo = the_repo(

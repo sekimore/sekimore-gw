@@ -12,6 +12,7 @@ mod github;
 mod go;
 mod release;
 pub mod run;
+mod search;
 mod show;
 mod text;
 mod write;
