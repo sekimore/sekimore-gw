@@ -10,7 +10,7 @@ use crate::api::{FAILED, Fail, USAGE, fail};
 use crate::args::Args;
 use crate::go::{Go, List, Part};
 use crate::show::{self, at, int, raw};
-use crate::{board, release, search, text, write};
+use crate::{board, release, search, security, text, write};
 
 /// Words, options and what it does.
 pub const COMMANDS: [(&str, &str, &str); 14] = [
@@ -90,9 +90,6 @@ pub const CI_LOG: (&str, &str, &str) = (
     "--number <N> | --run-id <ID> | --job-id <ID> [--window 200] [--before <LINE>] [--json]",
     "Show a job log from the end. --before pages further back",
 );
-/// What the 0.3 gateway had and the service has not.
-pub const GONE: [&str; 1] = ["security"];
-
 pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
     COMMANDS
         .iter()
@@ -101,6 +98,7 @@ pub fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, &'sta
         .chain(&board::COMMANDS)
         .chain(&release::COMMANDS)
         .chain(&search::COMMANDS)
+        .chain(&security::COMMANDS)
 }
 
 /// The operation that a command of 0.3's form stands or falls with.
@@ -157,6 +155,9 @@ pub fn op_of(own: &str) -> &'static str {
         "release create" => "release.create",
         "release edit" => "release.edit",
         "search" => "search.issues",
+        "security alerts" => "security.alerts",
+        "security view" => "security.alert",
+        "security dismiss" | "security reopen" => "security.update",
         _ => "",
     }
 }
@@ -228,6 +229,7 @@ pub async fn run(go: &mut Go<'_, '_>, words: &str, args: &mut Args) -> Option<Re
         w if w.starts_with("release ") => return release::run(go, words, args).await,
         w if w.starts_with("project ") => return board::run(go, words, args).await,
         "search" => return search::run(go, words, args).await,
+        w if w.starts_with("security ") => return security::run(go, words, args).await,
         _ => return write::run(go, words, args).await,
     })
 }

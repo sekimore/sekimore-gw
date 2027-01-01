@@ -2127,6 +2127,155 @@
       "requires": []
     },
     {
+      "about": "List the Dependabot alerts of a repository",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "Only alerts in this state; all of them when left out",
+          "kind": "string",
+          "name": "state",
+          "required": false,
+          "values": [
+            "open",
+            "dismissed",
+            "fixed",
+            "auto_dismissed"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "What the list is ordered by",
+          "kind": "string",
+          "name": "sort",
+          "required": false,
+          "values": [
+            "created",
+            "updated"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Ascending or descending",
+          "kind": "string",
+          "name": "direction",
+          "required": false,
+          "values": [
+            "asc",
+            "desc"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Entries on a page, up to 100; 30 when left out",
+          "kind": "int",
+          "name": "per_page",
+          "required": false
+        },
+        {
+          "aliases": [],
+          "help": "Where the next page begins, as the page before says",
+          "kind": "string",
+          "name": "after",
+          "required": false
+        }
+      ],
+      "name": "security alerts",
+      "permission": "security:read",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit security:read on no repository"
+    },
+    {
+      "about": "Show a Dependabot alert",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the alert, from security.alerts",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        }
+      ],
+      "name": "security alert",
+      "permission": "security:read",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit security:read on no repository"
+    },
+    {
+      "about": "Dismiss a Dependabot alert with a reason, or open it again",
+      "allowed": false,
+      "args": [
+        {
+          "aliases": [],
+          "help": "The repository in full: org/app",
+          "kind": "string",
+          "name": "repo",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "The number of the alert, from security.alerts",
+          "kind": "int",
+          "name": "number",
+          "required": true
+        },
+        {
+          "aliases": [],
+          "help": "dismissed sets the alert aside, open puts it back",
+          "kind": "string",
+          "name": "state",
+          "required": true,
+          "values": [
+            "open",
+            "dismissed"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Why: fix_started, inaccurate, no_bandwidth, not_used or tolerable_risk. Needed to dismiss",
+          "kind": "string",
+          "name": "dismissed_reason",
+          "required": false,
+          "values": [
+            "fix_started",
+            "inaccurate",
+            "no_bandwidth",
+            "not_used",
+            "tolerable_risk"
+          ]
+        },
+        {
+          "aliases": [],
+          "help": "Why, in at most 280 characters",
+          "kind": "string",
+          "name": "dismissed_comment",
+          "required": false
+        }
+      ],
+      "name": "security update",
+      "permission": "security:dismiss",
+      "reply": "json",
+      "requires": [],
+      "why": "the approved rules permit security:dismiss on no repository"
+    },
+    {
       "about": "Show the repository",
       "allowed": true,
       "args": [
@@ -2978,7 +3127,8 @@
     "project",
     "release",
     "repo",
-    "search"
+    "search",
+    "security"
   ],
   "rules": {
     "api": "api.example",

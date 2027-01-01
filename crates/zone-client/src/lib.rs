@@ -13,6 +13,7 @@ mod go;
 mod release;
 pub mod run;
 mod search;
+mod security;
 mod show;
 mod text;
 mod write;

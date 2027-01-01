@@ -99,9 +99,6 @@ async fn command(argv: &[String], place: &Place, out: &mut Out<'_>) -> Result<()
     if let Some(q) = query {
         args.set("query", q);
     }
-    if is_github && github::GONE.contains(&words.split(' ').next().unwrap_or_default()) {
-        return fail(FAILED, format!("this gateway has no `github {words}`"));
-    }
     let d = Description::of(place, service).await?;
     let own = github::all().find(|c| is_github && c.0 == words);
     let found = d.find(&words);
