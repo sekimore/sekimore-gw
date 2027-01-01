@@ -768,7 +768,7 @@ impl http_body::Body for Checked {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.size.clone()
+        self.size
     }
 }
 
