@@ -64,7 +64,21 @@ pub enum Extra {
     IssueList,
     /// The answer is at another host, fetched without the credential
     Log,
+    /// A Dependabot alert is dismissed with a reason, or put back: the form of that is checked
+    /// before anything is sent
+    Alert,
 }
+
+/// What GitHub takes as the reason for dismissing an alert.
+pub const DISMISS_REASONS: &[&str] = &[
+    "fix_started",
+    "inaccurate",
+    "no_bandwidth",
+    "not_used",
+    "tolerable_risk",
+];
+/// GitHub's limit for the comment of a dismissal, in characters.
+pub const DISMISS_COMMENT_MAX: usize = 280;
 
 pub struct Op {
     pub name: &'static str,
@@ -92,6 +106,7 @@ const CI_READ: Needs = Any(&["ci:read"]);
 const CHECKS: Needs = Any(&["ci:read", "pr:read"]);
 const REPO_READ: Needs = Any(&["repo:read"]);
 const RELEASE_READ: Needs = Any(&["release:read"]);
+const SECURITY_READ: Needs = Any(&["security:read"]);
 
 const fn get(
     name: &'static str,
@@ -517,6 +532,41 @@ pub const OPS: &[Op] = &[
             ("draft", Flag),
             ("prerelease", Flag),
             ("make_latest", OneOf(&["true", "false", "legacy"])),
+        ],
+    ),
+    // Dependabot alerts. Hiding one makes a vulnerability stop being shown, which is another
+    // authority than seeing it: dismissing and reopening take `security:dismiss`
+    get(
+        "security.alerts",
+        "/dependabot/alerts",
+        SECURITY_READ,
+        &[
+            (
+                "state",
+                OneOf(&["open", "dismissed", "fixed", "auto_dismissed"]),
+            ),
+            ("sort", OneOf(&["created", "updated"])),
+            ORDER,
+            PER_PAGE,
+            AFTER,
+        ],
+    ),
+    get(
+        "security.alert",
+        "/dependabot/alerts/{number}",
+        SECURITY_READ,
+        NONE,
+    ),
+    send(
+        "security.update",
+        "PATCH",
+        "/dependabot/alerts/{number}",
+        Any(&["security:dismiss"]),
+        Alert,
+        &[
+            ("state", OneOf(&["open", "dismissed"])),
+            ("dismissed_reason", OneOf(DISMISS_REASONS)),
+            ("dismissed_comment", Text),
         ],
     ),
     // the repository

@@ -110,6 +110,7 @@ fn rest(o: &'static Op) -> Described {
     let must: &[&str] = match o.extra {
         Extra::NewPull => &["head", "base"],
         Extra::NewRelease => &["tag_name"],
+        Extra::Alert => &["state"],
         _ => &[],
     };
     let path = call::names(o.path).map(|n| match call::is_number(n) {
@@ -366,6 +367,15 @@ const ABOUT: &[(&str, &str)] = &[
     ),
     ("release.create", "Make a release of a tag that is pushed"),
     ("release.edit", "Change a release, or publish a draft"),
+    (
+        "security.alerts",
+        "List the Dependabot alerts of a repository",
+    ),
+    ("security.alert", "Show a Dependabot alert"),
+    (
+        "security.update",
+        "Dismiss a Dependabot alert with a reason, or open it again",
+    ),
     ("repo.view", "Show the repository"),
     ("repo.branches", "List branches"),
     ("repo.branch", "Show a branch and whether it is protected"),
@@ -489,6 +499,15 @@ fn help(op: &str, name: &str) -> &'static str {
         ("repo", _, "since") => "Only after this time, as 2026-01-31T00:00:00Z",
         ("repo", _, "until") => "Only before this time, as 2026-01-31T00:00:00Z",
         ("repo", _, "branch") => "The name of the branch",
+        ("security", "security.alerts", "state") => {
+            "Only alerts in this state; all of them when left out"
+        }
+        ("security", _, "number") => "The number of the alert, from security.alerts",
+        ("security", _, "state") => "dismissed sets the alert aside, open puts it back",
+        ("security", _, "dismissed_reason") => {
+            "Why: fix_started, inaccurate, no_bandwidth, not_used or tolerable_risk. Needed to dismiss"
+        }
+        ("security", _, "dismissed_comment") => "Why, in at most 280 characters",
         ("project", _, "archived") => "only: the archived items; include: these too",
         ("project", _, "item_id") => "The id of the item, from project.list",
         ("project", _, "field_id") => "The id of the field, from project.fields",

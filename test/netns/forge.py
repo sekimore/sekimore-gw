@@ -14,6 +14,9 @@ To start with there are pull request 1 (from the branch "topic"), the issues 2 t
 orgs/org/projects/3 with 5 items, users/me/projects/3 with none, the milestone "1.0", and one run of a workflow for each commit,
 whose job failed; its log is at LOG_HOST. A comment with the text "break" is made and answered with
 half a reply, one with "html" with no JSON, one with "502" with that status; the issue 666 is no JSON, and 429 is over the rate limit.
+There are the Dependabot alerts 1 to 5, of which 2 is dismissed and 4 is fixed. They are listed by a cursor of their own
+("after": "c" and the number of those before), as GitHub does it. While there is a file DIR/noscope every path of them is
+answered with 403, as for a sign-in without the scope security_events.
 """
 
 import json
@@ -66,6 +69,25 @@ for k in range(2, 8):
 board = [("PVTI_%d" % k, k) for k in range(2, 7)]
 archived = set()
 releases = []
+
+
+def new_alert(n, state, package):
+    a = {"number": n, "state": state, "url": "https://api.example/repos/%s/dependabot/alerts/%d" % (REPO, n),
+         "html_url": "%ssecurity/dependabot/%d" % (URL, n), "created_at": WHEN, "updated_at": WHEN,
+         "dependency": {"package": {"ecosystem": "cargo", "name": package}, "manifest_path": "Cargo.lock", "scope": "runtime", "relationship": "transitive"},
+         "security_advisory": {"ghsa_id": "GHSA-aaaa-bbbb-%04d" % n, "cve_id": "CVE-2026-%05d" % n if n % 2 else None, "summary": "Problem in " + package,
+                               "severity": ["low", "medium", "high", "critical", "high"][n - 1]},
+         "security_vulnerability": {"package": {"ecosystem": "cargo", "name": package}, "vulnerable_version_range": "< 1.%d.0" % n,
+                                    "first_patched_version": {"identifier": "1.%d.0" % n} if n != 5 else None},
+         "dismissed_at": None, "dismissed_by": None, "dismissed_reason": None, "dismissed_comment": None, "fixed_at": None}
+    if state == "dismissed":
+        a.update({"dismissed_at": WHEN, "dismissed_by": ME, "dismissed_reason": "not_used", "dismissed_comment": "test only"})
+    alerts[n] = a
+
+
+alerts = {}
+for k, (state, package) in enumerate([("open", "serde"), ("dismissed", "tokio"), ("open", "rustls"), ("fixed", "regex"), ("open", "time")], 1):
+    new_alert(k, state, package)
 
 
 def pull(n):
@@ -272,6 +294,24 @@ def rest(method, path, q, b):
         return (200, {"name": m[1], "commit": {"sha": tip(m[1])}, "protected": False}) if tip(m[1]) else missing
     if m := is_("GET", r"/compare/(.+)\.\.\.(.+)"):
         return 200, {"status": "diverged" if git("merge-base", "--is-ancestor", m[1], m[2]) is None else "ahead"}
+    if re.match(r"/dependabot/alerts", path) and os.path.exists(DIR + "/noscope"):
+        return 403, {"message": "Resource not accessible by personal access token", "documentation_url": "https://docs.github.com/rest/dependabot/alerts"}
+    if is_("GET", "/dependabot/alerts"):
+        return 200, [a for _, a in sorted(alerts.items(), reverse=True) if state in ("all", a["state"]) or "state" not in q]
+    if m := is_("GET", r"/dependabot/alerts/(\d+)"):
+        return (200, one(m, alerts)) if one(m, alerts) else missing
+    if m := is_("PATCH", r"/dependabot/alerts/(\d+)"):
+        a = one(m, alerts)
+        if not a:
+            return missing
+        if b.get("state") == "dismissed" and b.get("dismissed_reason") not in ("fix_started", "inaccurate", "no_bandwidth", "not_used", "tolerable_risk"):
+            return 422, {"message": "Invalid request.", "errors": ["dismissed_reason is not included in the list"]}
+        if b.get("state") == "open":
+            b = {"state": "open", "dismissed_at": None, "dismissed_by": None, "dismissed_reason": None, "dismissed_comment": None}
+        else:
+            b = {**b, "dismissed_at": WHEN, "dismissed_by": ME}
+        a.update(b)
+        return 200, a
     if is_("GET", r"/commits/[^/]+/check-runs"):
         run = {"id": 9, "name": "test", "status": "completed", "conclusion": "failure", "html_url": URL, "details_url": URL}
         return 200, {"total_count": 1, "check_runs": [run]}
@@ -320,7 +360,14 @@ class Forge(Web):
             code, v = r or (404, {"message": "Not Found"})
             text = None if v is None else json.dumps(v)
         links = []
-        if isinstance(v, list):
+        if isinstance(v, list) and path.endswith("/dependabot/alerts"):
+            # a cursor, not a page number
+            at, per = int(q.get("after", "c0")[1:]), int(q.get("per_page", 30))
+            if at + per < len(v):
+                more = urllib.parse.urlencode({**{k: x for k, x in q.items() if k != "page"}, "after": "c%d" % (at + per)})
+                links = [("Link", '<https://%s%s?%s>; rel="next"' % (host, path, more))]
+            text = json.dumps(v[at:at + per])
+        elif isinstance(v, list):
             page, per = int(q.get("page", 1)), int(q.get("per_page", 30))
             if page * per < len(v):
                 more = urllib.parse.urlencode({**q, "page": page + 1})
