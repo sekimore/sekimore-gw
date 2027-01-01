@@ -17,6 +17,7 @@
 //!   add: ["*.cloud.example", "deploy.example:22"]
 //!   remove: [pypi.org]
 //! secrets: {}                          # see `secrets`
+//! model_credentials: {}                # see `models`
 //! git_signing: true                    # git in the sandbox can have its commits signed
 //! ```
 //!
@@ -42,6 +43,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
+use crate::models::{ModelBinding, Models};
 use crate::secrets::{Binding, Secrets};
 use crate::yaml::{self, one_line, shown};
 use crate::{ConfigError, parse_tcp};
@@ -66,6 +68,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
     "allow_private",
     "forges",
     "secrets",
+    "model_credentials",
     "trusted",
     "git_signing",
 ];
@@ -170,6 +173,8 @@ pub struct Project {
     pub forges: Vec<RelayDoc>,
     #[serde(default)]
     secrets: Secrets,
+    #[serde(default)]
+    model_credentials: Models,
     #[serde(default)]
     pub trusted: Diff,
     #[serde(default)]
@@ -363,14 +368,16 @@ impl Project {
         check_schema(p.schema)?;
         let forges = crate::forges::count(&p.forges);
         let own = p.allow_domains.len() + p.allow_tcp.len() + p.allow_private.len();
-        check_count(own + p.trusted.len() + forges)?;
+        check_count(own + p.trusted.len() + forges + p.model_credentials.len())?;
         // every entry is checked, also those the tenant at hand does not use
         p.base()?;
         p.trusted.layer("trusted")?;
         p.relays()?;
         p.secrets.check()?;
+        p.model_credentials.check()?;
         for trusted in [false, true] {
             p.secrets(trusted)?;
+            p.models(trusted)?;
         }
         Ok(p)
     }
@@ -380,6 +387,16 @@ impl Project {
         let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
         let allows = |h: &str| opens_web(&base, h) || trusted && opens_web(&diff, h);
         self.secrets.of_zone(trusted, allows, &self.relays()?)
+    }
+
+    /// The credentials for model providers of one zone. That a host gets one does not open it.
+    pub fn models(&self, trusted: bool) -> Result<Vec<ModelBinding>, ConfigError> {
+        let (base, diff) = (self.base()?, self.trusted.layer("trusted")?);
+        let allows = |h: &str| opens_web(&base, h) || trusted && opens_web(&diff, h);
+        let secrets = self.secrets(trusted)?;
+        let taken = |h: &str| secrets.iter().any(|b| b.host == h);
+        self.model_credentials
+            .of_zone(trusted, allows, taken, &self.relays()?)
     }
 
     /// The forges, whichever zone they are for: `forges_of` has those of one.

@@ -13,6 +13,7 @@ mod scan;
 mod secrets;
 mod serve;
 mod signing;
+mod sigv4;
 mod tenant;
 mod terminate;
 mod upstream;

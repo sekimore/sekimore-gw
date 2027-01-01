@@ -351,6 +351,7 @@ pub fn changes(
     }
     private_changes(approved, requested, s, project, &mut out)?;
     secret_changes(approved, requested, &mut out)?;
+    model_changes(approved, requested, &mut out)?;
     Ok(out)
 }
 
@@ -420,6 +421,37 @@ fn secret_changes(
         let change = |entry: &String, effect| Change {
             line: Line {
                 key: "secrets",
+                entry: entry.clone(),
+            },
+            effect,
+            weight: None,
+            forge: None,
+        };
+        let gone = old.iter().filter(|l| !new.contains(l));
+        out.removed.extend(gone.map(|l| change(l, Effect::Closes)));
+        let come = new.iter().filter(|l| !old.contains(l));
+        let before = out.added.len();
+        out.added.extend(come.map(|l| change(l, Effect::Opens)));
+        out.opens |= out.added.len() > before;
+    }
+    Ok(())
+}
+
+/// The same for the credentials of model providers.
+fn model_changes(
+    approved: Option<&Project>,
+    requested: &Project,
+    out: &mut Changes,
+) -> Result<(), ConfigError> {
+    for trusted in [false, true] {
+        let lines = |p: &Project| -> Result<Vec<String>, ConfigError> {
+            let all = p.models(trusted)?;
+            Ok(all.iter().map(|b| b.line(trusted)).collect())
+        };
+        let (old, new) = (approved.map_or(Ok(Vec::new()), lines)?, lines(requested)?);
+        let change = |entry: &String, effect| Change {
+            line: Line {
+                key: "model_credentials",
                 entry: entry.clone(),
             },
             effect,

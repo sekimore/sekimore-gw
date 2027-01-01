@@ -79,7 +79,7 @@ const NOT_FOR_SECRETS: &[&str] = &[
 ];
 
 impl As {
-    fn parse(s: &str) -> Option<As> {
+    pub(crate) fn parse(s: &str) -> Option<As> {
         let printable = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(is_word);
         match s.split_once(':') {
             None => match s {
@@ -115,6 +115,12 @@ fn is_forge(host: &str) -> bool {
 fn is_near(f: &Relay, host: &str) -> bool {
     let under = |of: &str| host.strip_suffix(of).is_some_and(|s| s.ends_with('.'));
     f.log_hosts.allows_normalized(host) || under(&f.host) || under(&f.api)
+}
+
+/// Whether a token for a forge could be worth something there, though it is not one of its git
+/// and API hosts.
+pub(crate) fn belongs_to_forge(host: &str, forges: &[Arc<Relay>]) -> bool {
+    is_forge(host) || forges.iter().any(|f| is_near(f, host))
 }
 
 fn is_word(b: u8) -> bool {
