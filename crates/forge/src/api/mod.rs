@@ -506,11 +506,14 @@ impl Exchange {
 
     /// What the forge is known not to give to every kind of credential. The gateway does not know
     /// which kind the person has.
-    fn hint(&self, status: u16) -> Option<&'static str> {
+    fn hint(&self, status: u16, body: &[u8]) -> Option<&'static str> {
         match &self.what {
             What::Rest { call, .. } if call.op.name == "ci.checks" => Some(CHECKS_HINT),
-            // a 404 is an alert that is not there
-            What::Rest { call, .. } if call.op.name.starts_with("security.") && status == 403 => {
+            // a 404 is an alert that is not there; a 403 of another kind says so itself (a limit,
+            // alerts that are off)
+            What::Rest { call, .. }
+                if call.op.name.starts_with("security.") && status == 403 && lacks_scope(body) =>
+            {
                 Some(SECURITY_HINT)
             }
             What::Own(own) if own.is_of_two_owners() => Some(OWNERS_HINT),
@@ -580,7 +583,7 @@ impl Exchange {
             return Err(Denied::new("no_ref", why));
         }
         if matches!(r.status, 403 | 404) {
-            if let Some(hint) = self.hint(r.status) {
+            if let Some(hint) = self.hint(r.status, r.body) {
                 let answer = self.answer(r, redactor)?;
                 return Ok(Step::Answer(match answer.status {
                     403 | 404 => hinted(answer, hint),
@@ -1179,7 +1182,8 @@ fn get(owner: &str, target: String) -> Request {
 }
 
 const CHECKS_HINT: &str = "This may not be possible with a fine-grained token. ci.runs with head_sha, and ci.jobs, show what GitHub Actions did";
-const SECURITY_HINT: &str = "A sign-in without the security_events scope gets this, and so does a repository with Dependabot alerts turned off. For the first the person has to sign in again with security_events; for the second nothing here helps";
+const SECURITY_HINT: &str =
+    "The sign-in may lack the security_events scope: the person has to sign in again with it";
 const OWNERS_HINT: &str = "This may not be possible with a fine-grained token, which is for one owner: here two have to permit it";
 const BOARD_HINT: &str = "A board of a person may not be reachable with a fine-grained token";
 
@@ -1374,6 +1378,13 @@ fn tag_request(repo: &Repo, tag: &str) -> Result<Step, Denied> {
         repo.owner(),
         format!("/repos/{}/git/ref/tags/{}", repo.name, path_of(tag)),
     ))
+}
+
+/// Whether a 403 of the forge says that the credential cannot reach this, as it does for a token
+/// without the scope: not a limit, and not alerts that are turned off.
+fn lacks_scope(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("not accessible by") || text.contains("scope")
 }
 
 /// A dismissal has one of GitHub's reasons and a comment of up to 280 characters; an alert that

@@ -2751,12 +2751,17 @@ fn alerts_are_read_with_security_read_and_changed_only_with_security_dismiss() {
         .kind(),
         "not_permitted"
     );
-    // a read-only repository (org/docs) has no dismiss, though it is permitted for all
+    // a read-only repository (org/docs) has no dismiss, though it is permitted for all: the rules
+    // take a write from it, so the refusal is of the permission (the REST operations have no
+    // repo_read_only; that is of git) and names the repository
     let body = json!({"state": "open"});
     let target = "/repos/org/docs/dependabot/alerts/2";
-    assert_eq!(
-        http(&f, "PATCH", target, body, unasked).kind(),
-        "not_permitted"
+    let r = http(&f, "PATCH", target, body, unasked);
+    assert_eq!(r.kind(), "not_permitted");
+    let why = r.end.unwrap_err().message;
+    assert!(
+        why.contains("security:dismiss") && why.contains("org/docs"),
+        "{why}"
     );
     let target = "/repos/org/app/dependabot/alerts/2";
     let body = json!({"state": "dismissed", "dismissed_reason": "not_used", "dismissed_comment": "test only"});
@@ -2931,6 +2936,17 @@ fn a_403_of_the_forge_for_the_scope_is_told_from_one_for_the_rules() {
     assert!(
         message.contains("security_events") && message.contains("sign in again"),
         "{message}"
+    );
+    // a 403 that says something else has no hint: alerts that are off say so themselves
+    let off = says(
+        403,
+        r#"{"message":"Dependabot alerts are disabled for this repository."}"#,
+        None,
+    );
+    let v: Value = serde_json::from_slice(&off.end.unwrap().body).unwrap();
+    assert_eq!(
+        v["message"],
+        "Dependabot alerts are disabled for this repository."
     );
     // a limit says so and is not taken for a missing scope
     let r = says(
