@@ -542,13 +542,18 @@ async fn bedrock_is_signed_again_with_the_real_credential() {
         assert_eq!(seen.body, INVOKE_BODY);
         assert_eq!(seen.header("x-amz-security-token"), Some(TOKEN));
         assert_eq!(seen.header(AMZ_SHA256).is_some(), with_hash);
+        // framed as the zone framed it
+        let len = INVOKE_BODY.len().to_string();
+        assert_eq!(seen.header("content-length"), Some(len.as_str()));
+        assert_eq!(seen.header("transfer-encoding"), None);
         assert!(seen.header("authorization").unwrap().contains(AKID));
         let all = seen.text();
         for p in ["access_key_id", "secret_access_key", "session_token"] {
             assert!(!all.contains(ph[p].as_str().unwrap()), "{p} in {all}");
         }
     }
-    // the control plane: reading the lists
+    // the control plane: reading the lists, signed as the JavaScript SDK does, with the hash
+    let empty = sigv4::sha256_hex(b"");
     let r = request(
         Method::GET,
         CONTROL,
@@ -563,8 +568,8 @@ async fn bedrock_is_signed_again_with_the_real_credential() {
             query: "byProvider=anthropic",
             region: "us-east-1",
             service: "bedrock",
-            payload_hash: &sigv4::sha256_hex(b""),
-            headers: &[],
+            payload_hash: &empty,
+            headers: &[(AMZ_SHA256, &empty)],
         },
         &sigv4::Keys {
             access_key_id: s("access_key_id").as_bytes(),
@@ -576,11 +581,16 @@ async fn bedrock_is_signed_again_with_the_real_credential() {
     let r = r
         .header("x-amz-date", signed.amz_date)
         .header("x-amz-security-token", s("session_token"))
+        .header(AMZ_SHA256, &empty)
         .header("authorization", signed.authorization.as_str())
         .body(Full::new(Bytes::new()))
         .unwrap();
     let (status, _) = text(st.send(CONTROL, r).await).await;
     assert_eq!(status, 200);
+    let seen = st.seen().remove(0);
+    assert_eq!(seen.method, "GET");
+    assert_eq!(seen.header("transfer-encoding"), None);
+    assert_eq!(seen.header(AMZ_SHA256), Some(empty.as_str()));
     st.recorded();
 }
 

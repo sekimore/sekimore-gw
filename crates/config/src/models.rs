@@ -172,6 +172,11 @@ impl Models {
                 if credential_hosts(forges).any(|h| h == host) || belongs_to_forge(host, forges) {
                     return err(format!("{host} belongs to a forge"));
                 }
+                if is_aws(host) && bedrock_region(host).is_none() {
+                    return err(format!(
+                        "{host} is a host of AWS but not bedrock-runtime.REGION.amazonaws.com or bedrock.REGION.amazonaws.com: only those are held to model calls"
+                    ));
+                }
                 if !allows(host) {
                     return err(format!("{host} is not allowed for that zone"));
                 }
@@ -216,6 +221,16 @@ impl Models {
     pub(crate) fn len(&self) -> usize {
         self.0.iter().map(|(_, c)| c.to.len()).sum()
     }
+}
+
+/// Where a credential of AWS, or a key for Bedrock, could be worth something.
+fn is_aws(host: &str) -> bool {
+    ["amazonaws.com", "amazonaws.com.cn", "api.aws"]
+        .iter()
+        .any(|d| {
+            host.strip_suffix(d)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
 }
 
 pub fn is_name(name: &str) -> bool {
@@ -326,6 +341,26 @@ mod tests {
             (
                 "{a: {to: [API.anthropic.com], as: bearer}}",
                 "not a whole host name",
+            ),
+            (
+                "{a: {to: [s3.us-east-1.amazonaws.com], as: bearer}}",
+                "a host of AWS",
+            ),
+            (
+                "{a: {to: [bedrock-runtime-fips.us-east-1.amazonaws.com], as: bearer}}",
+                "a host of AWS",
+            ),
+            (
+                "{a: {to: [bedrock-agent-runtime.us-east-1.amazonaws.com], as: 'header:x-key'}}",
+                "a host of AWS",
+            ),
+            (
+                "{a: {to: [bedrock-runtime.cn-north-1.amazonaws.com.cn], as: bearer}}",
+                "a host of AWS",
+            ),
+            (
+                "{a: {to: [bedrock-mantle.us-east-1.api.aws], as: bearer}}",
+                "a host of AWS",
             ),
             (
                 "{a: {to: [api.other.example], as: bearer}}",

@@ -33,7 +33,7 @@ use sekimore_gw_core::bedrock_region;
 use sekimore_gw_handler::{Body, BoxError, Refusal, full};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::log::info;
@@ -55,6 +55,7 @@ const AMZ_DATE: &str = "x-amz-date";
 const AMZ_TOKEN: &str = "x-amz-security-token";
 const AMZ_SHA256: &str = "x-amz-content-sha256";
 const PLACEHOLDER: &str = "sekimore-placeholder-";
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// What the zone has in place of the values. Not secret: the zone has them.
 #[derive(Clone, PartialEq, Eq)]
@@ -315,9 +316,17 @@ impl Credentials {
         match self.prepare(b, tenant, r, now)? {
             Step::Done(r, used) => Ok((r, used)),
             Step::Hold(parts, body) => {
-                let bytes = self.hold(body).await?;
+                let t0 = std::time::Instant::now();
+                let (bytes, room) = self.hold(body).await?;
                 let hash = sigv4::sha256_hex(&bytes);
-                self.sign_aws(b, tenant, parts, full(bytes), hash, false, now)
+                let body = Held {
+                    bytes: Some(bytes),
+                    _room: room,
+                }
+                .boxed_unsync();
+                // holding took its time: the expiry and the date of the signature are of now
+                let now = now + t0.elapsed().as_secs();
+                self.sign_aws(b, tenant, parts, body, hash, false, now)
             }
         }
     }
@@ -373,6 +382,14 @@ impl Credentials {
                     Ok(None) => None,
                 };
                 match declared {
+                    Some(want) if body.is_end_stream() => {
+                        if want != EMPTY_SHA256 {
+                            return refuse(format!("the body is not what {AMZ_SHA256} says"));
+                        }
+                        let done =
+                            self.sign_aws(b, tenant, parts, full(Bytes::new()), want, true, now)?;
+                        Ok(Step::Done(done.0, done.1))
+                    }
                     Some(want) => {
                         let body = Checked::new(body, &want).boxed_unsync();
                         let done = self.sign_aws(b, tenant, parts, body, want, true, now)?;
@@ -507,7 +524,7 @@ impl Credentials {
     }
 
     /// The whole body, for its hash. Bodies held at once for the tenant have a limit together.
-    async fn hold(&self, body: Body) -> Result<Bytes, Denied> {
+    async fn hold(&self, body: Body) -> Result<(Bytes, OwnedSemaphorePermit), Denied> {
         let exact = body.size_hint().exact();
         if exact.is_some_and(|n| n > MAX_SIGNED_BODY as u64) {
             return Err(Denied::Refused(Refusal::new(
@@ -518,7 +535,7 @@ impl Credentials {
         let want = exact.map_or(MAX_SIGNED_BODY, |n| n as usize);
         let kib = u32::try_from(want.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
         let room = tokio::time::timeout(BODY_TIMEOUT, self.held.clone().acquire_many_owned(kib));
-        let Ok(Ok(_room)) = room.await else {
+        let Ok(Ok(room)) = room.await else {
             return Err(Denied::Failed(
                 "too many large requests to be signed at once".into(),
             ));
@@ -544,9 +561,36 @@ impl Credentials {
             Ok(Bytes::from(all))
         };
         match tokio::time::timeout(BODY_TIMEOUT, read).await {
-            Ok(r) => r,
+            Ok(r) => r.map(|b| (b, room)),
             Err(_) => Err(Denied::Failed("the body did not arrive in time".into())),
         }
+    }
+}
+
+/// A body held to be hashed, with its room among those of the tenant until it is sent.
+struct Held {
+    bytes: Option<Bytes>,
+    _room: OwnedSemaphorePermit,
+}
+
+impl http_body::Body for Held {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let b = self.bytes.take().filter(|b| !b.is_empty());
+        Poll::Ready(b.map(|b| Ok(Frame::data(b))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.bytes.as_ref().is_none_or(Bytes::is_empty)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.bytes.as_ref().map_or(0, |b| b.len() as u64))
     }
 }
 
@@ -575,8 +619,7 @@ fn zone_signed(
     };
     if said.service != "bedrock" || said.region != region {
         return Err(format!(
-            "signed for {}/{}; {name} is for bedrock in {region}",
-            said.service, said.region
+            "signed for another service or region; {name} is for bedrock in {region}"
         ));
     }
     let mut tokens = h.get_all(AMZ_TOKEN).iter();
@@ -657,20 +700,25 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// A body whose hash was signed as the zone said it is: if it is another, it does not come to
-/// its end, so the server never has a whole request.
+/// A body whose hash was signed as the zone said it is. Its last piece is held back until the
+/// hash is checked: if the body is another, that piece never goes, so the server never has a
+/// whole request. Its length stays what it was, so that it goes with `Content-Length` as before.
 struct Checked {
     body: Body,
     hash: Option<digest::Context>,
     want: String,
+    held: Option<Bytes>,
+    size: SizeHint,
 }
 
 impl Checked {
     fn new(body: Body, want: &str) -> Checked {
         Checked {
+            size: body.size_hint(),
             body,
             hash: Some(digest::Context::new(&digest::SHA256)),
             want: want.into(),
+            held: None,
         }
     }
 }
@@ -686,13 +734,17 @@ impl http_body::Body for Checked {
         let me = &mut *self;
         loop {
             let Some(hash) = me.hash.as_mut() else {
-                return Poll::Ready(None);
+                // checked: what was held back, then the end
+                return Poll::Ready(me.held.take().map(|d| Ok(Frame::data(d))));
             };
             match ready!(Pin::new(&mut me.body).poll_frame(cx)) {
                 Some(Ok(f)) => match f.into_data() {
+                    Ok(d) if d.is_empty() => continue,
                     Ok(d) => {
                         hash.update(&d);
-                        return Poll::Ready(Some(Ok(Frame::data(d))));
+                        if let Some(before) = me.held.replace(d) {
+                            return Poll::Ready(Some(Ok(Frame::data(before))));
+                        }
                     }
                     // trailers are not signed
                     Err(_) => continue,
@@ -700,24 +752,23 @@ impl http_body::Body for Checked {
                 Some(Err(e)) => return Poll::Ready(Some(Err(e))),
                 None => {
                     let got = me.hash.take().map(|h| sigv4::hex(h.finish().as_ref()));
-                    if got.as_deref() == Some(me.want.as_str()) {
-                        return Poll::Ready(None);
+                    if got.as_deref() != Some(me.want.as_str()) {
+                        // the zone's doing: its request fails, and that is logged with a limit
+                        me.held = None;
+                        let why = format!("the body is not what {AMZ_SHA256} says");
+                        return Poll::Ready(Some(Err(why.into())));
                     }
-                    // the zone's doing: its request fails, and that is logged with a limit
-                    let why = format!("the body is not what {AMZ_SHA256} says");
-                    return Poll::Ready(Some(Err(why.into())));
                 }
             }
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.hash.is_none()
+        self.hash.is_none() && self.held.is_none()
     }
 
     fn size_hint(&self) -> SizeHint {
-        // chunked: the end is not sent before it is checked
-        SizeHint::default()
+        self.size.clone()
     }
 }
 
@@ -879,11 +930,7 @@ pub async fn put(
     if p.kind != b.kind.name() {
         return refuse(
             422,
-            format!(
-                "{name} is of the kind {} in the rules, not {}",
-                b.kind.name(),
-                p.kind
-            ),
+            format!("kind: {name} is of the kind {} in the rules", b.kind.name()),
         );
     }
     let now = now_unix();
@@ -975,6 +1022,9 @@ pub async fn clear(
     name: &str,
     body: &[u8],
 ) -> Result<Value, Refused> {
+    if !sekimore_gw_config::models::is_name(name) {
+        return refuse(400, "not a name of a model credential");
+    }
     let c: Clear = read(body)?;
     let _turn = state.manage.turn(tenant).await;
     let rt = running(state, tenant, &c.instance).await?;
