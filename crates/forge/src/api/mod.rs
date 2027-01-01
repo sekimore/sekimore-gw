@@ -399,6 +399,10 @@ impl Exchange {
                     Some((Wait::Commit(name), Step::Send(q)))
                 }
             },
+            Extra::Alert => {
+                check_alert(&call)?;
+                None
+            }
             Extra::Merge => Some((
                 Wait::Pull,
                 at(format!("/pulls/{}", call.path_field("number"))),
@@ -502,9 +506,16 @@ impl Exchange {
 
     /// What the forge is known not to give to every kind of credential. The gateway does not know
     /// which kind the person has.
-    fn hint(&self) -> Option<&'static str> {
+    fn hint(&self, status: u16, body: &[u8]) -> Option<&'static str> {
         match &self.what {
             What::Rest { call, .. } if call.op.name == "ci.checks" => Some(CHECKS_HINT),
+            // a 404 is an alert that is not there; a 403 of another kind says so itself (a limit,
+            // alerts that are off)
+            What::Rest { call, .. }
+                if call.op.name.starts_with("security.") && status == 403 && lacks_scope(body) =>
+            {
+                Some(SECURITY_HINT)
+            }
             What::Own(own) if own.is_of_two_owners() => Some(OWNERS_HINT),
             _ => None,
         }
@@ -572,7 +583,7 @@ impl Exchange {
             return Err(Denied::new("no_ref", why));
         }
         if matches!(r.status, 403 | 404) {
-            if let Some(hint) = self.hint() {
+            if let Some(hint) = self.hint(r.status, r.body) {
                 let answer = self.answer(r, redactor)?;
                 return Ok(Step::Answer(match answer.status {
                     403 | 404 => hinted(answer, hint),
@@ -1171,6 +1182,8 @@ fn get(owner: &str, target: String) -> Request {
 }
 
 const CHECKS_HINT: &str = "This may not be possible with a fine-grained token. ci.runs with head_sha, and ci.jobs, show what GitHub Actions did";
+const SECURITY_HINT: &str =
+    "The sign-in may lack the security_events scope: the person has to sign in again with it";
 const OWNERS_HINT: &str = "This may not be possible with a fine-grained token, which is for one owner: here two have to permit it";
 const BOARD_HINT: &str = "A board of a person may not be reachable with a fine-grained token";
 
@@ -1365,6 +1378,47 @@ fn tag_request(repo: &Repo, tag: &str) -> Result<Step, Denied> {
         repo.owner(),
         format!("/repos/{}/git/ref/tags/{}", repo.name, path_of(tag)),
     ))
+}
+
+/// Whether a 403 of the forge says that the credential cannot reach this, as it does for a token
+/// without the scope: not a limit, and not alerts that are turned off.
+fn lacks_scope(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("not accessible by") || text.contains("scope")
+}
+
+/// A dismissal has one of GitHub's reasons and a comment of up to 280 characters; an alert that
+/// is put back has neither. GitHub checks the same, and its message names less.
+fn check_alert(call: &Call) -> Result<(), Denied> {
+    let text = |k: &str| call.text(k);
+    match text("state") {
+        Some("dismissed") => {
+            if text("dismissed_reason").is_none() {
+                return Err(bad(format!(
+                    "security.update needs dismissed_reason to dismiss an alert: one of {}",
+                    ops::DISMISS_REASONS.join(", ")
+                )));
+            }
+            let long = text("dismissed_comment")
+                .is_some_and(|c| c.chars().count() > ops::DISMISS_COMMENT_MAX);
+            if long {
+                return Err(bad(format!(
+                    "dismissed_comment is at most {} characters",
+                    ops::DISMISS_COMMENT_MAX
+                )));
+            }
+            Ok(())
+        }
+        Some("open") => {
+            if call.body.len() > 1 {
+                return Err(bad(
+                    "an alert that is put back takes no dismissed_reason and no dismissed_comment",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(bad("security.update needs state: dismissed or open")),
+    }
 }
 
 fn check_base(repo: &Repo, base: &str) -> Result<(), Denied> {

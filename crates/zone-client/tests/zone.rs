@@ -232,6 +232,22 @@ impl Zone {
         )
     }
 
+    /// The same for words that have an underscore of their own.
+    async fn argv(&self, args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let o = Out {
+            out: &mut out,
+            err: &mut err,
+        };
+        let code = run(&args, &self.place, o).await;
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
     async fn good(&self, line: &str) -> String {
         let (code, out, err) = self.sh(line).await;
         assert_eq!((code, err.as_str()), (0, ""), "{line}: {out}");
@@ -1749,5 +1765,296 @@ async fn a_parent_this_zone_may_not_read_is_not_named() {
         z.good(&format!("github issue view --number 3 {R}"))
             .await
             .contains("#7")
+    );
+}
+
+/// A Dependabot alert as GitHub sends it (from memory, cut down). Newest first, so the first of
+/// `n` is numbered `n`.
+fn alert(number: u64, state: &str) -> Value {
+    let mut v = json!({
+        "number": number, "state": state,
+        "dependency": {"package": {"ecosystem": "cargo", "name": format!("crate{number}")}, "manifest_path": "Cargo.lock", "scope": "runtime"},
+        "security_advisory": {"ghsa_id": format!("GHSA-{number}"), "cve_id": null, "summary": "Bad thing", "severity": "high"},
+        "security_vulnerability": {"first_patched_version": {"identifier": "1.2.3"}},
+        "html_url": format!("https://git.example/org/app/security/dependabot/{number}"),
+        "dismissed_reason": null,
+    });
+    if state == "dismissed" {
+        v["dismissed_reason"] = "not_used".into();
+    }
+    v
+}
+
+/// Alerts in pages that Dependabot marks by a cursor of its own: no page numbers.
+fn alerts(a: &Value, total: u64) -> Reply {
+    let per = a["per_page"].as_u64().unwrap_or(30);
+    let from: u64 = a["after"]
+        .as_str()
+        .map_or(0, |c| c.strip_prefix("cursor:").unwrap().parse().unwrap());
+    let end = (from + per).min(total);
+    let items: Vec<Value> = (from..end).map(|i| alert(total - i, "open")).collect();
+    let mut r = ok(json!(items));
+    if end < total {
+        r.link = Some(format!(
+            "<https://api.example/x?per_page={per}&after=cursor%3A{end}>; rel=\"next\""
+        ));
+    }
+    r
+}
+
+#[tokio::test]
+async fn alerts_are_listed_a_page_at_a_time_by_dependabots_cursor() {
+    let total = std::sync::atomic::AtomicU64::new(0);
+    let total = Arc::new(total);
+    let t = total.clone();
+    let z = zone(None, move |op, a| {
+        assert_eq!(op, "security.alerts");
+        alerts(a, t.load(Ordering::Relaxed))
+    })
+    .await;
+    let row = |n: u64| {
+        format!(
+            "#{n} [high] cargo/crate{n} Cargo.lock (runtime) GHSA-{n} fixed in 1.2.3 — Bad thing\n"
+        )
+    };
+    // none
+    assert_eq!(
+        z.good(&format!("github security alerts {R}")).await,
+        "no open Dependabot alerts in org/app\n"
+    );
+    assert_eq!(
+        z.good(&format!("github security alerts --state dismissed {R}"))
+            .await,
+        "no dismissed Dependabot alerts in org/app\n"
+    );
+    let (code, out, _) = z.sh(&format!("github security alerts --json {R}")).await;
+    assert_eq!((code, out.trim()), (0, "[]"));
+    // exactly a page: nothing about more
+    total.store(100, Ordering::Relaxed);
+    let out = z.good(&format!("github security alerts {R}")).await;
+    assert_eq!(out.lines().count(), 100);
+    assert!(
+        out.starts_with(&row(100)) && out.ends_with(&row(1)),
+        "{out}"
+    );
+    {
+        let asked = z.asked.lock().unwrap();
+        let last = asked.last().unwrap();
+        assert_eq!(last.1["per_page"], 100);
+        assert_eq!(last.1["state"], "open");
+        assert_eq!(last.1["direction"], "desc");
+    }
+    // more pages: the last line names --after, with the cursor as Dependabot gave it
+    total.store(150, Ordering::Relaxed);
+    let out = z.good(&format!("github security alerts {R}")).await;
+    assert_eq!(out.lines().count(), 101);
+    let more =
+        "(more on GitHub: --after cursor:100.0.100 for the next page, or --all for every page)\n";
+    assert!(out.ends_with(more), "{out}");
+    // the last page
+    let out = z
+        .good(&format!(
+            "github security alerts --after cursor:100.0.100 {R}"
+        ))
+        .await;
+    assert_eq!(out.lines().count(), 50);
+    assert!(out.starts_with(&row(50)) && out.ends_with(&row(1)), "{out}");
+    // a smaller page, and the rest of it by --all
+    let out = z
+        .good(&format!("github security alerts --limit 2 {R}"))
+        .await;
+    assert_eq!(
+        out,
+        row(150)
+            + &row(149)
+            + "(more on GitHub: --after cursor:2.0.2 for the next page, or --all for every page)\n"
+    );
+    let (code, out, _) = z
+        .sh(&format!("github security alerts --all --json {R}"))
+        .await;
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((code, v.as_array().unwrap().len()), (0, 150));
+    assert_eq!(v[0]["number"], 150);
+    assert_eq!(v[0]["fixed_in"], "1.2.3");
+    assert!(v[0].get("cve_id").is_none());
+    // `all` asks for no state
+    z.good(&format!("github security alerts --state all --limit 1 {R}"))
+        .await;
+    assert!(
+        z.asked
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1
+            .get("state")
+            .is_none()
+    );
+    // a cursor that the command did not print is refused, and nothing is asked
+    let before = z.asked.lock().unwrap().len();
+    for bad in [
+        "after=x&state=all",
+        "cursor:100",
+        "100.0.0",
+        "x.200.100",
+        "",
+    ] {
+        if bad.is_empty() {
+            continue;
+        }
+        let (code, err) = z
+            .bad(&format!("github security alerts --after {bad} {R}"))
+            .await;
+        assert_eq!(code, 1, "{bad}");
+        assert!(err.contains("--after takes the cursor"), "{bad}: {err}");
+    }
+    assert_eq!(z.asked.lock().unwrap().len(), before);
+    let (code, err) = z
+        .bad(&format!("github security alerts --state merged {R}"))
+        .await;
+    assert!(code == 2 && err.contains("--state is open"), "{err}");
+}
+
+#[tokio::test]
+async fn an_alert_is_shown_and_set_aside_with_a_reason() {
+    let z = zone(None, |op, a| match op {
+        "security.alert" => ok(alert(a["number"].as_u64().unwrap(), "dismissed")),
+        "security.update" => {
+            let mut v = alert(a["number"].as_u64().unwrap(), "open");
+            if a["state"] == "dismissed" {
+                v = alert(a["number"].as_u64().unwrap(), "dismissed");
+                v["dismissed_reason"] = a["dismissed_reason"].clone();
+            }
+            ok(v)
+        }
+        _ => unreachable!("{op}"),
+    })
+    .await;
+    assert_eq!(
+        z.good(&format!("github security view --number 7 {R}"))
+            .await,
+        "#7 [high] cargo/crate7 Cargo.lock (runtime) GHSA-7 fixed in 1.2.3 [dismissed: not_used] — Bad thing\nhttps://git.example/org/app/security/dependabot/7\n"
+    );
+    let v: Value = serde_json::from_str(
+        &z.good(&format!("github security view --number 7 --json {R}"))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            v["state"].as_str(),
+            v["url"].as_str(),
+            v["package"].as_str()
+        ),
+        (
+            Some("dismissed"),
+            Some("https://git.example/org/app/security/dependabot/7"),
+            Some("crate7")
+        )
+    );
+    let (code, out, err) = z
+        .argv(&[
+            "github",
+            "security",
+            "dismiss",
+            "--number",
+            "7",
+            "--reason",
+            "not_used",
+            "--comment",
+            "test only",
+            R.split(' ').next().unwrap(),
+            "org/app",
+        ])
+        .await;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "dismissed alert #7 (not_used)\n", "")
+    );
+    let sent = z.asked.lock().unwrap().last().unwrap().clone();
+    assert_eq!(sent.0, "security.update");
+    assert_eq!(
+        sent.1,
+        json!({"repo": "org/app", "number": 7, "state": "dismissed", "dismissed_reason": "not_used", "dismissed_comment": "test only"})
+    );
+    assert_eq!(
+        z.good(&format!("github security reopen --number 7 {R}"))
+            .await,
+        "reopened alert #7\n"
+    );
+    let sent = z.asked.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        sent.1,
+        json!({"repo": "org/app", "number": 7, "state": "open"})
+    );
+    // refused before anything is sent
+    let before = z.asked.lock().unwrap().len();
+    let long = "x".repeat(281);
+    for (args, want) in [
+        (vec!["--number", "7"], "--reason is missing"),
+        (
+            vec!["--number", "7", "--reason", "meh"],
+            "--reason is one of fix_started",
+        ),
+        (
+            vec!["--number", "7", "--reason", "not_used", "--comment", &long],
+            "--comment is at most 280",
+        ),
+        (vec!["--reason", "not_used"], "--number is missing"),
+    ] {
+        let mut argv = vec!["github", "security", "dismiss", "--repo", "org/app"];
+        argv.extend(args.iter());
+        let (code, out, err) = z.argv(&argv).await;
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    assert_eq!(z.asked.lock().unwrap().len(), before);
+    // a comment of 280 characters is the most there is, counted in characters
+    let comment = "é".repeat(280);
+    let (code, _, err) = z
+        .argv(&[
+            "github",
+            "security",
+            "dismiss",
+            "--number",
+            "7",
+            "--reason",
+            "fix_started",
+            "--comment",
+            &comment,
+            "--repo",
+            "org/app",
+        ])
+        .await;
+    assert_eq!((code, err.as_str()), (0, ""));
+}
+
+#[tokio::test]
+async fn a_403_for_the_scope_is_not_the_rules_refusal() {
+    let z = zone(None, |_, a| {
+        if a["repo"] == "org/x" {
+            text(403, &json!({"message": "sekimore-gw: security:dismiss is not permitted on org/x by the approved rules", "kind": "not_permitted"}).to_string())
+        } else {
+            text(403, &json!({"message": "Resource not accessible by personal access token (sekimore-gw: A sign-in without the security_events scope gets this, and so does a repository with Dependabot alerts turned off. For the first the person has to sign in again with security_events; for the second nothing here helps)", "kind": "upstream"}).to_string())
+        }
+    })
+    .await;
+    let (code, err) = z.bad("github security alerts --repo org/app").await;
+    assert_eq!(code, 1);
+    assert!(
+        err.starts_with("sekimore: HTTP 403: Resource not accessible"),
+        "{err}"
+    );
+    assert!(
+        err.contains("security_events") && !err.contains("denied:"),
+        "{err}"
+    );
+    let (code, err) = z
+        .bad("github security reopen --number 7 --repo org/x")
+        .await;
+    assert_eq!(code, 1);
+    assert!(
+        err.starts_with("sekimore: denied: sekimore-gw: security:dismiss is not permitted"),
+        "{err}"
     );
 }

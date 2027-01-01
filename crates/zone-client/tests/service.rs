@@ -650,6 +650,154 @@ async fn a_branch_that_may_not_go_keeps_the_pull_request_open() {
     .await;
 }
 
+/// `RULES` with the alerts: read on both, and the dismissal only where the repository is read-write.
+fn rules_with_alerts() -> String {
+    RULES.replace("repo:read,", "repo:read, security:read, security:dismiss,")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts() {
+    let w = world("alerts", &rules_with_alerts()).await;
+    let row = |n: u64| match n {
+        5 => {
+            "#5 [high] cargo/time Cargo.lock (runtime) GHSA-aaaa-bbbb-0005 CVE-2026-00005 no fix yet — Problem in time"
+        }
+        4 => {
+            "#4 [critical] cargo/regex Cargo.lock (runtime) GHSA-aaaa-bbbb-0004 fixed in 1.4.0 [fixed] — Problem in regex"
+        }
+        3 => {
+            "#3 [high] cargo/rustls Cargo.lock (runtime) GHSA-aaaa-bbbb-0003 CVE-2026-00003 fixed in 1.3.0 — Problem in rustls"
+        }
+        2 => {
+            "#2 [medium] cargo/tokio Cargo.lock (runtime) GHSA-aaaa-bbbb-0002 fixed in 1.2.0 [dismissed: not_used] — Problem in tokio"
+        }
+        _ => {
+            "#1 [low] cargo/serde Cargo.lock (runtime) GHSA-aaaa-bbbb-0001 CVE-2026-00001 fixed in 1.1.0 — Problem in serde"
+        }
+    };
+    let more = |c: &str| {
+        format!("(more on GitHub: --after {c} for the next page, or --all for every page)")
+    };
+    let join = |l: &[&str]| l.join("\n");
+    check(
+        &w,
+        &[
+            // none; exactly one page (the three open ones); more, the last but one, the last
+            ("github security alerts --state auto_dismissed R", 0, "no auto_dismissed Dependabot alerts in org/app"),
+            ("github security alerts R", 0, &join(&[row(5), row(3), row(1)])),
+            ("github security alerts --limit 3 R", 0, &join(&[row(5), row(3), row(1)])),
+            ("github security alerts --state all --limit 5 R", 0, &join(&[row(5), row(4), row(3), row(2), row(1)])),
+            ("github security alerts --state all --limit 2 R", 0, &join(&[row(5), row(4), &more("c2.0.2")])),
+            ("github security alerts --state all --limit 2 --after c2.0.2 R", 0, &join(&[row(3), row(2), &more("c4.0.2")])),
+            ("github security alerts --state all --limit 2 --after c4.0.2 R", 0, row(1)),
+            ("github security alerts --state dismissed R", 0, row(2)),
+            ("github security view --number 5 R", 0, &format!("{}\nhttps://forge.example/security/dependabot/5", row(5))),
+            ("github security view --number 99 R", 1, "sekimore: HTTP 404: Not Found"),
+            // a cursor the command did not print is refused before it is sent
+            ("github security alerts --after c2 R", 1, "sekimore: --after takes the cursor a previous page printed (for example 2.0.30), unchanged"),
+            ("github security alerts --after after=c2&state=all R", 1, "sekimore: --after takes the cursor a previous page printed (for example 2.0.30), unchanged"),
+        ],
+    )
+    .await;
+    let (code, out, err) = w
+        .sh("github security alerts --all --json --state all --limit 2 --repo org/app")
+        .await;
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (code, err.as_str(), v.as_array().unwrap().len()),
+        (0, "", 5)
+    );
+    assert_eq!(v[3]["dismissed_reason"], "not_used");
+    assert_eq!(v[0]["fixed_in"], Value::Null);
+    // the cursor went to the forge as the forge gave it
+    let asked: Vec<String> = w
+        .log()
+        .iter()
+        .filter(|l| {
+            l["path"]
+                .as_str()
+                .is_some_and(|p| p.contains("/dependabot/alerts?"))
+        })
+        .map(|l| l["path"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        asked.iter().any(|p| p.contains("after=c2")
+            && p.contains("per_page=2")
+            && p.contains("direction=desc")),
+        "{asked:?}"
+    );
+
+    check(
+        &w,
+        &[
+            ("github security dismiss --number 3 --reason tolerable_risk --comment fine%20here R", 0, "dismissed alert #3 (tolerable_risk)"),
+            ("github security view --number 3 R", 0, "…\nhttps://forge.example/security/dependabot/3"),
+            ("github security alerts R", 0, &join(&[row(5), row(1)])),
+            ("github security reopen --number 3 R", 0, "reopened alert #3"),
+            ("github security alerts R", 0, &join(&[row(5), row(3), row(1)])),
+            // refused before anything is sent
+            ("github security dismiss --number 3 R", 2, "sekimore: --reason is missing: one of fix_started, inaccurate, no_bandwidth, not_used, tolerable_risk"),
+            ("github security dismiss --number 3 --reason meh R", 2, "sekimore: --reason is one of fix_started…"),
+            // the read-only repository has no dismissal, and what it refuses is the rules
+            ("github security dismiss --number 1 --reason not_used --repo org/docs", 1, "sekimore: denied: sekimore-gw: security:dismiss is not permitted on org/docs by the approved rules"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        w.changes(),
+        [
+            json!(["PATCH /dependabot/alerts/3", {"state": "dismissed", "dismissed_reason": "tolerable_risk", "dismissed_comment": "fine here"}]),
+            json!(["PATCH /dependabot/alerts/3", {"state": "open"}]),
+        ]
+    );
+    // without the scope the forge says 403 for the alerts, which is told from a refusal of the rules
+    std::fs::write(w.dir.join("noscope"), "").unwrap();
+    for line in [
+        "github security alerts R",
+        "github security view --number 1 R",
+        "github security reopen --number 1 R",
+    ] {
+        let (code, out, err) = w.sh(&line.replace(" R", " --repo org/app")).await;
+        assert_eq!((code, out.as_str()), (1, ""), "{line}");
+        assert!(
+            err.starts_with("sekimore: HTTP 403: Resource not accessible by personal access token")
+                && err.contains("security_events")
+                && err.contains("sign in again"),
+            "{line}: {err}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_need_their_own_permission() {
+    // `RULES` permits no security at all
+    let w = world("no-alerts", RULES).await;
+    for (line, permission) in [
+        ("github security alerts", "security:read"),
+        ("github security view --number 1", "security:read"),
+        (
+            "github security dismiss --number 1 --reason not_used",
+            "security:dismiss",
+        ),
+        ("github security reopen --number 1", "security:dismiss"),
+    ] {
+        let (code, out, err) = w.sh(&format!("{line} --repo org/app")).await;
+        assert_eq!((code, out.as_str()), (1, ""), "{line}");
+        assert_eq!(
+            err,
+            format!(
+                "sekimore: denied: sekimore-gw: {permission} is not permitted on org/app by the approved rules\n"
+            ),
+            "{line}"
+        );
+    }
+    let sent = w
+        .log()
+        .into_iter()
+        .filter(|l| l["path"].as_str().is_some_and(|p| p.contains("dependabot")));
+    assert_eq!(sent.count(), 0, "nothing went to the forge");
+}
+
 /// The other tests of the client use this file for the service. After a change of the service:
 /// `UPDATE_DESCRIPTION=1 cargo test -p sekimore-gw-zone-client --test service`
 #[tokio::test]
